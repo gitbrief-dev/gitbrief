@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.gitbrief.app</id>
+  <name>GitBrief</name>
+  <summary>OSS Git client with vertical/horizontal graphs, full-module diffs, and AI/Whisper review</summary>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+  <description>
+    <p>
+      GitBrief combines vertical/horizontal commit DAG visualization, zero-hidden-line
+      full-module Split/Unified diffs, and subscription-CLI AI review briefings with
+      local Whisper voice interaction.
+    </p>
+  </description>
+  <launchable type="desktop-id">GitBrief.desktop</launchable>
+  <url type="homepage">https://github.com/gitbrief-dev/gitbrief</url>
+  <url type="bugtracker">https://github.com/gitbrief-dev/gitbrief/issues</url>
+  <provides>
+    <binary>gitbrief</binary>
+  </provides>
+  <categories>
+    <category>Development</category>
+    <category>RevisionControl</category>
+  </categories>
+</component>
