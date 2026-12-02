@@ -2,6 +2,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  type AgentBotStatus,
   type CodeAnchor,
   type CommitWalkthroughBriefing_Serialize,
   commands,
@@ -21,6 +22,8 @@ import {
   applyCommitWalkthroughResult,
   applyFileWalkthroughResult,
   BRIEFING_SCENARIO_LABELS,
+  buildConfirmCommentAndMergeNote,
+  buildConfirmCommentReviewRequest,
   buildFixInstruction,
   buildGhInlineCommentBody,
   buildLgtmReviewRequest,
@@ -39,6 +42,7 @@ import {
   DEFAULT_BRIEFING_MODE,
   DEFAULT_BRIEFING_SCENARIO,
   DEFAULT_BRIEFING_SCOPE,
+  executeConfirmCommentAndMerge,
   filterOpenPullRequests,
   findFirstActiveCommitOid,
   findFirstActiveFilePath,
@@ -72,10 +76,12 @@ import {
   markCurrentTourStepReviewed,
   NO_REPO_BRIEFING_NOTICE,
   navigateTourStep,
+  normalizeGithubLogin,
   OVERVIEW_CHANGE_CATEGORY_META,
   resolveInlineDraftTextForParent,
   resolveModelId,
   resolveModelLabel,
+  resolvePrApprovalEligibility,
   resolveProviderSelection,
   resolveProviderStatus,
   selectTourStep,
@@ -471,6 +477,8 @@ describe("briefingModel: provider sorting, auth badges, models & anchors", () =>
     });
     expect(closeSpy).toHaveBeenCalledTimes(1);
     expect(isPrClosedOrMergedResult(closed)).toBe(true);
+    expect(isPrClosedOrMergedResult({ ...actionRes, action: "squash" })).toBe(true);
+    expect(isPrClosedOrMergedResult({ ...actionRes, action: "rebase" })).toBe(true);
     expect(isPrClosedOrMergedResult({ ...actionRes, action: "approve" })).toBe(false);
   });
 
@@ -2148,5 +2156,314 @@ describe("Commit-by-commit Review Mode (Frontend Briefing)", () => {
     expect(prBarHtml).toContain("この PR をスキップ");
     expect(prBarHtml).toContain("この PR を確認済みにする");
     assertCleanReviewUi(prBarHtml);
+  });
+});
+
+const SAMPLE_AGENT_BOT_STATUS: AgentBotStatus = {
+  configured: true,
+  app_id: "123456",
+  app_slug: "gitbrief-agent",
+  bot_actor_login: "gitbrief-agent[bot]",
+  app_html_url: "https://github.com/apps/gitbrief-agent",
+  install_app_url: "https://github.com/apps/gitbrief-agent/installations/new",
+  key_storage: "mac_os_keychain",
+  viewer_login: "dev-user",
+  policy: "auto_rewrite",
+  installations: [],
+  cli_hooks: [],
+  executable_path: "/usr/local/bin/gitbrief",
+};
+
+describe("PR Completion Modal: Bot-authored approval & Self-PR safety guard", () => {
+  it("normalizes GitHub actor logins and resolves PR approval eligibility across bot, self, eligible, and unknown cases", () => {
+    expect(normalizeGithubLogin("  @Dev-User  ")).toBe("dev-user");
+    expect(normalizeGithubLogin("app/gitbrief-agent")).toBe("gitbrief-agent[bot]");
+    expect(normalizeGithubLogin("@App/GitBrief-Agent")).toBe("gitbrief-agent[bot]");
+    expect(normalizeGithubLogin("gitbrief-agent[BOT]")).toBe("gitbrief-agent[bot]");
+    expect(normalizeGithubLogin("   ")).toBeNull();
+
+    // 1. Bot-authored PR (<slug>[bot] and app/<slug>, with or without is_bot_author flag)
+    const botRes = resolvePrApprovalEligibility(SAMPLE_GH_ITEMS[0], SAMPLE_AGENT_BOT_STATUS);
+    expect(botRes.status).toBe("bot_authored");
+    expect(botRes.authorLogin).toBe("gitbrief-agent[bot]");
+    expect(botRes.viewerLogin).toBe("dev-user");
+    expect(botRes.canApprove).toBe(true);
+    expect(botRes.reason).toContain("@dev-user");
+
+    const appPrefixedBotPr: GhContextItem = {
+      ...SAMPLE_GH_ITEMS[0],
+      author_login: "app/gitbrief-agent",
+      is_bot_author: false,
+    };
+    const appBotRes = resolvePrApprovalEligibility(appPrefixedBotPr, {
+      ...SAMPLE_AGENT_BOT_STATUS,
+      viewer_login: "@Dev-User",
+    });
+    expect(appBotRes.status).toBe("bot_authored");
+    expect(appBotRes.authorLogin).toBe("app/gitbrief-agent");
+    expect(appBotRes.viewerLogin).toBe("Dev-User");
+    expect(appBotRes.canApprove).toBe(true);
+
+    const botFlagOnlyPr: GhContextItem = {
+      ...SAMPLE_GH_ITEMS[0],
+      author_login: null,
+      is_bot_author: true,
+    };
+    expect(resolvePrApprovalEligibility(botFlagOnlyPr, null)).toMatchObject({
+      status: "bot_authored",
+      authorLogin: null,
+      viewerLogin: null,
+      canApprove: true,
+    });
+
+    // 2. Self-authored PR (case-insensitive & leading @ normalization + app/<slug> vs <slug>[bot])
+    const selfPr: GhContextItem = {
+      ...SAMPLE_GH_ITEMS[0],
+      author_login: "@Dev-User",
+      is_bot_author: false,
+    };
+    const selfRes = resolvePrApprovalEligibility(selfPr, SAMPLE_AGENT_BOT_STATUS);
+    expect(selfRes.status).toBe("self_authored");
+    expect(selfRes.authorLogin).toBe("Dev-User");
+    expect(selfRes.viewerLogin).toBe("dev-user");
+    expect(selfRes.canApprove).toBe(false);
+    expect(selfRes.reason).toContain("@dev-user");
+
+    const sameBotViewerSelfRes = resolvePrApprovalEligibility(appPrefixedBotPr, {
+      ...SAMPLE_AGENT_BOT_STATUS,
+      viewer_login: "gitbrief-agent[bot]",
+    });
+    expect(sameBotViewerSelfRes.status).toBe("self_authored");
+    expect(sameBotViewerSelfRes.canApprove).toBe(false);
+
+    // 3. Eligible PR authored by another human user
+    const otherHumanPr: GhContextItem = {
+      ...SAMPLE_GH_ITEMS[0],
+      author_login: "teammate-alice",
+      is_bot_author: false,
+    };
+    expect(resolvePrApprovalEligibility(otherHumanPr, SAMPLE_AGENT_BOT_STATUS)).toMatchObject({
+      status: "eligible",
+      authorLogin: "teammate-alice",
+      viewerLogin: "dev-user",
+      canApprove: true,
+    });
+
+    // 4. Unknown cases (null, issue, missing author_login or viewer_login)
+    expect(resolvePrApprovalEligibility(null, SAMPLE_AGENT_BOT_STATUS)).toMatchObject({
+      status: "unknown",
+      authorLogin: null,
+      viewerLogin: "dev-user",
+      canApprove: true,
+    });
+    expect(resolvePrApprovalEligibility(SAMPLE_GH_ITEMS[1], SAMPLE_AGENT_BOT_STATUS)).toMatchObject(
+      {
+        status: "unknown",
+        authorLogin: null,
+        canApprove: true,
+      },
+    );
+    expect(
+      resolvePrApprovalEligibility(otherHumanPr, {
+        ...SAMPLE_AGENT_BOT_STATUS,
+        viewer_login: null,
+      }),
+    ).toMatchObject({
+      status: "unknown",
+      authorLogin: "teammate-alice",
+      viewerLogin: null,
+      canApprove: true,
+    });
+  });
+
+  it("builds confirmation comment requests and sequentially executes --comment then merge_pull_request", async () => {
+    const defaultNote = buildConfirmCommentAndMergeNote({ viewerLogin: "@Dev-User" });
+    expect(defaultNote).toContain("@Dev-User");
+    expect(defaultNote).toContain("確認済み");
+    expect(buildConfirmCommentAndMergeNote()).toContain("自己 PR 確認済みコメント");
+    expect(
+      buildConfirmCommentAndMergeNote({ customComment: "  単体テストと画面確認が完了しました  " }),
+    ).toBe("単体テストと画面確認が完了しました");
+
+    expect(
+      buildConfirmCommentReviewRequest("/repo/gitbrief", 42, {
+        commentBody: "  ",
+        viewerLogin: "dev-user",
+      }),
+    ).toEqual({
+      repo_path: "/repo/gitbrief",
+      pr_number: 42,
+      verdict: "comment",
+      body: "自己 PR 確認済みコメント（@dev-user が変更内容と動作確認を完了したためマージします）。",
+    });
+
+    // Sequential success: submitPrReview(--comment) -> mergePullRequest
+    const callOrder: string[] = [];
+    const submitMock = vi.fn(async (req) => {
+      callOrder.push(`review:${req.verdict}:${req.body}`);
+      return {
+        action: "comment",
+        pr_number: 42,
+        summary: "PR #42 にコメントを投稿しました。",
+        head_ref: "feat/self-pr",
+        url: "https://github.com/gitbrief-dev/gitbrief/pull/42#issuecomment-1",
+      };
+    });
+    const mergeMock = vi.fn(async (req) => {
+      callOrder.push(`merge:${req.method}:${req.delete_branch}`);
+      return {
+        action: "squash",
+        pr_number: 42,
+        summary: "PR #42 を Squash マージしました。",
+        head_ref: "feat/self-pr",
+        url: "https://github.com/gitbrief-dev/gitbrief/pull/42",
+      };
+    });
+
+    const combinedResult = await executeConfirmCommentAndMerge({
+      repoPath: "/repo/gitbrief",
+      prNumber: 42,
+      commentBody: "動作確認済みのためマージします。",
+      viewerLogin: "dev-user",
+      mergeMethod: "squash",
+      deleteBranch: true,
+      submitReview: submitMock,
+      mergePr: mergeMock,
+    });
+
+    expect(callOrder).toEqual([
+      "review:comment:動作確認済みのためマージします。",
+      "merge:squash:true",
+    ]);
+    expect(isPrClosedOrMergedResult(combinedResult)).toBe(true);
+    expect(combinedResult.summary).toContain("確認済みコメントを投稿し");
+    expect(combinedResult.summary).toContain("PR #42 を Squash マージしました");
+
+    // Aborts merge if comment submission fails
+    const failingSubmit = vi.fn(async () => {
+      throw new Error("comment rejected");
+    });
+    const uncalledMerge = vi.fn();
+    await expect(
+      executeConfirmCommentAndMerge({
+        repoPath: "/repo/gitbrief",
+        prNumber: 42,
+        mergeMethod: "merge",
+        deleteBranch: false,
+        submitReview: failingSubmit,
+        mergePr: uncalledMerge,
+      }),
+    ).rejects.toThrow("comment rejected");
+    expect(uncalledMerge).not.toHaveBeenCalled();
+
+    // Clarifies partial completion if comment succeeds and merge fails
+    const succeedingSubmit = vi.fn(async () => ({
+      action: "comment",
+      pr_number: 42,
+      summary: "commented",
+      head_ref: null,
+      url: null,
+    }));
+    const failingMerge = vi.fn(async () => {
+      throw { code: "git_error", message: "merge conflict" };
+    });
+    await expect(
+      executeConfirmCommentAndMerge({
+        repoPath: "/repo/gitbrief",
+        prNumber: 42,
+        mergeMethod: "rebase",
+        deleteBranch: false,
+        submitReview: succeedingSubmit,
+        mergePr: failingMerge,
+      }),
+    ).rejects.toThrow("確認済みコメントは投稿されましたが、Merge に失敗しました");
+  });
+
+  it("renders Bot-authored reassurance banner with active LGTM and Self-PR amber guard with disabled Approve and confirm+merge controls", () => {
+    const botHtml = renderToStaticMarkup(
+      createElement(PrCompletionModal, {
+        isOpen: true,
+        onClose: vi.fn(),
+        repoPath: "/repo/gitbrief",
+        prItem: SAMPLE_GH_ITEMS[0],
+        agentBotStatus: SAMPLE_AGENT_BOT_STATUS,
+        onSubmitReview: vi.fn(),
+        onMergePr: vi.fn(),
+      }),
+    );
+
+    expect(botHtml).toContain('data-testid="pr-bot-authored-banner"');
+    expect(botHtml).not.toContain('data-testid="pr-self-authored-guard"');
+    expect(botHtml).toContain("作成: gitbrief-agent[bot]（Agent Bot）");
+    expect(botHtml).toContain("Approve 可");
+    expect(botHtml).toContain("@dev-user");
+    expect(botHtml).toContain("LGTM (Approve)");
+    expect(botHtml).not.toMatch(/<button[^>]*disabled=""[^>]*data-testid="pr-quick-lgtm-btn"/);
+    expect(botHtml).not.toMatch(/<button[^>]*disabled=""[^>]*data-testid="pr-verdict-approve"/);
+    expect(botHtml).toMatch(/<button[^>]*aria-pressed="true"[^>]*data-testid="pr-verdict-approve"/);
+    assertCleanReviewUi(botHtml);
+
+    const selfPrItem: GhContextItem = {
+      ...SAMPLE_GH_ITEMS[0],
+      number: 43,
+      title: "自己PRガード確認",
+      author_login: "Dev-User",
+      is_bot_author: false,
+    };
+    const selfHtml = renderToStaticMarkup(
+      createElement(PrCompletionModal, {
+        isOpen: true,
+        onClose: vi.fn(),
+        repoPath: "/repo/gitbrief",
+        prItem: selfPrItem,
+        agentBotStatus: SAMPLE_AGENT_BOT_STATUS,
+        onOpenAgentBotSetup: vi.fn(),
+        onSubmitReview: vi.fn(),
+        onMergePr: vi.fn(),
+      }),
+    );
+
+    expect(selfHtml).toContain('data-testid="pr-self-authored-guard"');
+    expect(selfHtml).not.toContain('data-testid="pr-bot-authored-banner"');
+    expect(selfHtml).toContain("自己 PR 検知（Approve 不可）");
+    expect(selfHtml).toContain("GitHub 仕様上 Approve はできません");
+    expect(selfHtml).toContain("確認済みコメントを投稿して Merge");
+    expect(selfHtml).toContain("次回から Agent Bot 名義で PR を作成する設定");
+    expect(selfHtml).toMatch(/<button[^>]*disabled=""[^>]*data-testid="pr-quick-lgtm-btn"/);
+    expect(selfHtml).toMatch(/<button[^>]*disabled=""[^>]*data-testid="pr-verdict-approve"/);
+    expect(selfHtml).toMatch(/<button[^>]*title="[^"]*Approve できません[^"]*"/);
+    expect(selfHtml).toMatch(
+      /<button[^>]*aria-pressed="true"[^>]*data-testid="pr-verdict-comment"/,
+    );
+    expect(selfHtml).not.toMatch(
+      /<button[^>]*disabled=""[^>]*data-testid="pr-confirm-comment-merge-btn"/,
+    );
+    expect(selfHtml).not.toMatch(
+      /<button[^>]*disabled=""[^>]*data-testid="pr-open-agent-bot-setup-btn"/,
+    );
+    // Narrow 390px viewport wrapping & overflow-safe layout classes
+    expect(selfHtml).toContain("px-2 py-3 sm:px-4");
+    expect(selfHtml).toContain("break-words");
+    assertCleanReviewUi(selfHtml);
+
+    const eligibleHtml = renderToStaticMarkup(
+      createElement(PrCompletionModal, {
+        isOpen: true,
+        onClose: vi.fn(),
+        repoPath: "/repo/gitbrief",
+        prItem: {
+          ...SAMPLE_GH_ITEMS[0],
+          author_login: "colleague",
+          is_bot_author: false,
+        },
+        agentBotStatus: SAMPLE_AGENT_BOT_STATUS,
+        onSubmitReview: vi.fn(),
+      }),
+    );
+    expect(eligibleHtml).not.toContain('data-testid="pr-self-authored-guard"');
+    expect(eligibleHtml).not.toContain('data-testid="pr-bot-authored-banner"');
+    expect(eligibleHtml).toContain("作成: @colleague · ログイン中 @dev-user で Approve 可");
+    expect(eligibleHtml).not.toMatch(/<button[^>]*disabled=""[^>]*data-testid="pr-quick-lgtm-btn"/);
+    assertCleanReviewUi(eligibleHtml);
   });
 });
