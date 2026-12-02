@@ -93,6 +93,7 @@ pub(crate) fn collect_changed_files(
     Ok(files)
 }
 
+#[tracing::instrument(skip_all, fields(target_kind = target_kind_label(target)))]
 fn build_target_diff<'repo>(
     repo: &'repo Repository,
     target: &DiffTarget,

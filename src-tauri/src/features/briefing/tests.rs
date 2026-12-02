@@ -11,15 +11,20 @@ use crate::contracts::{
 };
 use crate::features::ai_providers::{AiProvider, ProviderPromptRequest, ProviderPromptResponse};
 
-use super::gh::{parse_gh_issue_list, parse_gh_item_detail, parse_gh_pr_list};
+use super::gh::{
+    parse_gh_issue_list, parse_gh_item_detail, parse_gh_pr_list, parse_gh_pr_view, GhCliFailure,
+    GhPrView,
+};
 use super::prompt::{
     briefing_json_schema, build_briefing_prompts, extract_anchor_context,
     parse_review_briefing_response, parse_voice_review_reply, summarize_module_diff,
 };
 use super::{
-    ask_review_question_with_provider, generate_briefing_with_provider,
-    send_fix_to_agent_with_provider,
+    ask_review_question_with_provider, generate_briefing_with_provider, resolve_pr_diff_target,
+    resolve_pr_diff_target_with_gh, send_fix_to_agent_with_provider,
 };
+use crate::contracts::DiffRequest;
+use crate::features::diff_engine::get_module_diff;
 
 #[derive(Clone)]
 struct MockAiProvider {
@@ -197,24 +202,95 @@ fn sample_diff_stream() -> ModuleDiffStream {
 #[test]
 fn parses_gh_pr_and_issue_lists() {
     let pr_json = r#"[
-        {"number": 42, "title": "Add Whisper voice review", "headRefName": "feat/voice-review", "state": "OPEN"},
-        {"number": 43, "title": "Draft fix", "headRefName": "", "state": "OPEN"}
+        {
+            "number": 42,
+            "title": "Add Whisper voice review",
+            "headRefName": "feat/voice-review",
+            "baseRefName": "main",
+            "url": "https://github.com/org/repo/pull/42",
+            "state": "OPEN"
+        },
+        {
+            "number": 43,
+            "title": "Draft fix",
+            "headRefName": "",
+            "baseRefName": "   ",
+            "url": "",
+            "state": "OPEN"
+        }
     ]"#;
     let prs = parse_gh_pr_list(pr_json).expect("parse prs");
     assert_eq!(prs.len(), 2);
     assert_eq!(prs[0].number, 42);
     assert_eq!(prs[0].kind, GhItemKind::PullRequest);
     assert_eq!(prs[0].head_ref.as_deref(), Some("feat/voice-review"));
+    assert_eq!(prs[0].base_ref.as_deref(), Some("main"));
+    assert_eq!(
+        prs[0].url.as_deref(),
+        Some("https://github.com/org/repo/pull/42")
+    );
+    assert_eq!(prs[0].state, "OPEN");
     assert_eq!(prs[1].head_ref, None);
+    assert_eq!(prs[1].base_ref, None);
+    assert_eq!(prs[1].url, None);
 
     let issue_json = r#"[
-        {"number": 10, "title": "Support mixed JP/EN voice recognition", "state": "OPEN"}
+        {
+            "number": 10,
+            "title": "Support mixed JP/EN voice recognition",
+            "url": "https://github.com/org/repo/issues/10",
+            "state": "OPEN"
+        },
+        {
+            "number": 11,
+            "title": "Issue without url",
+            "state": "OPEN"
+        }
     ]"#;
     let issues = parse_gh_issue_list(issue_json).expect("parse issues");
-    assert_eq!(issues.len(), 1);
+    assert_eq!(issues.len(), 2);
     assert_eq!(issues[0].number, 10);
     assert_eq!(issues[0].kind, GhItemKind::Issue);
     assert_eq!(issues[0].head_ref, None);
+    assert_eq!(issues[0].base_ref, None);
+    assert_eq!(
+        issues[0].url.as_deref(),
+        Some("https://github.com/org/repo/issues/10")
+    );
+    assert_eq!(issues[1].url, None);
+}
+
+#[test]
+fn parses_gh_pr_view_json() {
+    let json = r#"{
+        "number": 42,
+        "headRefName": "feat/pr-diff",
+        "baseRefName": "main",
+        "headRefOid": "1111111111111111111111111111111111111111",
+        "baseRefOid": "2222222222222222222222222222222222222222"
+    }"#;
+    let view = parse_gh_pr_view(json).expect("parse pr view");
+    assert_eq!(view.number, 42);
+    assert_eq!(view.head_ref_name.as_deref(), Some("feat/pr-diff"));
+    assert_eq!(view.base_ref_name.as_deref(), Some("main"));
+    assert_eq!(
+        view.head_ref_oid.as_deref(),
+        Some("1111111111111111111111111111111111111111")
+    );
+    assert_eq!(
+        view.base_ref_oid.as_deref(),
+        Some("2222222222222222222222222222222222222222")
+    );
+
+    let minimal = r#"{"number": 7, "headRefName": "", "baseRefName": null}"#;
+    let parsed_min = parse_gh_pr_view(minimal).expect("parse minimal pr view");
+    assert_eq!(parsed_min.number, 7);
+    assert_eq!(parsed_min.head_ref_name, None);
+    assert_eq!(parsed_min.base_ref_name, None);
+    assert_eq!(parsed_min.head_ref_oid, None);
+    assert_eq!(parsed_min.base_ref_oid, None);
+
+    assert!(parse_gh_pr_view("not-json").is_err());
 }
 
 #[test]
@@ -481,4 +557,223 @@ fn generates_briefing_asks_question_and_sends_fix_with_mock_provider() {
         assert!(reqs[0].json_schema.is_none());
         assert_eq!(reqs[0].session_id.as_deref(), Some("session-brief-1"));
     }
+}
+
+fn run_git(cwd: &Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+fn setup_bare_and_clone_with_pr() -> (
+    tempfile::TempDir,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    String,
+    String,
+    String,
+) {
+    let root = tempfile::tempdir().expect("tempdir");
+    let bare_path = root.path().join("remote.git");
+    let seed_path = root.path().join("seed");
+    let clone_path = root.path().join("local-clone");
+
+    fs::create_dir_all(&bare_path).expect("mkdir bare");
+    fs::create_dir_all(&seed_path).expect("mkdir seed");
+
+    run_git(&bare_path, &["init", "--bare", "--initial-branch=main"]);
+    run_git(&seed_path, &["init", "--initial-branch=main"]);
+    run_git(&seed_path, &["config", "user.name", "Test User"]);
+    run_git(&seed_path, &["config", "user.email", "test@example.com"]);
+
+    fs::write(seed_path.join("shared.rs"), "pub fn base() -> i32 { 1 }\n").expect("write shared");
+    run_git(&seed_path, &["add", "."]);
+    run_git(&seed_path, &["commit", "-m", "base commit"]);
+    let merge_base_oid = run_git(&seed_path, &["rev-parse", "HEAD"]);
+    run_git(
+        &seed_path,
+        &["remote", "add", "origin", bare_path.to_str().unwrap()],
+    );
+    run_git(&seed_path, &["push", "-u", "origin", "main"]);
+
+    // Clone locally BEFORE main advances or PR refs are pushed, so local clone lacks them.
+    let clone_status = std::process::Command::new("git")
+        .args([
+            "clone",
+            bare_path.to_str().unwrap(),
+            clone_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("git clone");
+    assert!(clone_status.status.success(), "git clone failed");
+
+    // Create PR branch from merge_base_oid in seed and push to refs/pull/42/head on bare remote.
+    run_git(&seed_path, &["checkout", "-b", "feat/pr-42"]);
+    fs::write(seed_path.join("pr_only.rs"), "pub fn pr() -> i32 { 42 }\n").expect("write pr_only");
+    run_git(&seed_path, &["add", "."]);
+    run_git(&seed_path, &["commit", "-m", "pr 42 change"]);
+    let pr_head_oid = run_git(&seed_path, &["rev-parse", "HEAD"]);
+    run_git(&seed_path, &["push", "origin", "HEAD:refs/pull/42/head"]);
+
+    // Advance main on bare remote after PR branched off so merge_base != main_tip.
+    run_git(&seed_path, &["checkout", "main"]);
+    fs::write(
+        seed_path.join("main_only.rs"),
+        "pub fn main_only() -> i32 { 99 }\n",
+    )
+    .expect("write main_only");
+    run_git(&seed_path, &["add", "."]);
+    run_git(&seed_path, &["commit", "-m", "advance main"]);
+    let main_tip_oid = run_git(&seed_path, &["rev-parse", "HEAD"]);
+    run_git(&seed_path, &["push", "origin", "main"]);
+
+    (
+        root,
+        bare_path,
+        clone_path,
+        merge_base_oid,
+        main_tip_oid,
+        pr_head_oid,
+    )
+}
+
+#[test]
+fn resolve_pr_diff_target_fetches_missing_pr_and_base_refs_and_uses_merge_base() {
+    let (_root, _bare_path, clone_path, merge_base_oid, main_tip_oid, pr_head_oid) =
+        setup_bare_and_clone_with_pr();
+    let repo = Repository::open(&clone_path).expect("open clone");
+
+    // Precondition: neither main_tip_oid nor pr_head_oid exists in local clone yet.
+    assert!(repo.revparse_single(&main_tip_oid).is_err());
+    assert!(repo.revparse_single(&pr_head_oid).is_err());
+
+    let target = resolve_pr_diff_target_with_gh(
+        &repo,
+        &clone_path,
+        42,
+        Ok(GhPrView {
+            number: 42,
+            head_ref_name: Some("feat/pr-42".to_string()),
+            base_ref_name: Some("main".to_string()),
+            head_ref_oid: Some(pr_head_oid.clone()),
+            base_ref_oid: Some(main_tip_oid.clone()),
+        }),
+    )
+    .expect("resolve pr diff target");
+
+    match &target {
+        DiffTarget::Range { base_oid, head_oid } => {
+            assert_eq!(base_oid, &merge_base_oid);
+            assert_eq!(head_oid, &pr_head_oid);
+        }
+        other => panic!("expected DiffTarget::Range, got {other:?}"),
+    }
+
+    // Verify fetched PR ref exists locally and get_module_diff shows only PR files.
+    assert!(repo.revparse_single("refs/remotes/origin/pr/42").is_ok());
+    let stream = get_module_diff(DiffRequest {
+        repo_path: clone_path.to_string_lossy().into_owned(),
+        target,
+        module_filter: None,
+        file_filter: None,
+        ignore_whitespace: false,
+    })
+    .expect("diff for resolved PR target");
+    let paths: Vec<&str> = stream.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, vec!["pr_only.rs"]);
+}
+
+#[test]
+fn resolve_pr_diff_target_falls_back_to_local_pr_refs_when_gh_unavailable() {
+    let (_root, _bare_path, clone_path, merge_base_oid, _main_tip_oid, pr_head_oid) =
+        setup_bare_and_clone_with_pr();
+    let repo = Repository::open(&clone_path).expect("open clone");
+
+    // Even when `gh` is unauthenticated/unavailable, bare remote + refs/pull/42/head resolves.
+    let target =
+        resolve_pr_diff_target_with_gh(&repo, &clone_path, 42, Err(GhCliFailure::NotAuthenticated))
+            .expect("fallback resolve pr diff target");
+
+    match target {
+        DiffTarget::Range { base_oid, head_oid } => {
+            assert_eq!(base_oid, merge_base_oid);
+            assert_eq!(head_oid, pr_head_oid);
+        }
+        other => panic!("expected DiffTarget::Range, got {other:?}"),
+    }
+
+    // Also verify purely local refs/remotes/origin/pr/<n> resolution when remote fetch fails.
+    run_git(
+        &clone_path,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "/nonexistent/gitbrief-remote.git",
+        ],
+    );
+    let target_local_only =
+        resolve_pr_diff_target_with_gh(&repo, &clone_path, 42, Err(GhCliFailure::NotFound))
+            .expect("local-only pr ref fallback");
+    match target_local_only {
+        DiffTarget::Range { base_oid, head_oid } => {
+            assert_eq!(base_oid, merge_base_oid);
+            assert_eq!(head_oid, pr_head_oid);
+        }
+        other => panic!("expected DiffTarget::Range, got {other:?}"),
+    }
+}
+
+#[test]
+fn resolve_pr_diff_target_returns_clear_japanese_errors_when_unresolvable() {
+    let temp = create_temp_repo_with_working_change();
+    let repo_path = temp.path().to_string_lossy().into_owned();
+    let repo = Repository::open(temp.path()).expect("open temp repo");
+
+    let zero_err = resolve_pr_diff_target(repo_path.clone(), 0).expect_err("pr 0 rejected");
+    assert!(matches!(zero_err, AppError::InvalidRevision(_)));
+
+    let missing_repo_err = resolve_pr_diff_target("/nonexistent/gitbrief/repo".into(), 12)
+        .expect_err("missing repo rejected");
+    assert!(matches!(missing_repo_err, AppError::RepoNotFound(_)));
+
+    let unauth_err =
+        resolve_pr_diff_target_with_gh(&repo, temp.path(), 12, Err(GhCliFailure::NotAuthenticated))
+            .expect_err("unauthenticated error");
+    assert!(unauth_err.to_string().contains("gh auth login"));
+
+    let not_found_err =
+        resolve_pr_diff_target_with_gh(&repo, temp.path(), 99, Err(GhCliFailure::NotFound))
+            .expect_err("gh missing error");
+    assert!(not_found_err.to_string().contains("PR #99"));
+
+    let pr_not_found_err =
+        resolve_pr_diff_target_with_gh(&repo, temp.path(), 999, Err(GhCliFailure::PrNotFound))
+            .expect_err("pr not found error");
+    assert!(pr_not_found_err.to_string().contains("PR #999"));
+
+    let unresolvable_oid_err = resolve_pr_diff_target_with_gh(
+        &repo,
+        temp.path(),
+        55,
+        Ok(GhPrView {
+            number: 55,
+            head_ref_name: Some("feat/missing".into()),
+            base_ref_name: Some("main".into()),
+            head_ref_oid: Some("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".into()),
+            base_ref_oid: Some("cafebabecafebabecafebabecafebabecafebabe".into()),
+        }),
+    )
+    .expect_err("missing commit oids error");
+    assert!(unresolvable_oid_err.to_string().contains("PR #55"));
 }
