@@ -1,0 +1,234 @@
+import { ArrowLeft, FolderOpen, GitFork, Sparkles } from "lucide-react";
+import { useState } from "react";
+import { AiProviderPill } from "./features/briefing/AiProviderPill";
+import { type DiffLayoutMode, DiffScreen } from "./features/diff/DiffScreen";
+import { GraphScreen, type TreeOrientation } from "./features/graph/GraphScreen";
+import { VoiceDock } from "./features/voice/VoiceDock";
+import {
+  type AiProviderKind,
+  commands,
+  type EffortLevel,
+  type RepoSummary,
+} from "./generated/bindings";
+
+export type ActiveScreen = "graph" | "diff";
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+export function App() {
+  const [screen, setScreen] = useState<ActiveScreen>("graph");
+  const [orientation, setOrientation] = useState<TreeOrientation>("vertical");
+  const [diffLayout, setDiffLayout] = useState<DiffLayoutMode>("split");
+  const [graphSidebarOpen, setGraphSidebarOpen] = useState(true);
+  const [diffSidebarOpen, setDiffSidebarOpen] = useState(true);
+  const [provider, setProvider] = useState<AiProviderKind>("agy");
+  const [effort, setEffort] = useState<EffortLevel>("high");
+  const [repoPathInput, setRepoPathInput] = useState("");
+  const [repo, setRepo] = useState<RepoSummary | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  async function handleOpenRepo(path: string) {
+    const trimmed = path.trim();
+    if (!trimmed) return;
+    if (!isTauriRuntime()) {
+      setErrorMessage(
+        "ローカルリポジトリの読み込みは Tauri デスクトップ起動時（just dev）に動作します。",
+      );
+      return;
+    }
+    setErrorMessage(null);
+    try {
+      const summary = await commands.openRepository(trimmed);
+      setRepo(summary);
+    } catch (err) {
+      if (typeof err === "object" && err !== null && "code" in err && "message" in err) {
+        const appErr = err as { code: string; message: string };
+        setErrorMessage(`${appErr.code}: ${appErr.message}`);
+      } else {
+        setErrorMessage(String(err));
+      }
+    }
+  }
+
+  return (
+    <div className="flex h-screen flex-col overflow-hidden bg-[var(--gb-bg)] text-[var(--gb-fg)]">
+      {/* Shared Top Toolbar */}
+      <header className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-[var(--gb-border)] bg-[var(--gb-surface)] px-3">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <div className="flex items-center gap-1.5 font-semibold text-sm">
+            <GitFork className="h-4 w-4 text-[var(--gb-teal)]" />
+            <span>GitBrief</span>
+          </div>
+
+          {screen === "diff" && (
+            <button
+              type="button"
+              onClick={() => setScreen("graph")}
+              className="rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] p-1 text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
+              aria-label="Graph 画面へ戻る"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+            </button>
+          )}
+
+          <div className="flex items-center rounded-md border border-[var(--gb-border)] bg-[var(--gb-elevated)] p-0.5 text-xs">
+            <button
+              type="button"
+              onClick={() => setScreen("graph")}
+              className={`rounded px-2.5 py-0.5 font-medium ${
+                screen === "graph"
+                  ? "bg-[var(--gb-primary)] text-white"
+                  : "text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
+              }`}
+            >
+              Graph
+            </button>
+            <button
+              type="button"
+              onClick={() => setScreen("diff")}
+              className={`rounded px-2.5 py-0.5 font-medium ${
+                screen === "diff"
+                  ? "bg-[var(--gb-primary)] text-white"
+                  : "text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
+              }`}
+            >
+              Diff
+            </button>
+          </div>
+
+          <form
+            className="hidden items-center gap-1 lg:flex"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleOpenRepo(repoPathInput);
+            }}
+          >
+            <input
+              type="text"
+              value={repoPathInput}
+              onChange={(e) => setRepoPathInput(e.target.value)}
+              placeholder="/path/to/git/repo"
+              className="w-52 rounded border border-[var(--gb-border)] bg-[var(--gb-bg)] px-2 py-1 font-mono text-xs text-[var(--gb-fg)] placeholder:text-[var(--gb-muted)] outline-none focus:border-[var(--gb-primary)]"
+            />
+            <button
+              type="submit"
+              className="flex items-center gap-1 rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2 py-1 text-xs text-[var(--gb-fg)] hover:border-[var(--gb-primary)]"
+            >
+              <FolderOpen className="h-3.5 w-3.5" />
+              <span>開く</span>
+            </button>
+          </form>
+        </div>
+
+        {/* Contextual Center Controls */}
+        <div className="flex items-center gap-2 text-xs">
+          {screen === "graph" ? (
+            <div className="flex items-center rounded-md border border-[var(--gb-border)] bg-[var(--gb-elevated)] p-0.5">
+              <button
+                type="button"
+                onClick={() => setOrientation("vertical")}
+                className={`rounded px-2.5 py-0.5 font-medium ${
+                  orientation === "vertical"
+                    ? "bg-[var(--gb-primary)] text-white"
+                    : "text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
+                }`}
+              >
+                Vertical
+              </button>
+              <button
+                type="button"
+                onClick={() => setOrientation("horizontal")}
+                className={`rounded px-2.5 py-0.5 font-medium ${
+                  orientation === "horizontal"
+                    ? "bg-[var(--gb-primary)] text-white"
+                    : "text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
+                }`}
+              >
+                Horizontal
+              </button>
+            </div>
+          ) : (
+            <>
+              <div className="flex items-center rounded-md border border-[var(--gb-border)] bg-[var(--gb-elevated)] p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setDiffLayout("split")}
+                  className={`rounded px-2.5 py-0.5 font-medium ${
+                    diffLayout === "split"
+                      ? "bg-[var(--gb-primary)] text-white"
+                      : "text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
+                  }`}
+                >
+                  Split
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDiffLayout("unified")}
+                  className={`rounded px-2.5 py-0.5 font-medium ${
+                    diffLayout === "unified"
+                      ? "bg-[var(--gb-primary)] text-white"
+                      : "text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
+                  }`}
+                >
+                  Unified
+                </button>
+              </div>
+              <span className="rounded-full border border-[var(--gb-success)]/40 bg-[var(--gb-success)]/15 px-2.5 py-0.5 font-medium text-[var(--gb-success)]">
+                FULL MODULE · 0 LINES HIDDEN
+              </span>
+            </>
+          )}
+        </div>
+
+        {/* Right: AI Subscription Selector & Brief Me */}
+        <div className="flex items-center gap-2">
+          <AiProviderPill
+            provider={provider}
+            effort={effort}
+            onChangeProvider={setProvider}
+            onChangeEffort={setEffort}
+          />
+          <button
+            type="button"
+            disabled
+            className="flex items-center gap-1.5 rounded-md bg-[var(--gb-primary)] px-2.5 py-1 text-xs font-medium text-white opacity-75"
+            title="Phase 2 で Issue/PR からのレビュー説明生成を接続します"
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            <span>Brief Me</span>
+          </button>
+        </div>
+      </header>
+
+      {errorMessage && (
+        <div className="border-b border-[var(--gb-error)]/40 bg-[var(--gb-error)]/15 px-3 py-1.5 text-xs text-[var(--gb-error)]">
+          {errorMessage}
+        </div>
+      )}
+
+      <main className="flex min-h-0 flex-1 overflow-hidden">
+        {screen === "graph" ? (
+          <GraphScreen
+            repo={repo}
+            orientation={orientation}
+            sidebarOpen={graphSidebarOpen}
+            onToggleSidebar={() => setGraphSidebarOpen((prev) => !prev)}
+            onOpenDiff={() => setScreen("diff")}
+          />
+        ) : (
+          <DiffScreen
+            repo={repo}
+            layoutMode={diffLayout}
+            sidebarOpen={diffSidebarOpen}
+            onToggleSidebar={() => setDiffSidebarOpen((prev) => !prev)}
+            onBackToGraph={() => setScreen("graph")}
+          />
+        )}
+      </main>
+
+      {screen === "diff" && <VoiceDock provider={provider} effort={effort} />}
+    </div>
+  );
+}
