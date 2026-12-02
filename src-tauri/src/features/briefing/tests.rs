@@ -10,9 +10,10 @@ use crate::contracts::{
     BriefingScenario, BriefingScopeOptions, ClosePrRequest, CodeAnchor, CommitWalkthroughRequest,
     DiffRowKind, DiffTarget, EffortLevel, FileChangeStatus, FileStepPriority,
     FileWalkthroughContextSummary, FileWalkthroughRequest, FullFileDiff, GhDiffSide, GhItemKind,
-    MergePrMethod, MergePrRequest, MinimapMarker, ModuleDiffStream, PostPrInlineCommentRequest,
-    PrOverviewRequest, PrReviewVerdict, ProviderStatus, RefineVoiceDraftRequest, SendFixRequest,
-    SplitDiffRow, SubmitPrReviewRequest, VoiceDraftKind, VoiceReviewRequest,
+    MergePrMethod, MergePrRequest, MinimapMarker, ModuleDiffStream, OverviewChangeCategory,
+    PostPrInlineCommentRequest, PrOverviewRequest, PrReviewVerdict, ProviderStatus,
+    RefineVoiceDraftRequest, SendFixRequest, SplitDiffRow, SubmitPrReviewRequest, VoiceDraftKind,
+    VoiceReviewRequest,
 };
 use crate::features::ai_providers::{AiProvider, ProviderPromptRequest, ProviderPromptResponse};
 
@@ -28,13 +29,13 @@ use super::prompt::{
     parse_file_walkthrough_response, parse_pr_overview_response,
     parse_pr_overview_response_for_commits, parse_review_briefing_response,
     parse_voice_draft_refinement_response, parse_voice_review_reply, pr_overview_json_schema,
-    pr_overview_json_schema_for_granularity, summarize_module_diff,
+    pr_overview_json_schema_for, pr_overview_json_schema_for_granularity, summarize_module_diff,
     voice_draft_refinement_json_schema,
 };
 use super::{
     ask_review_question_with_provider, close_pull_request, close_pull_request_with_runner,
-    collect_target_commits, generate_briefing_with_provider, generate_commit_walkthrough,
-    generate_commit_walkthrough_with_deps, generate_file_walkthrough,
+    collect_target_commits, collect_target_pr_units, generate_briefing_with_provider,
+    generate_commit_walkthrough, generate_commit_walkthrough_with_deps, generate_file_walkthrough,
     generate_file_walkthrough_with_deps, generate_pr_overview, generate_pr_overview_with_deps,
     merge_pull_request, merge_pull_request_with_runner, post_pr_inline_comment,
     post_pr_inline_comment_with_runner, refine_voice_draft, refine_voice_draft_with_provider,
@@ -2515,9 +2516,11 @@ fn commit_repo_files(
         .map(|oid| repo.find_commit(*oid).expect("find parent"))
         .collect();
     let parent_refs: Vec<&git2::Commit<'_>> = parents.iter().collect();
-    repo.commit(Some("HEAD"), &sig, &sig, message, &tree, &parent_refs)
-        .expect("create commit")
-        .to_string()
+    let oid = repo
+        .commit(None, &sig, &sig, message, &tree, &parent_refs)
+        .expect("create commit");
+    repo.set_head_detached(oid).expect("update head");
+    oid.to_string()
 }
 
 fn create_temp_repo_with_commit_series() -> (tempfile::TempDir, String, String, String, String) {
@@ -3269,4 +3272,663 @@ fn commit_walkthrough_schema_generation_reconciliation_and_async_validation() {
         }))
         .expect_err("async missing repo fails");
     assert!(matches!(async_repo_err, AppError::RepoNotFound(_)));
+}
+
+#[test]
+fn collect_target_pr_units_groups_merge_prs_extracts_squash_prs_and_falls_back_on_direct_commits() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path();
+    let repo = Repository::init(root).expect("init repo");
+
+    // 1. Base commit
+    let base_oid = commit_repo_files(
+        &repo,
+        root,
+        &[("README.md", "# GitBrief\n")],
+        "chore: initial repo",
+        &[],
+    );
+    let base_git_oid = git2::Oid::from_str(&base_oid).expect("base oid");
+
+    // 2. Side branch with 2 commits, merged into main via Merge PR #12
+    let side_1_oid = commit_repo_files(
+        &repo,
+        root,
+        &[("src/api.rs", "pub fn fetch_items() -> usize { 1 }\n")],
+        "feat: add fetch_items helper",
+        &[base_git_oid],
+    );
+    let side_1_git = git2::Oid::from_str(&side_1_oid).expect("side 1 oid");
+    let side_2_oid = commit_repo_files(
+        &repo,
+        root,
+        &[
+            ("src/api.rs", "pub fn fetch_items() -> usize {\n    42\n}\n"),
+            ("src/ui.tsx", "export const View = () => <div />;\n"),
+        ],
+        "feat: render View component",
+        &[side_1_git],
+    );
+    let side_2_git = git2::Oid::from_str(&side_2_oid).expect("side 2 oid");
+
+    // Reset index back to base tree + side branch changes, and record merge commit with parents [base, side_2]
+    let merge_12_oid = commit_repo_files(
+        &repo,
+        root,
+        &[
+            ("README.md", "# GitBrief\n"),
+            ("src/api.rs", "pub fn fetch_items() -> usize {\n    42\n}\n"),
+            ("src/ui.tsx", "export const View = () => <div />;\n"),
+        ],
+        "Merge pull request #12 from org/feat-view\n\n一覧表示とデータ取得を追加",
+        &[base_git_oid, side_2_git],
+    );
+    let merge_12_git = git2::Oid::from_str(&merge_12_oid).expect("merge 12 oid");
+
+    // 3. Direct commit referencing issue #8 without parens (must NOT be classified as Squash PR)
+    let direct_oid = commit_repo_files(
+        &repo,
+        root,
+        &[("docs/notes.md", "issue #8 memo\n")],
+        "docs: update memo for #8",
+        &[merge_12_git],
+    );
+    let direct_git = git2::Oid::from_str(&direct_oid).expect("direct oid");
+
+    // 4. Squash-Merge PR commit (#15)
+    let squash_15_oid = commit_repo_files(
+        &repo,
+        root,
+        &[(
+            "src/search.rs",
+            "pub fn search(q: &str) -> bool { !q.is_empty() }\n",
+        )],
+        "feat: search (#15)",
+        &[direct_git],
+    );
+
+    // Case A: Merge PR + direct + Squash PR range -> groups into 3 units (side_1 & side_2 NOT duplicated!)
+    let (units_with_merge, eff_granularity, note) = collect_target_pr_units(
+        &root.to_string_lossy(),
+        &DiffTarget::Range {
+            base_oid: base_oid.clone(),
+            head_oid: squash_15_oid.clone(),
+        },
+    )
+    .expect("collect merge + squash units");
+
+    assert_eq!(eff_granularity, BriefingGranularity::ByPullRequest);
+    assert_eq!(note, None, "Merge PR present should have no fallback note");
+    assert_eq!(units_with_merge.len(), 3);
+
+    assert_eq!(units_with_merge[0].oid, merge_12_oid);
+    assert_eq!(units_with_merge[0].short_oid, "PR #12");
+    assert_eq!(units_with_merge[0].pr_number, Some(12));
+    assert_eq!(units_with_merge[0].changed_files_count, 2);
+    assert_eq!(units_with_merge[0].additions, 4);
+    assert!(matches!(
+        &units_with_merge[0].unit_target,
+        Some(DiffTarget::Range { base_oid: b, head_oid: h })
+            if b == &base_oid && h == &merge_12_oid
+    ));
+
+    assert_eq!(units_with_merge[1].oid, direct_oid);
+    assert_eq!(units_with_merge[1].pr_number, None);
+    assert!(matches!(
+        &units_with_merge[1].unit_target,
+        Some(DiffTarget::Commit { oid }) if oid == &direct_oid
+    ));
+
+    assert_eq!(units_with_merge[2].oid, squash_15_oid);
+    assert_eq!(units_with_merge[2].short_oid, "PR #15");
+    assert_eq!(units_with_merge[2].pr_number, Some(15));
+    assert!(matches!(
+        &units_with_merge[2].unit_target,
+        Some(DiffTarget::Commit { oid }) if oid == &squash_15_oid
+    ));
+
+    // Case B: Squash (#15) only range -> stays ByPullRequest with squash explanatory note.
+    let (squash_only_units, squash_granularity, squash_note) = collect_target_pr_units(
+        &root.to_string_lossy(),
+        &DiffTarget::Range {
+            base_oid: direct_oid.clone(),
+            head_oid: squash_15_oid.clone(),
+        },
+    )
+    .expect("collect squash-only units");
+
+    assert_eq!(squash_granularity, BriefingGranularity::ByPullRequest);
+    assert_eq!(
+        squash_note.as_deref(),
+        Some("スカッシュマージを含む履歴から PR ごとの変更単位を構成しました。")
+    );
+    assert_eq!(squash_only_units.len(), 1);
+    assert_eq!(squash_only_units[0].short_oid, "PR #15");
+    assert_eq!(squash_only_units[0].pr_number, Some(15));
+
+    // Case C: Direct commits only (0 merges, 0 PR numbers) -> auto-fallback to ByCommit + granularity_note.
+    let (direct_only_units, direct_granularity, direct_note) = collect_target_pr_units(
+        &root.to_string_lossy(),
+        &DiffTarget::Range {
+            base_oid: merge_12_oid.clone(),
+            head_oid: direct_oid.clone(),
+        },
+    )
+    .expect("collect direct-only units");
+
+    assert_eq!(direct_granularity, BriefingGranularity::ByCommit);
+    assert_eq!(
+        direct_note.as_deref(),
+        Some(
+            "この範囲には PR 単位の統合履歴が見つからなかったため、コミット単位で追う形式へ切り替えました（スカッシュ／直接コミット中心）。"
+        )
+    );
+    assert_eq!(direct_only_units.len(), 1);
+    assert_eq!(direct_only_units[0].pr_number, None);
+
+    // Case D: WorkingTree is rejected cleanly.
+    let wt_err = collect_target_pr_units(&root.to_string_lossy(), &DiffTarget::WorkingTree)
+        .expect_err("WorkingTree must be rejected for ByPullRequest");
+    assert!(matches!(wt_err, AppError::InvalidRevision(_)));
+
+    // Case E: End-to-end ByPullRequest overview with Merge PR #12 + Squash PR #15 + direct commit.
+    let pr_ai_json = r#"{
+          "title": "PR単位での変更確認",
+          "source_label": "PR範囲",
+          "scope_badge": "画面・検索機能",
+          "who_and_problem": "複数PRを順を追って確認したい利用者の負担を下げます。",
+          "overall_approach": "PR #12 の土台から PR #15 の検索機能へ順に確認します。",
+          "highlights": [
+            {"category": "new_feature", "title": "PrReview時は無視される", "detail": "x", "related_ref": null}
+          ],
+          "commit_order": [
+            {"oid": "PR #12", "priority": "must_review", "reason": "土台の一覧表示 PR です", "default_skip": false},
+            {"oid": "PR #15", "priority": "must_review", "reason": "検索機能 PR です", "default_skip": false}
+          ]
+        }"#;
+    let pr_provider = MockAiProvider::new(pr_ai_json, Some("sess-pr-e2e"));
+    let pr_gh = MockGhRunner::new(vec![]);
+    let pr_overview = generate_pr_overview_with_deps(
+        PrOverviewRequest {
+            repo_path: root.to_string_lossy().to_string(),
+            target: DiffTarget::Range {
+                base_oid: base_oid.clone(),
+                head_oid: squash_15_oid,
+            },
+            issue_number: None,
+            pr_number: None,
+            scope: BriefingScopeOptions {
+                include_pr_overview: true,
+                include_file_guide: true,
+                include_hunk_walkthrough: false,
+            },
+            mode: BriefingGenerationMode::OnDemand,
+            granularity: BriefingGranularity::ByPullRequest,
+            scenario: BriefingScenario::PrReview,
+            range_label: Some("main..HEAD".into()),
+            provider: AiProviderKind::Agy,
+            model_id: "gemini-2.5-pro".into(),
+            effort: EffortLevel::Medium,
+        },
+        &pr_provider,
+        &pr_gh,
+    )
+    .expect("ByPullRequest e2e succeeds");
+
+    assert_eq!(pr_overview.granularity, BriefingGranularity::ByPullRequest);
+    assert_eq!(pr_overview.granularity_note, None);
+    assert!(
+        pr_overview.highlights.is_empty(),
+        "PrReview scenario must keep highlights empty"
+    );
+    assert_eq!(pr_overview.commit_order.len(), 3);
+    assert_eq!(pr_overview.commit_order[0].short_oid, "PR #12");
+    assert_eq!(pr_overview.commit_order[0].pr_number, Some(12));
+    assert!(matches!(
+        &pr_overview.commit_order[0].unit_target,
+        Some(DiffTarget::Range { base_oid: b, head_oid: h })
+            if b == &base_oid && h == &merge_12_oid
+    ));
+    assert_eq!(pr_overview.commit_order[1].short_oid, "PR #15");
+    assert_eq!(pr_overview.commit_order[1].pr_number, Some(15));
+    assert_eq!(pr_overview.commit_order[2].oid, direct_oid);
+    assert_eq!(pr_overview.commit_order[2].pr_number, None);
+
+    // Plain-text fallback on ReleaseNotes keeps highlights safely empty.
+    let plain_release_provider = MockAiProvider::new(
+        "今回は一覧表示と検索機能を追加し、安定性を改善しました。",
+        None,
+    );
+    let plain_release = generate_pr_overview_with_deps(
+        PrOverviewRequest {
+            repo_path: root.to_string_lossy().to_string(),
+            target: DiffTarget::Range {
+                base_oid,
+                head_oid: direct_oid,
+            },
+            issue_number: None,
+            pr_number: None,
+            scope: BriefingScopeOptions {
+                include_pr_overview: true,
+                include_file_guide: true,
+                include_hunk_walkthrough: false,
+            },
+            mode: BriefingGenerationMode::OnDemand,
+            granularity: BriefingGranularity::ByPullRequest,
+            scenario: BriefingScenario::ReleaseNotes,
+            range_label: Some("v0.1.0 .. v0.2.0".into()),
+            provider: AiProviderKind::Agy,
+            model_id: "gemini-2.5-pro".into(),
+            effort: EffortLevel::Low,
+        },
+        &plain_release_provider,
+        &pr_gh,
+    )
+    .expect("plain fallback release notes succeeds");
+    assert_eq!(plain_release.scenario, BriefingScenario::ReleaseNotes);
+    assert!(plain_release.highlights.is_empty());
+}
+
+#[test]
+fn pr_overview_by_pull_request_and_scenarios_cover_fallback_highlights_and_merged_gh_pr_lookup() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path();
+    let repo = Repository::init(root).expect("init repo");
+    let repo_path = root.to_string_lossy().to_string();
+
+    let base_oid = commit_repo_files(
+        &repo,
+        root,
+        &[("README.md", "v0.1.0\n")],
+        "tag: v0.1.0",
+        &[],
+    );
+    let base_git = git2::Oid::from_str(&base_oid).expect("oid");
+
+    let c1_oid = commit_repo_files(
+        &repo,
+        root,
+        &[("src/auth.rs", "pub fn login() -> bool { true }\n")],
+        "feat: tighten login check",
+        &[base_git],
+    );
+    let c1_git = git2::Oid::from_str(&c1_oid).expect("oid");
+
+    let c2_oid = commit_repo_files(
+        &repo,
+        root,
+        &[("src/fix.rs", "pub fn fix_crash() {}\n")],
+        "fix: avoid panic on empty input",
+        &[c1_git],
+    );
+
+    // 1. JSON schema checks for CatchUpRange & ReleaseNotes vs PrReview
+    let release_schema: serde_json::Value = serde_json::from_str(&pr_overview_json_schema_for(
+        BriefingGranularity::ByPullRequest,
+        BriefingScenario::ReleaseNotes,
+    ))
+    .expect("release schema");
+    assert!(release_schema["required"]
+        .as_array()
+        .expect("req")
+        .iter()
+        .any(|v| v == "highlights"));
+    assert_eq!(
+        release_schema["properties"]["highlights"]["items"]["properties"]["category"]["enum"]
+            .as_array()
+            .expect("cat enum")
+            .len(),
+        4
+    );
+
+    let review_schema: serde_json::Value = serde_json::from_str(&pr_overview_json_schema_for(
+        BriefingGranularity::ByCommit,
+        BriefingScenario::PrReview,
+    ))
+    .expect("review schema");
+    assert!(review_schema["properties"].get("highlights").is_none());
+
+    // 2. Direct commits only with ByPullRequest + ReleaseNotes -> auto-fallback to ByCommit + granularity_note + highlights parsed
+    let release_ai_json = format!(
+        r#"{{
+          "title": "v0.1.0 から v0.2.0 への変更サマリー",
+          "source_label": "v0.1.0 .. v0.2.0",
+          "scope_badge": "ログイン・安定性向上",
+          "who_and_problem": "前回リリース以降、ログイン時の安全性と異常入力時の安定性を改善しました。",
+          "overall_approach": "認証チェックの強化と空入力時の不具合修正を順に行っています。",
+          "highlights": [
+            {{
+              "category": "new_feature",
+              "title": "ログイン確認処理を強化",
+              "detail": "不正な状態を事前に防げるようになりました。",
+              "related_ref": "{}"
+            }},
+            {{
+              "category": "bug_fix",
+              "title": "空入力時の停止を解消",
+              "detail": "空の文字列が渡されても安全に継続できます。",
+              "related_ref": "{}"
+            }},
+            {{
+              "category": "breaking_or_note",
+              "title": "",
+              "detail": "タイトル空の無効項目は除外される",
+              "related_ref": null
+            }}
+          ],
+          "commit_order": [
+            {{
+              "oid": "{}",
+              "priority": "must_review",
+              "reason": "ログイン確認の新機能です",
+              "default_skip": false
+            }}
+          ]
+        }}"#,
+        &c1_oid[..7],
+        &c2_oid[..7],
+        &c1_oid[..7]
+    );
+    let provider = MockAiProvider::new(release_ai_json, Some("sess-release-1"));
+    let gh_runner = MockGhRunner::new(vec![]);
+
+    let overview = generate_pr_overview_with_deps(
+        PrOverviewRequest {
+            repo_path: repo_path.clone(),
+            target: DiffTarget::Range {
+                base_oid: base_oid.clone(),
+                head_oid: c2_oid.clone(),
+            },
+            issue_number: None,
+            pr_number: None,
+            scope: BriefingScopeOptions {
+                include_pr_overview: true,
+                include_file_guide: true,
+                include_hunk_walkthrough: false,
+            },
+            mode: BriefingGenerationMode::OnDemand,
+            granularity: BriefingGranularity::ByPullRequest,
+            scenario: BriefingScenario::ReleaseNotes,
+            range_label: Some("v0.1.0 .. v0.2.0".into()),
+            provider: AiProviderKind::Agy,
+            model_id: "gemini-2.5-pro".into(),
+            effort: EffortLevel::Medium,
+        },
+        &provider,
+        &gh_runner,
+    )
+    .expect("release notes with ByPullRequest fallback succeeds");
+
+    assert_eq!(overview.granularity, BriefingGranularity::ByCommit);
+    assert_eq!(overview.scenario, BriefingScenario::ReleaseNotes);
+    assert!(overview
+        .granularity_note
+        .as_deref()
+        .is_some_and(|n| n.contains("コミット単位で追う形式へ切り替えました")));
+    assert_eq!(overview.highlights.len(), 2);
+    assert_eq!(
+        overview.highlights[0].category,
+        OverviewChangeCategory::NewFeature
+    );
+    assert_eq!(
+        overview.highlights[1].category,
+        OverviewChangeCategory::BugFix
+    );
+    assert_eq!(overview.commit_order.len(), 2);
+
+    let captured = provider.captured_requests.lock().expect("lock");
+    assert!(captured[0].prompt.contains("v0.1.0 .. v0.2.0"));
+    assert!(captured[0].prompt.contains("リリース差分要約"));
+    let sys = captured[0].system_prompt.as_deref().unwrap_or("");
+    assert!(sys.contains("前回リリースからの変更点サマリー"));
+    for forbidden in ["Whisper", "tokio", "GTK", "IPC"] {
+        assert!(!sys.contains(forbidden) && !captured[0].prompt.contains(forbidden));
+    }
+
+    // 3. CatchUpRange + gh pr list --state merged lookup resolving squash PR without (#num) in subject
+    let catch_up_json = r#"{
+          "title": "直近のキャッチアップ要約",
+          "source_label": "v0.1.0 .. HEAD",
+          "scope_badge": "変更一覧キャッチアップ",
+          "who_and_problem": "数日間の作業で認証強化と停止回避の 2 件の PR が完了しました。",
+          "overall_approach": "PR #21 と PR #22 を中心に進んでいます。",
+          "highlights": [
+            {
+              "category": "improvement",
+              "title": "入力処理の堅牢化",
+              "detail": "例外ケースを安全に処理します。",
+              "related_ref": "PR #21"
+            }
+          ],
+          "commit_order": [
+            {
+              "oid": "PR #21",
+              "priority": "must_review",
+              "reason": "最初の変更 PR です",
+              "default_skip": false
+            }
+          ]
+        }"#;
+    let catch_up_provider = MockAiProvider::new(catch_up_json, None);
+    let merged_gh_runner = MockGhRunner::new(vec![Ok(format!(
+        r#"[
+            {{"number": 21, "mergeCommit": {{"oid": "{c1_oid}"}}}},
+            {{"number": 22, "mergeCommit": {{"oid": "{c2_oid}"}}}}
+        ]"#
+    ))]);
+
+    let catch_up_overview = generate_pr_overview_with_deps(
+        PrOverviewRequest {
+            repo_path,
+            target: DiffTarget::Range {
+                base_oid,
+                head_oid: c2_oid,
+            },
+            issue_number: None,
+            pr_number: None,
+            scope: BriefingScopeOptions {
+                include_pr_overview: true,
+                include_file_guide: true,
+                include_hunk_walkthrough: false,
+            },
+            mode: BriefingGenerationMode::OnDemand,
+            granularity: BriefingGranularity::ByPullRequest,
+            scenario: BriefingScenario::CatchUpRange,
+            range_label: Some("v0.1.0 .. HEAD".into()),
+            provider: AiProviderKind::Claude,
+            model_id: "sonnet".into(),
+            effort: EffortLevel::High,
+        },
+        &catch_up_provider,
+        &merged_gh_runner,
+    )
+    .expect("catch up overview with gh merged lookup succeeds");
+
+    assert_eq!(
+        catch_up_overview.granularity,
+        BriefingGranularity::ByPullRequest
+    );
+    assert_eq!(catch_up_overview.scenario, BriefingScenario::CatchUpRange);
+    assert_eq!(
+        catch_up_overview.granularity_note.as_deref(),
+        Some("スカッシュマージを含む履歴から PR ごとの変更単位を構成しました。")
+    );
+    assert_eq!(catch_up_overview.highlights.len(), 1);
+    assert_eq!(
+        catch_up_overview.highlights[0].category,
+        OverviewChangeCategory::Improvement
+    );
+    assert_eq!(catch_up_overview.commit_order.len(), 2);
+    assert_eq!(catch_up_overview.commit_order[0].short_oid, "PR #21");
+    assert_eq!(catch_up_overview.commit_order[0].pr_number, Some(21));
+    assert_eq!(catch_up_overview.commit_order[1].short_oid, "PR #22");
+    assert_eq!(catch_up_overview.commit_order[1].pr_number, Some(22));
+
+    let cu_reqs = catch_up_provider.captured_requests.lock().expect("lock");
+    assert!(cu_reqs[0].prompt.contains("範囲キャッチアップ"));
+    assert!(cu_reqs[0].prompt.contains("v0.1.0 .. HEAD"));
+    assert!(cu_reqs[0]
+        .system_prompt
+        .as_deref()
+        .unwrap_or("")
+        .contains("数日ぶりに変更履歴を追う利用者"));
+
+    // WorkingTree rejected for ByPullRequest
+    let wt_err = generate_pr_overview_with_deps(
+        PrOverviewRequest {
+            repo_path: root.to_string_lossy().to_string(),
+            target: DiffTarget::WorkingTree,
+            issue_number: None,
+            pr_number: None,
+            scope: BriefingScopeOptions {
+                include_pr_overview: true,
+                include_file_guide: true,
+                include_hunk_walkthrough: false,
+            },
+            mode: BriefingGenerationMode::OnDemand,
+            granularity: BriefingGranularity::ByPullRequest,
+            scenario: BriefingScenario::CatchUpRange,
+            range_label: None,
+            provider: AiProviderKind::Agy,
+            model_id: "gemini-2.5-pro".into(),
+            effort: EffortLevel::Low,
+        },
+        &catch_up_provider,
+        &gh_runner,
+    )
+    .expect_err("WorkingTree rejected for ByPullRequest");
+    assert!(matches!(wt_err, AppError::InvalidRevision(_)));
+}
+
+#[test]
+fn commit_walkthrough_supports_merge_pr_unit_target_range_and_unit_label() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path();
+    let repo = Repository::init(root).expect("init repo");
+    let repo_path = root.to_string_lossy().to_string();
+
+    let base_oid = commit_repo_files(
+        &repo,
+        root,
+        &[("README.md", "# Base\n")],
+        "chore: base",
+        &[],
+    );
+    let base_git = git2::Oid::from_str(&base_oid).expect("base oid");
+
+    let side_1_oid = commit_repo_files(
+        &repo,
+        root,
+        &[(
+            "src/feature.rs",
+            "pub fn run() -> &'static str { \"ok\" }\n",
+        )],
+        "feat: add core feature logic",
+        &[base_git],
+    );
+    let side_1_git = git2::Oid::from_str(&side_1_oid).expect("side 1");
+
+    let side_2_oid = commit_repo_files(
+        &repo,
+        root,
+        &[
+            (
+                "src/feature.rs",
+                "pub fn run() -> &'static str { \"ready\" }\n",
+            ),
+            ("Cargo.lock", "version = 3\n"),
+        ],
+        "chore: wire feature and update lockfile",
+        &[side_1_git],
+    );
+    let side_2_git = git2::Oid::from_str(&side_2_oid).expect("side 2");
+
+    let merge_oid = commit_repo_files(
+        &repo,
+        root,
+        &[
+            ("README.md", "# Base\n"),
+            (
+                "src/feature.rs",
+                "pub fn run() -> &'static str { \"ready\" }\n",
+            ),
+            ("Cargo.lock", "version = 3\n"),
+        ],
+        "Merge pull request #42 from org/feat-range",
+        &[base_git, side_2_git],
+    );
+
+    let ai_json = r#"{
+      "why_this_commit": "利用者が目的の操作を安全に実行できるようにする PR です。",
+      "what_changed": "主要機能を追加し、関連設定を更新しました。",
+      "file_order": [
+        {
+          "file_path": "Cargo.lock",
+          "priority": "must_review",
+          "reason": "依存ロック",
+          "default_skip": false
+        },
+        {
+          "file_path": "src/feature.rs",
+          "priority": "must_review",
+          "reason": "中心の処理です",
+          "default_skip": false
+        }
+      ],
+      "context_takeaway": "PR #42 により新機能が利用可能になりました。"
+    }"#;
+    let provider = MockAiProvider::new(ai_json, Some("sess-pr-unit-42"));
+    let gh_runner = MockGhRunner::new(vec![]);
+
+    let wt = generate_commit_walkthrough_with_deps(
+        CommitWalkthroughRequest {
+            repo_path,
+            target: DiffTarget::Range {
+                base_oid: base_oid.clone(),
+                head_oid: merge_oid.clone(),
+            },
+            commit_oid: merge_oid.clone(),
+            unit_target: Some(DiffTarget::Range {
+                base_oid,
+                head_oid: merge_oid.clone(),
+            }),
+            unit_label: Some("PR #42".into()),
+            pr_number: Some(42),
+            issue_number: None,
+            include_file_guide: true,
+            include_hunk_walkthrough: true,
+            pr_goal_context: "PR群の横断キャッチアップ".into(),
+            reviewed_commits: vec![],
+            session_id: None,
+            provider: AiProviderKind::Agy,
+            model_id: "gemini-2.5-pro".into(),
+            effort: EffortLevel::High,
+        },
+        &provider,
+        &gh_runner,
+    )
+    .expect("commit walkthrough with unit_target range succeeds");
+
+    assert_eq!(wt.commit_oid, merge_oid);
+    assert_eq!(wt.short_oid, "PR #42");
+    assert_eq!(
+        wt.message_subject,
+        "Merge pull request #42 from org/feat-range"
+    );
+    assert_eq!(wt.file_order.len(), 2);
+    assert_eq!(wt.file_order[0].file_path, "src/feature.rs");
+    assert_eq!(wt.file_order[0].priority, FileStepPriority::MustReview);
+    assert_eq!(wt.file_order[1].file_path, "Cargo.lock");
+    assert_eq!(wt.file_order[1].priority, FileStepPriority::SkipRecommended);
+    assert!(wt.file_order[1].default_skip);
+
+    let captured = provider.captured_requests.lock().expect("lock");
+    assert!(captured[0].prompt.contains("PR #42"));
+    assert!(captured[0].prompt.contains("feat: add core feature logic"));
+    assert!(captured[0].prompt.contains("src/feature.rs"));
+    let sys = captured[0].system_prompt.as_deref().unwrap_or("");
+    assert!(sys.contains("対象 PR / 変更単位"));
+    for forbidden in ["Whisper", "tokio", "GTK", "IPC"] {
+        assert!(!sys.contains(forbidden) && !captured[0].prompt.contains(forbidden));
+    }
 }

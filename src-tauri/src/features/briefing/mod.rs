@@ -4,10 +4,12 @@ mod prompt;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use git2::{Commit, Delta, DiffFindOptions, DiffOptions, Oid, Repository, Sort};
+use serde::Deserialize;
 
 use crate::contracts::{
     AppError, BriefingGranularity, BriefingRequest, ClosePrRequest, CommitWalkthroughBriefing,
@@ -28,16 +30,15 @@ use self::gh::{
     GhPrView, GhRunner, SystemGhRunner,
 };
 use self::prompt::{
-    briefing_json_schema, build_briefing_prompts, build_commit_walkthrough_prompts,
+    briefing_json_schema, build_briefing_prompts, build_commit_walkthrough_prompts_with_unit,
     build_file_walkthrough_prompts, build_pr_overview_prompts_for_commits,
     build_refine_voice_draft_prompts, build_review_question_prompts, build_send_fix_prompts,
     build_send_fix_result, commit_walkthrough_json_schema, default_source_label,
     extract_file_hunks, file_walkthrough_json_schema, is_boilerplate_skip_file,
     parse_commit_walkthrough_response, parse_file_walkthrough_response,
-    parse_pr_overview_response_for_commits, parse_review_briefing_response,
-    parse_voice_draft_refinement_response, parse_voice_review_reply,
-    pr_overview_json_schema_for_granularity, voice_draft_refinement_json_schema,
-    voice_review_json_schema, TargetCommitInfo,
+    parse_pr_overview_response_with_options, parse_review_briefing_response,
+    parse_voice_draft_refinement_response, parse_voice_review_reply, pr_overview_json_schema_for,
+    voice_draft_refinement_json_schema, voice_review_json_schema, TargetCommitInfo,
 };
 
 const MAX_RANGE_COMMITS: usize = 60;
@@ -166,10 +167,13 @@ pub(crate) fn send_fix_to_agent_sync(request: SendFixRequest) -> Result<SendFixR
         has_issue = request.issue_number.is_some(),
         mode = ?request.mode,
         granularity = ?request.granularity,
+        scenario = ?request.scenario,
+        effective_granularity = tracing::field::Empty,
         diff_files = tracing::field::Empty,
         prompt_chars = tracing::field::Empty,
         file_order_count = tracing::field::Empty,
-        commit_order_count = tracing::field::Empty
+        commit_order_count = tracing::field::Empty,
+        highlights_count = tracing::field::Empty
     )
 )]
 pub async fn generate_pr_overview(
@@ -192,6 +196,7 @@ pub(crate) fn generate_pr_overview_sync(
     fields(
         provider = ?request.provider,
         commit_oid = %request.commit_oid,
+        has_unit_target = request.unit_target.is_some(),
         prompt_chars = tracing::field::Empty,
         file_order_count = tracing::field::Empty
     )
@@ -227,15 +232,27 @@ pub(crate) fn generate_commit_walkthrough_with_deps(
     let commit = resolve_commit_by_rev(&repo, trimmed_oid)?;
     let full_oid = commit.id().to_string();
     let short_oid: String = full_oid.chars().take(7).collect();
+    let display_short_oid = request
+        .unit_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or(short_oid);
     let (message_subject, message_body) = extract_commit_message_parts(&commit);
 
-    let diff_stream = load_target_diff(
-        &request.repo_path,
-        &DiffTarget::Commit {
+    let effective_diff_target = request
+        .unit_target
+        .clone()
+        .unwrap_or_else(|| DiffTarget::Commit {
             oid: full_oid.clone(),
-        },
-        None,
-    )?;
+        });
+    let diff_stream = load_target_diff(&request.repo_path, &effective_diff_target, None)?;
+    let unit_commits = if matches!(effective_diff_target, DiffTarget::Range { .. }) {
+        collect_target_commits(&request.repo_path, &effective_diff_target)?
+    } else {
+        Vec::new()
+    };
 
     let fallback_gh_detail = fetch_fallback_gh_detail_if_missing(
         &repo_root,
@@ -245,13 +262,14 @@ pub(crate) fn generate_commit_walkthrough_with_deps(
         gh_runner,
     );
 
-    let (system_prompt, prompt) = build_commit_walkthrough_prompts(
+    let (system_prompt, prompt) = build_commit_walkthrough_prompts_with_unit(
         &request,
         &full_oid,
-        &short_oid,
+        &display_short_oid,
         &message_subject,
         &message_body,
         &diff_stream,
+        &unit_commits,
         fallback_gh_detail.as_ref(),
     );
 
@@ -274,7 +292,7 @@ pub(crate) fn generate_commit_walkthrough_with_deps(
         &response.text,
         &request,
         &full_oid,
-        &short_oid,
+        &display_short_oid,
         &message_subject,
         &diff_stream,
         merged_session_id,
@@ -512,24 +530,25 @@ pub(crate) fn generate_pr_overview_with_deps(
     provider: &dyn AiProvider,
     gh_runner: &dyn GhRunner,
 ) -> Result<PrOverviewBriefing, AppError> {
-    if request.granularity == BriefingGranularity::ByCommit
-        && matches!(request.target, DiffTarget::WorkingTree)
-    {
-        return Err(AppError::InvalidRevision(
-            "コミット単位で追うモードを使うには、PR・ブランチ範囲・コミットを選択してください。"
-                .into(),
-        ));
+    if matches!(request.target, DiffTarget::WorkingTree) {
+        match request.granularity {
+            BriefingGranularity::ByCommit => {
+                return Err(AppError::InvalidRevision(
+                    "コミット単位で追うモードを使うには、PR・ブランチ範囲・コミットを選択してください。"
+                        .into(),
+                ));
+            }
+            BriefingGranularity::ByPullRequest => {
+                return Err(AppError::InvalidRevision(
+                    "PR単位・コミット単位で追うモードを使うには、PR・ブランチ範囲・コミットを選択してください。"
+                        .into(),
+                ));
+            }
+            BriefingGranularity::ByFile => {}
+        }
     }
 
     let repo_root = resolve_repo_root(&request.repo_path)?;
-    let commits = match request.granularity {
-        BriefingGranularity::ByCommit | BriefingGranularity::ByPullRequest => {
-            collect_target_commits(&request.repo_path, &request.target)?
-        }
-        BriefingGranularity::ByFile => Vec::new(),
-    };
-    let diff_stream = load_target_diff(&request.repo_path, &request.target, None)?;
-
     let pr_detail = request
         .pr_number
         .and_then(|num| fetch_pr_detail_with_runner(&repo_root, num, gh_runner));
@@ -537,8 +556,32 @@ pub(crate) fn generate_pr_overview_with_deps(
         .issue_number
         .and_then(|num| fetch_issue_detail_with_runner(&repo_root, num, gh_runner));
 
-    let source_label =
-        default_source_label(&request.target, pr_detail.as_ref(), issue_detail.as_ref());
+    let (commits, effective_granularity, granularity_note) = match request.granularity {
+        BriefingGranularity::ByFile => (Vec::new(), BriefingGranularity::ByFile, None),
+        BriefingGranularity::ByCommit => (
+            collect_target_commits(&request.repo_path, &request.target)?,
+            BriefingGranularity::ByCommit,
+            None,
+        ),
+        BriefingGranularity::ByPullRequest => collect_target_pr_units_internal(
+            &request.repo_path,
+            &request.target,
+            Some((&repo_root, gh_runner)),
+        )?,
+    };
+    let diff_stream = load_target_diff(&request.repo_path, &request.target, None)?;
+
+    let source_label = if pr_detail.is_none() && issue_detail.is_none() {
+        request
+            .range_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| default_source_label(&request.target, None, None))
+    } else {
+        default_source_label(&request.target, pr_detail.as_ref(), issue_detail.as_ref())
+    };
 
     let (system_prompt, prompt) = build_pr_overview_prompts_for_commits(
         &request,
@@ -546,10 +589,15 @@ pub(crate) fn generate_pr_overview_with_deps(
         issue_detail.as_ref(),
         &diff_stream,
         &commits,
+        effective_granularity,
         &source_label,
     );
 
     let span = tracing::Span::current();
+    span.record(
+        "effective_granularity",
+        tracing::field::debug(effective_granularity),
+    );
     span.record("diff_files", diff_stream.files.len());
     span.record("prompt_chars", prompt.len());
 
@@ -560,22 +608,28 @@ pub(crate) fn generate_pr_overview_with_deps(
         prompt,
         system_prompt: Some(system_prompt),
         session_id: None,
-        json_schema: Some(pr_overview_json_schema_for_granularity(request.granularity)),
+        json_schema: Some(pr_overview_json_schema_for(
+            effective_granularity,
+            request.scenario,
+        )),
         allow_edits: false,
     })?;
 
-    let overview = parse_pr_overview_response_for_commits(
+    let overview = parse_pr_overview_response_with_options(
         &response.text,
         &request,
         pr_detail.as_ref(),
         issue_detail.as_ref(),
         &diff_stream,
         &commits,
+        effective_granularity,
+        granularity_note,
         &source_label,
         response.session_id,
     )?;
     span.record("file_order_count", overview.file_order.len());
     span.record("commit_order_count", overview.commit_order.len());
+    span.record("highlights_count", overview.highlights.len());
     Ok(overview)
 }
 
@@ -1237,6 +1291,19 @@ fn fetch_fallback_gh_detail_if_missing(
         })
 }
 
+#[derive(Debug, Deserialize)]
+struct RawMergedPrMergeCommit {
+    #[serde(default)]
+    oid: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawMergedPrListItem {
+    number: u32,
+    #[serde(default, rename = "mergeCommit")]
+    merge_commit: Option<RawMergedPrMergeCommit>,
+}
+
 #[tracing::instrument(skip_all, fields(commits_count = tracing::field::Empty, truncated = tracing::field::Empty))]
 pub(crate) fn collect_target_commits(
     repo_path: &str,
@@ -1251,19 +1318,183 @@ pub(crate) fn collect_target_commits(
 
     let repo = Repository::discover(Path::new(repo_path))
         .map_err(|err| AppError::RepoNotFound(format!("{repo_path}: {err}")))?;
+    let (raw_commits, truncated) = walk_commits_in_target(&repo, target, false)?;
 
-    let commits = match target {
+    let mut commits = Vec::with_capacity(raw_commits.len());
+    for commit in &raw_commits {
+        commits.push(build_target_commit_info(&repo, commit, None, None)?);
+    }
+
+    let span = tracing::Span::current();
+    span.record("truncated", truncated);
+    span.record("commits_count", commits.len());
+    Ok(commits)
+}
+
+#[cfg(test)]
+pub(crate) fn collect_target_pr_units(
+    repo_path: &str,
+    target: &DiffTarget,
+) -> Result<(Vec<TargetCommitInfo>, BriefingGranularity, Option<String>), AppError> {
+    collect_target_pr_units_internal(repo_path, target, None)
+}
+
+#[tracing::instrument(
+    skip_all,
+    fields(
+        units_count = tracing::field::Empty,
+        merge_count = tracing::field::Empty,
+        pr_num_count = tracing::field::Empty,
+        effective_granularity = tracing::field::Empty,
+        truncated = tracing::field::Empty
+    )
+)]
+fn collect_target_pr_units_internal(
+    repo_path: &str,
+    target: &DiffTarget,
+    gh_context: Option<(&Path, &dyn GhRunner)>,
+) -> Result<(Vec<TargetCommitInfo>, BriefingGranularity, Option<String>), AppError> {
+    if matches!(target, DiffTarget::WorkingTree) {
+        return Err(AppError::InvalidRevision(
+            "PR単位・コミット単位で追うモードを使うには、PR・ブランチ範囲・コミットを選択してください。"
+                .into(),
+        ));
+    }
+
+    let repo = Repository::discover(Path::new(repo_path))
+        .map_err(|err| AppError::RepoNotFound(format!("{repo_path}: {err}")))?;
+    let (raw_commits, truncated) = walk_commits_in_target(&repo, target, true)?;
+
+    struct ClassifiedEntry<'repo> {
+        commit: Commit<'repo>,
+        is_merge: bool,
+        first_parent_oid: Option<String>,
+        subject_pr_number: Option<u32>,
+    }
+
+    let mut entries = Vec::with_capacity(raw_commits.len());
+    let mut needs_gh_lookup = false;
+    for commit in raw_commits {
+        let is_merge = commit.parent_count() >= 2;
+        let first_parent_oid = if commit.parent_count() > 0 {
+            Some(
+                commit
+                    .parent_id(0)
+                    .map_err(|err| AppError::GitError(err.to_string()))?
+                    .to_string(),
+            )
+        } else {
+            None
+        };
+        let (subject, _) = extract_commit_message_parts(&commit);
+        let subject_pr_number = extract_pr_number_from_subject(&subject, is_merge);
+        if subject_pr_number.is_none() {
+            needs_gh_lookup = true;
+        }
+        entries.push(ClassifiedEntry {
+            commit,
+            is_merge,
+            first_parent_oid,
+            subject_pr_number,
+        });
+    }
+
+    let merged_pr_map = if needs_gh_lookup {
+        gh_context
+            .map(|(root, runner)| fetch_merged_pr_oid_map(root, runner))
+            .unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
+
+    let mut merge_count = 0usize;
+    let mut pr_num_count = 0usize;
+    let mut units = Vec::with_capacity(entries.len());
+
+    for entry in entries {
+        let oid = entry.commit.id().to_string();
+        let pr_number = entry
+            .subject_pr_number
+            .or_else(|| merged_pr_map.get(&oid.to_ascii_lowercase()).copied());
+
+        if entry.is_merge {
+            merge_count += 1;
+        }
+        if pr_number.is_some() {
+            pr_num_count += 1;
+        }
+
+        let unit_target = if entry.is_merge {
+            match entry.first_parent_oid {
+                Some(base_oid) => DiffTarget::Range {
+                    base_oid,
+                    head_oid: oid.clone(),
+                },
+                None => DiffTarget::Commit { oid: oid.clone() },
+            }
+        } else {
+            DiffTarget::Commit { oid: oid.clone() }
+        };
+
+        let mut info =
+            build_target_commit_info(&repo, &entry.commit, pr_number, Some(unit_target))?;
+        if let Some(num) = pr_number {
+            info.short_oid = format!("PR #{num}");
+        }
+        units.push(info);
+    }
+
+    let (effective_granularity, granularity_note) = if merge_count == 0 && pr_num_count == 0 {
+        (
+            BriefingGranularity::ByCommit,
+            Some(
+                "この範囲には PR 単位の統合履歴が見つからなかったため、コミット単位で追う形式へ切り替えました（スカッシュ／直接コミット中心）。"
+                    .to_string(),
+            ),
+        )
+    } else if merge_count == 0 {
+        (
+            BriefingGranularity::ByPullRequest,
+            Some("スカッシュマージを含む履歴から PR ごとの変更単位を構成しました。".to_string()),
+        )
+    } else {
+        (BriefingGranularity::ByPullRequest, None)
+    };
+
+    let span = tracing::Span::current();
+    span.record("units_count", units.len());
+    span.record("merge_count", merge_count);
+    span.record("pr_num_count", pr_num_count);
+    span.record(
+        "effective_granularity",
+        tracing::field::debug(effective_granularity),
+    );
+    span.record("truncated", truncated);
+
+    Ok((units, effective_granularity, granularity_note))
+}
+
+fn walk_commits_in_target<'repo>(
+    repo: &'repo Repository,
+    target: &DiffTarget,
+    first_parent_only: bool,
+) -> Result<(Vec<Commit<'repo>>, bool), AppError> {
+    match target {
         DiffTarget::Commit { oid } => {
-            let commit = resolve_commit_by_rev(&repo, oid)?;
-            vec![build_target_commit_info(&repo, &commit)?]
+            let commit = resolve_commit_by_rev(repo, oid)?;
+            Ok((vec![commit], false))
         }
         DiffTarget::Range { base_oid, head_oid } => {
-            let base_commit = resolve_commit_by_rev(&repo, base_oid)?;
-            let head_commit = resolve_commit_by_rev(&repo, head_oid)?;
+            let base_commit = resolve_commit_by_rev(repo, base_oid)?;
+            let head_commit = resolve_commit_by_rev(repo, head_oid)?;
 
             let mut walk = repo
                 .revwalk()
                 .map_err(|err| AppError::GitError(err.to_string()))?;
+            if first_parent_only {
+                walk.simplify_first_parent()
+                    .map_err(|err| AppError::GitError(err.to_string()))?;
+            }
             walk.set_sorting(Sort::TOPOLOGICAL | Sort::REVERSE)
                 .map_err(|err| AppError::GitError(err.to_string()))?;
             walk.push(head_commit.id())
@@ -1282,16 +1513,93 @@ pub(crate) fn collect_target_commits(
                 let commit = repo
                     .find_commit(oid)
                     .map_err(|err| AppError::GitError(err.to_string()))?;
-                collected.push(build_target_commit_info(&repo, &commit)?);
+                collected.push(commit);
             }
-            tracing::Span::current().record("truncated", truncated);
-            collected
+            Ok((collected, truncated))
         }
-        DiffTarget::WorkingTree => unreachable!("handled above"),
+        DiffTarget::WorkingTree => Err(AppError::InvalidRevision(
+            "コミット単位で追うモードを使うには、PR・ブランチ範囲・コミットを選択してください。"
+                .into(),
+        )),
+    }
+}
+
+fn parse_leading_u32(s: &str) -> Option<u32> {
+    let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<u32>().ok().filter(|&n| n > 0)
+}
+
+fn extract_parenthesized_pr_number(subject: &str) -> Option<u32> {
+    let mut rest = subject;
+    let mut found = None;
+    while let Some(idx) = rest.find("(#") {
+        let after = &rest[idx + 2..];
+        let digit_len = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digit_len > 0 && after[digit_len..].starts_with(')') {
+            if let Ok(num) = after[..digit_len].parse::<u32>() {
+                if num > 0 {
+                    found = Some(num);
+                }
+            }
+        }
+        rest = &rest[idx + 2..];
+    }
+    found
+}
+
+fn extract_pr_number_from_subject(subject: &str, is_merge: bool) -> Option<u32> {
+    if is_merge {
+        let lower = subject.to_ascii_lowercase();
+        for prefix in ["merge pull request #", "merge pr #"] {
+            if let Some(pos) = lower.find(prefix) {
+                if let Some(num) = parse_leading_u32(&subject[pos + prefix.len()..]) {
+                    return Some(num);
+                }
+            }
+        }
+    }
+    extract_parenthesized_pr_number(subject)
+}
+
+fn fetch_merged_pr_oid_map(repo_root: &Path, gh_runner: &dyn GhRunner) -> HashMap<String, u32> {
+    let Ok(json) = gh_runner.run(
+        repo_root,
+        &[
+            "pr",
+            "list",
+            "--limit",
+            "60",
+            "--state",
+            "merged",
+            "--json",
+            "number,mergeCommit",
+        ],
+    ) else {
+        return HashMap::new();
     };
 
-    tracing::Span::current().record("commits_count", commits.len());
-    Ok(commits)
+    let Ok(items) = serde_json::from_str::<Vec<RawMergedPrListItem>>(&json) else {
+        return HashMap::new();
+    };
+
+    let mut map = HashMap::with_capacity(items.len());
+    for item in items {
+        if item.number == 0 {
+            continue;
+        }
+        if let Some(oid) = item
+            .merge_commit
+            .and_then(|mc| mc.oid)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+        {
+            map.insert(oid, item.number);
+        }
+    }
+    map
 }
 
 fn resolve_commit_by_rev<'repo>(
@@ -1332,6 +1640,8 @@ fn extract_commit_message_parts(commit: &Commit<'_>) -> (String, String) {
 fn build_target_commit_info(
     repo: &Repository,
     commit: &Commit<'_>,
+    pr_number: Option<u32>,
+    unit_target: Option<DiffTarget>,
 ) -> Result<TargetCommitInfo, AppError> {
     let oid = commit.id().to_string();
     let short_oid: String = oid.chars().take(7).collect();
@@ -1400,6 +1710,8 @@ fn build_target_commit_info(
         deletions: u32::try_from(stats.deletions()).unwrap_or(u32::MAX),
         changed_paths,
         all_files_boilerplate,
+        pr_number,
+        unit_target,
     })
 }
 
