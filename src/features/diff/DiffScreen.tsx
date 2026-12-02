@@ -1,79 +1,775 @@
-import { ChevronLeft, ChevronRight, FileCode2 } from "lucide-react";
-import type { RepoSummary } from "../../generated/bindings";
+import { useVirtualizer } from "@tanstack/react-virtual";
+import {
+  AlertCircle,
+  ArrowDown,
+  ArrowUp,
+  ChevronRight,
+  FileCode2,
+  Loader2,
+  RefreshCw,
+  UnfoldVertical,
+} from "lucide-react";
+import {
+  type MouseEvent,
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import {
+  type CodeAnchor,
+  commands,
+  type DiffTarget,
+  type FullFileDiff,
+  type ModuleDiffStream,
+  type RepoSummary,
+  type SplitDiffRow,
+} from "../../generated/bindings";
+import { DiffMinimap } from "./DiffMinimap";
+import {
+  computeMinimapLayout,
+  computeUpdatedAnchor,
+  computeViewportBand,
+  type DiffLayoutMode,
+  estimateFlattenedItemHeight,
+  FILE_HEADER_HEIGHT,
+  findActiveChangeBlock,
+  findActiveFileAtVirtualIndex,
+  flattenDiffStream,
+  formatDiffTargetLabel,
+  getFileStatusMeta,
+  isLineInAnchor,
+  minimapRatioToVirtualIndex,
+  resolveNextChangeBlockIndex,
+  resolveRowLineNumber,
+} from "./diffModel";
+import { type ModuleSelection, ModuleSidebar } from "./ModuleSidebar";
+import { SplitDiffRowView, UnifiedDiffRowView } from "./TokenizedLine";
 
-export type DiffLayoutMode = "split" | "unified";
+export type { DiffLayoutMode };
 
-interface DiffScreenProps {
+export interface DiffScreenProps {
   repo: RepoSummary | null;
   layoutMode: DiffLayoutMode;
   sidebarOpen: boolean;
   onToggleSidebar: () => void;
   onBackToGraph: () => void;
+  target?: DiffTarget;
+  jumpSignal?: { direction: "prev" | "next"; nonce: number };
+  onChangeBlockStatus?: (status: { current: number; total: number }) => void;
+  selectedAnchor?: CodeAnchor | null;
+  onSelectAnchor?: (anchor: CodeAnchor | null) => void;
+  renderInlineSlot?: (filePath: string, row: SplitDiffRow) => ReactNode;
+  refreshKey?: number;
 }
 
+const DEFAULT_TARGET: DiffTarget = { kind: "working_tree" };
+
+function isTauriEnvironment(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+function formatAppError(err: unknown): string {
+  if (typeof err === "object" && err !== null && "code" in err && "message" in err) {
+    const appErr = err as { code: string; message: string };
+    return `${appErr.code}: ${appErr.message}`;
+  }
+  return String(err);
+}
+
+/**
+ * Full-screen zero-hidden-line Module Diff screen with collapsible MODULES sidebar,
+ * virtualized Split/Unified rendering, interactive minimap, and change-block navigation.
+ */
 export function DiffScreen({
   repo,
   layoutMode,
   sidebarOpen,
   onToggleSidebar,
   onBackToGraph,
+  target,
+  jumpSignal,
+  onChangeBlockStatus,
+  selectedAnchor,
+  onSelectAnchor,
+  renderInlineSlot,
+  refreshKey = 0,
 }: DiffScreenProps) {
+  const effectiveTarget = target ?? DEFAULT_TARGET;
+  const targetKey = JSON.stringify(effectiveTarget);
+
+  const [selection, setSelection] = useState<ModuleSelection>({ kind: "all" });
+  const [ignoreWhitespace, setIgnoreWhitespace] = useState(false);
+  const [hunkOnly, setHunkOnly] = useState(false);
+  const [expandedHunkIds, setExpandedHunkIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [internalAnchor, setInternalAnchor] = useState<CodeAnchor | null>(null);
+
+  const [stream, setStream] = useState<ModuleDiffStream | null>(null);
+  const [catalogFiles, setCatalogFiles] = useState<FullFileDiff[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [localReloadCounter, setLocalReloadCounter] = useState(0);
+
+  const [activeFilePath, setActiveFilePath] = useState<string | null>(null);
+  const [currentChangeBlock, setCurrentChangeBlock] = useState(0);
+  const [viewportBand, setViewportBand] = useState({ topPct: 0, heightPct: 100 });
+
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const requestSeqRef = useRef(0);
+  const lastJumpNonceRef = useRef<number | null>(null);
+  const programmaticJumpBlockRef = useRef<number | null>(null);
+  const prevRepoTargetRef = useRef<string>("");
+  const onChangeBlockStatusRef = useRef(onChangeBlockStatus);
+  onChangeBlockStatusRef.current = onChangeBlockStatus;
+  const lastReportedStatusRef = useRef<{ current: number; total: number }>({
+    current: -1,
+    total: -1,
+  });
+
+  const activeAnchor = selectedAnchor !== undefined ? selectedAnchor : internalAnchor;
+
+  const commitAnchor = useCallback(
+    (next: CodeAnchor | null) => {
+      if (selectedAnchor === undefined) {
+        setInternalAnchor(next);
+      }
+      onSelectAnchor?.(next);
+    },
+    [onSelectAnchor, selectedAnchor],
+  );
+
+  // Reset sidebar filter and expanded hunks when repo or target changes.
+  useEffect(() => {
+    const key = `${repo?.path ?? ""}::${targetKey}`;
+    if (prevRepoTargetRef.current !== key) {
+      prevRepoTargetRef.current = key;
+      setSelection({ kind: "all" });
+      setExpandedHunkIds(new Set());
+      setCatalogFiles([]);
+      setStream(null);
+    }
+  }, [repo?.path, targetKey]);
+
+  // Fetch full-module diff from Tauri backend whenever repo/target/filter/whitespace changes.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: targetKey captures effectiveTarget fields without unstable object identity
+  useEffect(() => {
+    if (!repo) {
+      setStream(null);
+      setCatalogFiles([]);
+      setError(null);
+      setLoading(false);
+      return;
+    }
+
+    if (!isTauriEnvironment()) {
+      setStream(null);
+      setLoading(false);
+      setError(
+        "ローカルリポジトリの Diff 読み込みは Tauri デスクトップ起動時（just dev）に動作します。",
+      );
+      return;
+    }
+
+    const reqId = ++requestSeqRef.current;
+    setLoading(true);
+    setError(null);
+
+    const moduleFilter = selection.kind === "module" ? selection.modulePath : null;
+    const fileFilter = selection.kind === "file" ? selection.filePath : null;
+
+    commands
+      .getModuleDiff({
+        repo_path: repo.path,
+        target: effectiveTarget,
+        module_filter: moduleFilter,
+        file_filter: fileFilter,
+        ignore_whitespace: ignoreWhitespace,
+      })
+      .then((result) => {
+        if (requestSeqRef.current !== reqId) return;
+        setStream(result);
+        setExpandedHunkIds(new Set());
+        programmaticJumpBlockRef.current = null;
+        if (scrollContainerRef.current) {
+          scrollContainerRef.current.scrollTop = 0;
+        }
+        if (selection.kind === "all") {
+          setCatalogFiles(result.files);
+        } else {
+          setCatalogFiles((prev) => (prev.length === 0 ? result.files : prev));
+        }
+        setLoading(false);
+      })
+      .catch((err) => {
+        if (requestSeqRef.current !== reqId) return;
+        setStream(null);
+        setError(formatAppError(err));
+        setLoading(false);
+      });
+  }, [repo, targetKey, selection, ignoreWhitespace, refreshKey, localReloadCounter]);
+
+  const flattened = useMemo(() => {
+    if (!stream) {
+      return flattenDiffStream(
+        {
+          target: effectiveTarget,
+          files: [],
+          total_rows: 0,
+          total_additions: 0,
+          total_deletions: 0,
+          minimap: [],
+        },
+        { layoutMode, hunkOnly, expandedHunkIds },
+      );
+    }
+    return flattenDiffStream(stream, { layoutMode, hunkOnly, expandedHunkIds });
+  }, [stream, effectiveTarget, layoutMode, hunkOnly, expandedHunkIds]);
+
+  const minimapBars = useMemo(() => {
+    if (!stream) return [];
+    return computeMinimapLayout(stream.minimap, flattened.totalStreamRows);
+  }, [stream, flattened.totalStreamRows]);
+
+  const virtualizer = useVirtualizer({
+    count: flattened.items.length,
+    getScrollElement: () => scrollContainerRef.current,
+    estimateSize: (index) => estimateFlattenedItemHeight(flattened.items[index]),
+    overscan: 18,
+    paddingEnd: 72,
+    scrollPaddingStart: FILE_HEADER_HEIGHT,
+    getItemKey: (index) => flattened.items[index].id,
+  });
+
+  const virtualItems = virtualizer.getVirtualItems();
+  const scrollTopNow = scrollContainerRef.current?.scrollTop ?? 0;
+  const firstVisibleIdx = virtualItems[0]?.index ?? -1;
+  const lastVisibleIdx = virtualItems[virtualItems.length - 1]?.index ?? -1;
+  const topItemIdx =
+    (virtualItems.find((vi) => vi.end > scrollTopNow + 2) ?? virtualItems[0])?.index ?? 0;
+  const contentItemIdx =
+    (virtualItems.find((vi) => vi.end > scrollTopNow + FILE_HEADER_HEIGHT + 2) ?? virtualItems[0])
+      ?.index ?? 0;
+
+  const reportBlockStatus = useCallback((current: number, total: number) => {
+    const prev = lastReportedStatusRef.current;
+    if (prev.current !== current || prev.total !== total) {
+      lastReportedStatusRef.current = { current, total };
+      onChangeBlockStatusRef.current?.({ current, total });
+    }
+  }, []);
+
+  // Synchronize sticky file header, minimap viewport band, and active change block.
+  useEffect(() => {
+    if (flattened.items.length === 0) {
+      setActiveFilePath(null);
+      setCurrentChangeBlock(0);
+      setViewportBand((prev) =>
+        prev.topPct === 0 && prev.heightPct === 100 ? prev : { topPct: 0, heightPct: 100 },
+      );
+      reportBlockStatus(0, 0);
+      return;
+    }
+
+    const stickyFile = findActiveFileAtVirtualIndex(topItemIdx, flattened.items);
+    const nextFilePath = stickyFile?.path ?? null;
+    setActiveFilePath((prev) => (prev === nextFilePath ? prev : nextFilePath));
+
+    const startIdx = Math.max(firstVisibleIdx, 0);
+    const endIdx = lastVisibleIdx >= 0 ? lastVisibleIdx : startIdx;
+    const nextBand = computeViewportBand(startIdx, endIdx, flattened);
+    setViewportBand((prev) =>
+      prev.topPct === nextBand.topPct && prev.heightPct === nextBand.heightPct ? prev : nextBand,
+    );
+
+    const totalBlocks = flattened.changeBlocks.length;
+    if (programmaticJumpBlockRef.current !== null) {
+      const pinned = programmaticJumpBlockRef.current;
+      setCurrentChangeBlock((prev) => (prev === pinned ? prev : pinned));
+      reportBlockStatus(pinned, totalBlocks);
+      return;
+    }
+
+    const activeBlock = findActiveChangeBlock(
+      contentItemIdx,
+      flattened.items,
+      flattened.changeBlocks,
+    );
+    setCurrentChangeBlock((prev) => (prev === activeBlock ? prev : activeBlock));
+    reportBlockStatus(activeBlock, totalBlocks);
+  }, [flattened, firstVisibleIdx, lastVisibleIdx, topItemIdx, contentItemIdx, reportBlockStatus]);
+
+  const scrollToVirtualIndex = useCallback(
+    (virtualIndex: number) => {
+      if (flattened.items.length === 0) return;
+      const safeIdx = Math.max(0, Math.min(flattened.items.length - 1, virtualIndex));
+      const item = flattened.items[safeIdx];
+      const offsetInfo = virtualizer.getOffsetForIndex(safeIdx, "start");
+      if (offsetInfo) {
+        const targetTop =
+          item.kind === "file-header"
+            ? offsetInfo[0]
+            : Math.max(0, offsetInfo[0] - FILE_HEADER_HEIGHT - 22);
+        virtualizer.scrollToOffset(targetTop, { align: "start" });
+      } else {
+        virtualizer.scrollToIndex(safeIdx, { align: "start" });
+      }
+    },
+    [flattened.items, virtualizer],
+  );
+
+  const jumpToChangeBlock = useCallback(
+    (direction: "prev" | "next") => {
+      const total = flattened.changeBlocks.length;
+      if (total === 0) return;
+      const nextBlockNum = resolveNextChangeBlockIndex(currentChangeBlock, total, direction);
+      const block = flattened.changeBlocks[nextBlockNum - 1];
+      if (!block) return;
+
+      programmaticJumpBlockRef.current = nextBlockNum;
+      setCurrentChangeBlock(nextBlockNum);
+      reportBlockStatus(nextBlockNum, total);
+      scrollToVirtualIndex(block.virtualIndex);
+    },
+    [flattened.changeBlocks, currentChangeBlock, reportBlockStatus, scrollToVirtualIndex],
+  );
+
+  // Trigger change-block jump from topbar `jumpSignal`.
+  useEffect(() => {
+    if (!jumpSignal) return;
+    if (lastJumpNonceRef.current === jumpSignal.nonce) return;
+    lastJumpNonceRef.current = jumpSignal.nonce;
+    jumpToChangeBlock(jumpSignal.direction);
+  }, [jumpSignal, jumpToChangeBlock]);
+
+  const handleMinimapJumpRatio = useCallback(
+    (ratio: number) => {
+      programmaticJumpBlockRef.current = null;
+      const vIdx = minimapRatioToVirtualIndex(ratio, flattened);
+      scrollToVirtualIndex(vIdx);
+    },
+    [flattened, scrollToVirtualIndex],
+  );
+
+  const handleSelectLine = useCallback(
+    (filePath: string, e: MouseEvent, lineNo: number | null) => {
+      if (lineNo === null) return;
+      const next = computeUpdatedAnchor(filePath, lineNo, e.shiftKey, activeAnchor);
+      commitAnchor(next);
+    },
+    [activeAnchor, commitAnchor],
+  );
+
+  const handleExpandHunk = useCallback((hunkId: string) => {
+    setExpandedHunkIds((prev) => {
+      const next = new Set(prev);
+      next.add(hunkId);
+      return next;
+    });
+  }, []);
+
+  const stickyFile = useMemo(() => {
+    if (!stream || stream.files.length === 0) return null;
+    if (activeFilePath) {
+      return stream.files.find((f) => f.path === activeFilePath) ?? stream.files[0];
+    }
+    return stream.files[0];
+  }, [stream, activeFilePath]);
+
+  const targetLabel = formatDiffTargetLabel(stream?.target ?? effectiveTarget);
+  const sidebarFiles = catalogFiles.length > 0 ? catalogFiles : (stream?.files ?? []);
+  const totalBlocks = flattened.changeBlocks.length;
+
   return (
-    <div className="flex h-full min-h-0 flex-1 overflow-hidden">
-      {sidebarOpen ? (
-        <aside className="flex w-56 shrink-0 flex-col border-r border-[var(--gb-border)] bg-[var(--gb-surface)]">
-          <div className="flex h-9 items-center justify-between border-b border-[var(--gb-border)] px-3 text-xs font-semibold text-[var(--gb-muted)]">
-            <span>MODULES</span>
+    <div className="flex h-full min-h-0 flex-1 overflow-hidden bg-[var(--gb-bg)]">
+      <ModuleSidebar
+        files={sidebarFiles}
+        selection={selection}
+        activeFilePath={activeFilePath}
+        sidebarOpen={sidebarOpen}
+        onToggleSidebar={onToggleSidebar}
+        onSelect={(nextSelection) => {
+          programmaticJumpBlockRef.current = null;
+          setSelection(nextSelection);
+        }}
+      />
+
+      {/* Main Full-Width Diff Pane */}
+      <section className="flex min-w-0 flex-1 flex-col overflow-hidden">
+        {/* Compact Diff Control Sub-bar (Change-Block Jump, Whitespace & Hunk Toggles) */}
+        <div className="flex h-8 shrink-0 items-center justify-between gap-2 border-b border-[var(--gb-border)] bg-[var(--gb-surface)]/80 px-3 text-[11px]">
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="rounded bg-[var(--gb-elevated)] px-2 py-0.5 font-mono text-[var(--gb-fg)]">
+              {targetLabel}
+            </span>
+            {stream && (
+              <span className="truncate font-mono text-[var(--gb-muted)] tabular-nums">
+                {stream.files.length} files ·{" "}
+                <span className="text-emerald-400">+{stream.total_additions}</span>{" "}
+                <span className="text-red-400">-{stream.total_deletions}</span>
+                {hunkOnly && flattened.hiddenLineCount > 0 ? (
+                  <span className="ml-2 text-amber-400">
+                    ({flattened.hiddenLineCount} lines collapsed)
+                  </span>
+                ) : (
+                  <span className="ml-2 text-emerald-400/90">· 0 lines hidden</span>
+                )}
+              </span>
+            )}
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1.5">
+            {activeAnchor && (
+              <button
+                type="button"
+                onClick={() => commitAnchor(null)}
+                className="rounded border border-[var(--gb-primary)]/40 bg-[var(--gb-primary)]/15 px-2 py-0.5 font-mono text-[10px] text-[var(--gb-fg)] hover:bg-[var(--gb-primary)]/25"
+                title="クリックでアンカー選択を解除"
+              >
+                {activeAnchor.file_path.split("/").pop()}:L{activeAnchor.start_line}
+                {activeAnchor.end_line !== activeAnchor.start_line
+                  ? `–L${activeAnchor.end_line}`
+                  : ""}{" "}
+                ×
+              </button>
+            )}
+
             <button
               type="button"
-              onClick={onToggleSidebar}
-              className="rounded p-1 hover:bg-[var(--gb-elevated)] hover:text-[var(--gb-fg)]"
-              aria-label="モジュールツリーを閉じる"
+              onClick={() => setIgnoreWhitespace((prev) => !prev)}
+              aria-pressed={ignoreWhitespace}
+              className={`rounded border px-2 py-0.5 text-[11px] transition-colors ${
+                ignoreWhitespace
+                  ? "border-[var(--gb-primary)]/60 bg-[var(--gb-primary)]/20 text-[var(--gb-fg)]"
+                  : "border-[var(--gb-border)] bg-[var(--gb-elevated)] text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
+              }`}
+              title="空白文字のみの差分を無視"
             >
-              <ChevronLeft className="h-3.5 w-3.5" />
+              Ignore WS
             </button>
-          </div>
-          <div className="flex-1 p-3 text-xs text-[var(--gb-muted)]">
-            サイドバーを閉じると横幅 100% のフルスクリーン Diff になります。Phase 1（Worker B /
-            D）でモジュール単位の連続 Diff ストリームを接続します。
-          </div>
-        </aside>
-      ) : (
-        <div className="flex w-9 shrink-0 flex-col items-center border-r border-[var(--gb-border)] bg-[var(--gb-surface)] py-2">
-          <button
-            type="button"
-            onClick={onToggleSidebar}
-            className="rounded p-1.5 text-[var(--gb-muted)] hover:bg-[var(--gb-elevated)] hover:text-[var(--gb-fg)]"
-            aria-label="モジュールツリーを開く"
-          >
-            <ChevronRight className="h-4 w-4" />
-          </button>
-        </div>
-      )}
 
-      <section className="flex min-w-0 flex-1 flex-col items-center justify-center gap-4 bg-[var(--gb-bg)] p-6 text-center">
-        <div className="flex h-12 w-12 items-center justify-center rounded-xl border border-[var(--gb-border)] bg-[var(--gb-surface)] text-[var(--gb-teal)]">
-          <FileCode2 className="h-6 w-6" />
+            <button
+              type="button"
+              onClick={() => setHunkOnly((prev) => !prev)}
+              aria-pressed={hunkOnly}
+              className={`rounded border px-2 py-0.5 text-[11px] transition-colors ${
+                hunkOnly
+                  ? "border-amber-500/50 bg-amber-500/15 text-amber-300"
+                  : "border-[var(--gb-border)] bg-[var(--gb-elevated)] text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
+              }`}
+              title="既定はカットなし全行表示（OFF）。ON にすると変更前後 3 行以外を折りたたみます。"
+            >
+              {hunkOnly ? "Hunks Only" : "Full Module"}
+            </button>
+
+            {/* Change block navigation (N / M ↑ ↓) */}
+            <div className="flex items-center gap-1 rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-1.5 py-0.5">
+              <span
+                className="min-w-[3.2rem] text-center font-mono text-[11px] text-[var(--gb-fg)] tabular-nums"
+                data-testid="change-block-counter"
+              >
+                {totalBlocks > 0 ? `${currentChangeBlock || 1} / ${totalBlocks}` : "0 / 0"}
+              </span>
+              <button
+                type="button"
+                disabled={totalBlocks === 0}
+                onClick={() => jumpToChangeBlock("prev")}
+                aria-label="前の変更ブロックへ"
+                className="rounded p-0.5 text-[var(--gb-muted)] hover:bg-[var(--gb-border)]/50 hover:text-[var(--gb-fg)] disabled:opacity-40"
+              >
+                <ArrowUp className="h-3 w-3" />
+              </button>
+              <button
+                type="button"
+                disabled={totalBlocks === 0}
+                onClick={() => jumpToChangeBlock("next")}
+                aria-label="次の変更ブロックへ"
+                className="rounded p-0.5 text-[var(--gb-muted)] hover:bg-[var(--gb-border)]/50 hover:text-[var(--gb-fg)] disabled:opacity-40"
+              >
+                <ArrowDown className="h-3 w-3" />
+              </button>
+            </div>
+          </div>
         </div>
-        <div className="max-w-lg space-y-2">
-          <h2 className="text-base font-semibold text-[var(--gb-fg)]">
-            フルスクリーン Diff 画面（{layoutMode === "split" ? "Split 左右比較" : "Unified 1列"} ·
-            カットなし全行）
-          </h2>
-          <p className="text-xs text-[var(--gb-muted)]">
-            {repo
-              ? `対象リポジトリ: ${repo.name} — Phase 1 で get_module_diff (0 lines hidden) と変更ミニマップを実装します。`
-              : "リポジトリを選択すると、全行省略なしのモジュール連続 Diff とミニマップをここに表示します。"}
-          </p>
+
+        {/* Content Body */}
+        {!repo ? (
+          <EmptyDiffPlaceholder
+            title={`フルスクリーン Diff（${layoutMode === "split" ? "Split 左右比較" : "Unified 1列"} · カットなし全行）`}
+            description="上部バーからローカル Git リポジトリを開くと、モジュール単位のカットなし全行 Diff と変更ミニマップを表示します。"
+            onBackToGraph={onBackToGraph}
+          />
+        ) : loading && !stream ? (
+          <div className="flex flex-1 items-center justify-center gap-2 text-xs text-[var(--gb-muted)]">
+            <Loader2 className="h-4 w-4 animate-spin text-[var(--gb-primary)]" />
+            <span>モジュール Diff を読み込み中...</span>
+          </div>
+        ) : error ? (
+          <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
+            <AlertCircle className="h-7 w-7 text-[var(--gb-error)]" />
+            <p className="max-w-lg text-xs text-[var(--gb-fg)]">{error}</p>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setLocalReloadCounter((n) => n + 1)}
+                className="flex items-center gap-1.5 rounded-md border border-[var(--gb-border)] bg-[var(--gb-surface)] px-3 py-1.5 text-xs text-[var(--gb-fg)] hover:bg-[var(--gb-elevated)]"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span>再読み込み</span>
+              </button>
+              <button
+                type="button"
+                onClick={onBackToGraph}
+                className="rounded-md border border-[var(--gb-border)] bg-[var(--gb-surface)] px-3 py-1.5 text-xs text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
+              >
+                ← Graph 画面へ戻る
+              </button>
+            </div>
+          </div>
+        ) : flattened.items.length === 0 ? (
+          <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
+            <FileCode2 className="h-7 w-7 text-[var(--gb-muted)]" />
+            <p className="text-xs text-[var(--gb-muted)]">
+              表示対象の変更差分がありません（{targetLabel}）。
+            </p>
+            {selection.kind !== "all" && (
+              <button
+                type="button"
+                onClick={() => setSelection({ kind: "all" })}
+                className="rounded-md border border-[var(--gb-border)] bg-[var(--gb-surface)] px-3 py-1.5 text-xs text-[var(--gb-fg)] hover:bg-[var(--gb-elevated)]"
+              >
+                All Modules Stream に戻す
+              </button>
+            )}
+          </div>
+        ) : (
+          <div className="relative flex min-h-0 flex-1 overflow-hidden">
+            {/* Virtualized Scroll Viewport */}
+            <div className="relative min-w-0 flex-1 overflow-hidden">
+              {stickyFile && (
+                <div className="pointer-events-auto absolute inset-x-0 top-0 z-20">
+                  <FileStreamHeader file={stickyFile} targetLabel={targetLabel} sticky />
+                </div>
+              )}
+
+              <div
+                ref={scrollContainerRef}
+                onWheel={() => {
+                  programmaticJumpBlockRef.current = null;
+                }}
+                onPointerDown={() => {
+                  programmaticJumpBlockRef.current = null;
+                }}
+                className="h-full w-full overflow-y-auto overflow-x-hidden bg-[var(--gb-bg)]"
+              >
+                <div
+                  style={{
+                    height: `${virtualizer.getTotalSize()}px`,
+                    position: "relative",
+                    width: "100%",
+                  }}
+                >
+                  {virtualItems.map((virtualItem) => {
+                    const item = flattened.items[virtualItem.index];
+                    return (
+                      <div
+                        key={item.id}
+                        data-index={virtualItem.index}
+                        ref={renderInlineSlot ? virtualizer.measureElement : undefined}
+                        style={{
+                          position: "absolute",
+                          top: 0,
+                          left: 0,
+                          width: "100%",
+                          transform: `translateY(${virtualItem.start}px)`,
+                        }}
+                      >
+                        <VirtualizedDiffRow
+                          item={item}
+                          targetLabel={targetLabel}
+                          activeAnchor={activeAnchor}
+                          onSelectLine={handleSelectLine}
+                          onExpandHunk={handleExpandHunk}
+                          renderInlineSlot={renderInlineSlot}
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+
+            {/* Interactive Right-Edge Change Minimap */}
+            <DiffMinimap
+              bars={minimapBars}
+              viewportBand={viewportBand}
+              totalRows={flattened.totalStreamRows}
+              onJumpRatio={handleMinimapJumpRatio}
+            />
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}
+
+interface FileStreamHeaderProps {
+  file: FullFileDiff;
+  targetLabel: string;
+  sticky?: boolean;
+}
+
+function FileStreamHeader({ file, targetLabel, sticky = false }: FileStreamHeaderProps) {
+  const meta = getFileStatusMeta(file.status);
+  return (
+    <div
+      style={{ height: `${FILE_HEADER_HEIGHT}px` }}
+      className={`flex items-center justify-between gap-3 border-b border-[var(--gb-border)] px-3 text-xs ${
+        sticky ? "bg-[var(--gb-surface)] shadow-sm" : "border-t bg-[var(--gb-surface)]/95"
+      }`}
+    >
+      <div className="flex min-w-0 items-center gap-2">
+        <span
+          className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${meta.tagClass}`}
+        >
+          {meta.tag}
+        </span>
+        <span className="truncate font-mono font-medium text-[var(--gb-fg)]">
+          {file.old_path ? `${file.old_path} → ${file.path}` : file.path}
+        </span>
+        <span className="shrink-0 rounded-full border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2 py-0.5 font-mono text-[10px] text-[var(--gb-muted)]">
+          {targetLabel}
+        </span>
+        {file.is_binary && (
+          <span className="shrink-0 rounded border border-purple-500/40 bg-purple-500/15 px-1.5 py-0.5 font-mono text-[10px] text-purple-300">
+            BINARY
+          </span>
+        )}
+      </div>
+
+      <div className="flex shrink-0 items-center gap-2 font-mono text-[11px] tabular-nums">
+        <span className="text-emerald-400">+{file.additions}</span>
+        <span className="text-red-400">-{file.deletions}</span>
+      </div>
+    </div>
+  );
+}
+
+interface VirtualizedDiffRowProps {
+  item: ReturnType<typeof flattenDiffStream>["items"][number];
+  targetLabel: string;
+  activeAnchor: CodeAnchor | null | undefined;
+  onSelectLine: (filePath: string, e: MouseEvent, lineNo: number | null) => void;
+  onExpandHunk: (hunkId: string) => void;
+  renderInlineSlot?: (filePath: string, row: SplitDiffRow) => ReactNode;
+}
+
+function VirtualizedDiffRow({
+  item,
+  targetLabel,
+  activeAnchor,
+  onSelectLine,
+  onExpandHunk,
+  renderInlineSlot,
+}: VirtualizedDiffRowProps) {
+  switch (item.kind) {
+    case "file-header":
+      return <FileStreamHeader file={item.file} targetLabel={targetLabel} />;
+
+    case "split-row": {
+      const lineNo = resolveRowLineNumber(item.row);
+      const isSelected = isLineInAnchor(item.file.path, lineNo, activeAnchor);
+      const slot = renderInlineSlot?.(item.file.path, item.row) ?? null;
+
+      return (
+        <div>
+          <SplitDiffRowView
+            row={item.row}
+            isSelected={isSelected}
+            onSelectLine={(e, clickedLine) => onSelectLine(item.file.path, e, clickedLine)}
+          />
+          {slot}
         </div>
+      );
+    }
+
+    case "unified-row": {
+      const lineNo = resolveRowLineNumber(item.row, item.side);
+      const isSelected = isLineInAnchor(item.file.path, lineNo, activeAnchor);
+      const slot = item.isLastRowOfSplit
+        ? (renderInlineSlot?.(item.file.path, item.row) ?? null)
+        : null;
+
+      return (
+        <div>
+          <UnifiedDiffRowView
+            side={item.side}
+            lineNoOld={item.lineNoOld}
+            lineNoNew={item.lineNoNew}
+            marker={item.marker}
+            text={item.text}
+            tokens={item.tokens}
+            isSelected={isSelected}
+            onSelectLine={(e, clickedLine) => onSelectLine(item.file.path, e, clickedLine)}
+          />
+          {slot}
+        </div>
+      );
+    }
+
+    case "collapsed-hunk":
+      return (
         <button
           type="button"
-          onClick={onBackToGraph}
-          className="rounded-md border border-[var(--gb-border)] bg-[var(--gb-surface)] px-4 py-2 text-xs font-medium text-[var(--gb-fg)] hover:bg-[var(--gb-elevated)]"
+          onClick={() => onExpandHunk(item.hunkId)}
+          className="flex h-[28px] w-full items-center justify-center gap-1.5 border-y border-[var(--gb-border)]/60 bg-[var(--gb-surface)]/70 font-mono text-[11px] text-[var(--gb-primary)] hover:bg-[var(--gb-elevated)]"
         >
-          ← Graph 画面へ戻る
+          <UnfoldVertical className="h-3.5 w-3.5" />
+          <span>Show {item.hiddenCount} unchanged lines</span>
         </button>
-      </section>
+      );
+
+    case "binary-notice":
+      return (
+        <div className="flex h-[56px] items-center justify-center border-b border-[var(--gb-border)]/40 bg-[var(--gb-surface)]/40 px-4 font-mono text-xs text-[var(--gb-muted)]">
+          Binary file ({item.file.status}) — text diff is not shown
+        </div>
+      );
+
+    case "empty-file-notice":
+      return (
+        <div className="flex h-[56px] items-center justify-center border-b border-[var(--gb-border)]/40 bg-[var(--gb-surface)]/40 px-4 font-mono text-xs text-[var(--gb-muted)]">
+          Empty file (0 lines)
+        </div>
+      );
+  }
+}
+
+interface EmptyDiffPlaceholderProps {
+  title: string;
+  description: string;
+  onBackToGraph: () => void;
+}
+
+function EmptyDiffPlaceholder({ title, description, onBackToGraph }: EmptyDiffPlaceholderProps) {
+  return (
+    <div className="flex flex-1 flex-col items-center justify-center gap-4 p-6 text-center">
+      <div className="flex h-12 w-12 items-center justify-center rounded-xl border border-[var(--gb-border)] bg-[var(--gb-surface)] text-[var(--gb-teal)]">
+        <FileCode2 className="h-6 w-6" />
+      </div>
+      <div className="max-w-lg space-y-2">
+        <h2 className="text-base font-semibold text-[var(--gb-fg)]">{title}</h2>
+        <p className="text-xs text-[var(--gb-muted)]">{description}</p>
+      </div>
+      <button
+        type="button"
+        onClick={onBackToGraph}
+        className="flex items-center gap-1 rounded-md border border-[var(--gb-border)] bg-[var(--gb-surface)] px-4 py-2 text-xs font-medium text-[var(--gb-fg)] hover:bg-[var(--gb-elevated)]"
+      >
+        <span>← Graph 画面へ戻る</span>
+        <ChevronRight className="h-3.5 w-3.5" />
+      </button>
     </div>
   );
 }
