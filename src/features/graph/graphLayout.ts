@@ -669,3 +669,30 @@ export function resolveCompareBaseTarget(
 
   return null;
 }
+
+/**
+ * Filter commits in real time by message subject/body, author name/email, SHA, or attached ref names.
+ */
+export function filterCommits(commits: CommitNode[], query: string): CommitNode[] {
+  const normalized = query.trim().toLowerCase();
+  if (!normalized) return commits;
+  return commits.filter((commit) => {
+    if (commit.message_subject.toLowerCase().includes(normalized)) return true;
+    if (commit.message_body.toLowerCase().includes(normalized)) return true;
+    if (commit.author_name.toLowerCase().includes(normalized)) return true;
+    if (commit.author_email.toLowerCase().includes(normalized)) return true;
+    if (commit.oid.toLowerCase().includes(normalized)) return true;
+    if (commit.short_oid.toLowerCase().includes(normalized)) return true;
+    return commit.refs.some((refItem) => refItem.short_name.toLowerCase().includes(normalized));
+  });
+}
+
+/**
+ * Extract numeric stash index from a stash RefItem (e.g. `refs/stash@{2}`).
+ */
+export function parseStashIndex(refItem: RefItem, fallbackIndex = 0): number {
+  const match = /stash@\{(\d+)\}/.exec(refItem.name) ?? /stash@\{(\d+)\}/.exec(refItem.short_name);
+  if (!match) return fallbackIndex;
+  const parsed = Number.parseInt(match[1], 10);
+  return Number.isNaN(parsed) ? fallbackIndex : parsed;
+}

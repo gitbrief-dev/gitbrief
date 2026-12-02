@@ -6,6 +6,7 @@ import {
   buildVerticalBezierPath,
   buildVerticalGraphLayout,
   computeHorizontalVisibleRange,
+  filterCommits,
   formatRelativeTime,
   getCommitDisplayRefs,
   getLaneColor,
@@ -13,9 +14,17 @@ import {
   hasStackedRefPills,
   LANE_COLORS,
   orderCommitsChronologically,
+  parseStashIndex,
   resolveCompareBaseTarget,
 } from "./graphLayout";
 import { PREVIEW_GRAPH_SNAPSHOT } from "./mockData";
+import {
+  deriveRepoFolderName,
+  hasGithubRemote,
+  loadRecentRepos,
+  recordRecentRepo,
+  removeRecentRepo,
+} from "./recentRepos";
 
 function makeCommit(overrides: Partial<CommitNode> & { oid: string }): CommitNode {
   return {
@@ -269,5 +278,81 @@ describe("graphLayout pure geometry & helpers", () => {
 
     const range = computeHorizontalVisibleRange(400, 1200, 208, 280);
     expect(range).toEqual({ startX: 120, endX: 1672 });
+  });
+
+  it("filters commits by message, author, SHA, or ref name and parses stash index", () => {
+    const commits = PREVIEW_GRAPH_SNAPSHOT.commits;
+    expect(filterCommits(commits, "")).toHaveLength(commits.length);
+    expect(filterCommits(commits, "a-tanaka").every((c) => c.author_name === "a-tanaka")).toBe(
+      true,
+    );
+    expect(filterCommits(commits, "d4f8a12").map((c) => c.short_oid)).toEqual(["d4f8a12"]);
+    expect(filterCommits(commits, "v0.2.0").map((c) => c.short_oid)).toEqual(["9ab56c7"]);
+    expect(filterCommits(commits, "MINIMAP").length).toBeGreaterThanOrEqual(2);
+
+    expect(
+      parseStashIndex(
+        {
+          name: "refs/stash@{3}",
+          short_name: "stash@{3}",
+          kind: "stash",
+          target_oid: "abc",
+          is_head: false,
+          lane_hint: 0,
+        },
+        0,
+      ),
+    ).toBe(3);
+    expect(
+      parseStashIndex(
+        {
+          name: "refs/stash",
+          short_name: "stash@{1}: wip",
+          kind: "stash",
+          target_oid: "abc",
+          is_head: false,
+          lane_hint: 0,
+        },
+        0,
+      ),
+    ).toBe(1);
+  });
+
+  it("derives clone folder names, detects GitHub remotes, and persists recent repos", () => {
+    expect(deriveRepoFolderName("https://github.com/kkm-horikawa/gitbrief.git")).toBe("gitbrief");
+    expect(deriveRepoFolderName("git@github.com:kkm-horikawa/gitbrief.git/")).toBe("gitbrief");
+    expect(hasGithubRemote("https://github.com/kkm-horikawa/gitbrief.git")).toBe(true);
+    expect(hasGithubRemote("https://gitlab.com/org/repo.git")).toBe(false);
+    expect(hasGithubRemote(null)).toBe(false);
+
+    const store = new Map<string, string>();
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    (globalThis as { window?: unknown }).window = {
+      localStorage: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          store.set(k, v);
+        },
+      },
+    };
+
+    try {
+      expect(loadRecentRepos()).toEqual([]);
+      recordRecentRepo(
+        { path: "/repos/a", name: "a", head_branch: "main" },
+        "2026-12-01T10:00:00Z",
+      );
+      recordRecentRepo(
+        { path: "/repos/b", name: "b", head_branch: "feat/x" },
+        "2026-12-02T10:00:00Z",
+      );
+      const list = loadRecentRepos();
+      expect(list.map((r) => r.path)).toEqual(["/repos/b", "/repos/a"]);
+
+      const afterDelete = removeRecentRepo("/repos/b");
+      expect(afterDelete.map((r) => r.path)).toEqual(["/repos/a"]);
+    } finally {
+      (globalThis as { window?: unknown }).window = prevWindow;
+    }
   });
 });

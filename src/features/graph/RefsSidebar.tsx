@@ -3,19 +3,25 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  CircleDot,
   Cloud,
+  ExternalLink,
   FileDiff,
   Folder,
+  GitBranchPlus,
   GitPullRequest,
+  Loader2,
   Monitor,
+  Plus,
   Tag,
+  Trash2,
 } from "lucide-react";
-import type { ReactNode } from "react";
+import { type FormEvent, type ReactNode, useState } from "react";
 import type { RefItem } from "../../generated/bindings";
-import { getLaneColor, groupRefsByKind } from "./graphLayout";
+import { getLaneColor, groupRefsByKind, parseStashIndex } from "./graphLayout";
 import type { PrIssueItem, SidebarSectionKey } from "./types";
 
-interface RefsSidebarProps {
+export interface RefsSidebarProps {
   sidebarOpen: boolean;
   onToggleSidebar: () => void;
   refs: RefItem[];
@@ -24,10 +30,33 @@ interface RefsSidebarProps {
   activeRefName: string | null;
   commitLaneByOid: Record<string, number>;
   prIssues: PrIssueItem[];
+  prIssuesLoading?: boolean;
+  prIssuesError?: string | null;
+  ghAvailable?: boolean;
   collapsedSections: Record<SidebarSectionKey, boolean>;
   onToggleSection: (section: SidebarSectionKey) => void;
   onSelectRef: (refItem: RefItem) => void;
   onOpenWorkingTreeDiff: () => void;
+  onSelectPrIssue?: (item: PrIssueItem) => void;
+  onCheckoutRef?: ((refName: string) => Promise<void>) | ((refName: string) => void);
+  onDeleteBranch?:
+    | ((branchName: string, force: boolean) => Promise<boolean>)
+    | ((branchName: string, force: boolean) => Promise<void>)
+    | ((branchName: string, force: boolean) => boolean)
+    | ((branchName: string, force: boolean) => void);
+  onOpenCreateBranch?: () => void;
+  onOpenCreateTag?: () => void;
+  onStashSave?:
+    | ((message: string | null, includeUntracked: boolean) => Promise<boolean>)
+    | ((message: string | null, includeUntracked: boolean) => Promise<void>)
+    | ((message: string | null, includeUntracked: boolean) => boolean)
+    | ((message: string | null, includeUntracked: boolean) => void);
+  onStashApply?:
+    | ((stashIndex: number, pop: boolean) => Promise<void>)
+    | ((stashIndex: number, pop: boolean) => void);
+  onStashDrop?: ((stashIndex: number) => Promise<void>) | ((stashIndex: number) => void);
+  onSwitchWorktree?: ((worktreePath: string) => Promise<void>) | ((worktreePath: string) => void);
+  mutationBusy?: boolean;
 }
 
 interface SectionBlockProps {
@@ -37,6 +66,7 @@ interface SectionBlockProps {
   icon: ReactNode;
   collapsed: boolean;
   onToggle: (section: SidebarSectionKey) => void;
+  headerAction?: ReactNode;
   children: ReactNode;
 }
 
@@ -47,29 +77,33 @@ function SectionBlock({
   icon,
   collapsed,
   onToggle,
+  headerAction,
   children,
 }: SectionBlockProps) {
   return (
     <div className="border-b border-[var(--gb-border)]/40 py-2 last:border-b-0">
-      <button
-        type="button"
-        onClick={() => onToggle(sectionKey)}
-        className="flex w-full items-center justify-between px-3 py-1 text-[11px] font-semibold tracking-wider text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
-        aria-expanded={!collapsed}
-      >
-        <span className="flex items-center gap-1.5">
-          {icon}
-          <span>
-            {title}
-            {count !== undefined ? ` (${count})` : ""}
+      <div className="flex items-center justify-between pr-2">
+        <button
+          type="button"
+          onClick={() => onToggle(sectionKey)}
+          className="flex min-w-0 flex-1 items-center justify-between px-3 py-1 text-[11px] font-semibold tracking-wider text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
+          aria-expanded={!collapsed}
+        >
+          <span className="flex items-center gap-1.5 truncate">
+            {icon}
+            <span className="truncate">
+              {title}
+              {count !== undefined ? ` (${count})` : ""}
+            </span>
           </span>
-        </span>
-        {collapsed ? (
-          <ChevronRight className="h-3 w-3 opacity-70" />
-        ) : (
-          <ChevronDown className="h-3 w-3 opacity-70" />
-        )}
-      </button>
+          {collapsed ? (
+            <ChevronRight className="h-3 w-3 shrink-0 opacity-70" />
+          ) : (
+            <ChevronDown className="h-3 w-3 shrink-0 opacity-70" />
+          )}
+        </button>
+        {headerAction && <div className="shrink-0">{headerAction}</div>}
+      </div>
       {!collapsed && <div className="mt-1 space-y-0.5 px-2">{children}</div>}
     </div>
   );
@@ -84,11 +118,30 @@ export function RefsSidebar({
   activeRefName,
   commitLaneByOid,
   prIssues,
+  prIssuesLoading = false,
+  prIssuesError = null,
+  ghAvailable,
   collapsedSections,
   onToggleSection,
   onSelectRef,
   onOpenWorkingTreeDiff,
+  onSelectPrIssue,
+  onCheckoutRef,
+  onDeleteBranch,
+  onOpenCreateBranch,
+  onOpenCreateTag,
+  onStashSave,
+  onStashApply,
+  onStashDrop,
+  onSwitchWorktree,
+  mutationBusy = false,
 }: RefsSidebarProps) {
+  const [confirmDeleteBranch, setConfirmDeleteBranch] = useState<string | null>(null);
+  const [confirmDropStash, setConfirmDropStash] = useState<number | null>(null);
+  const [stashFormOpen, setStashFormOpen] = useState(false);
+  const [stashMessage, setStashMessage] = useState("");
+  const [stashIncludeUntracked, setStashIncludeUntracked] = useState(true);
+
   if (!sidebarOpen) {
     return (
       <div className="flex w-9 shrink-0 flex-col items-center border-r border-[var(--gb-border)] bg-[var(--gb-surface)] py-2">
@@ -111,40 +164,215 @@ export function RefsSidebar({
     return getLaneColor(lane);
   };
 
-  const renderRefButton = (refItem: RefItem, iconNode: ReactNode) => {
+  async function handleStashSubmit(e: FormEvent) {
+    e.preventDefault();
+    if (!onStashSave) return;
+    const msg = stashMessage.trim() || null;
+    const result = await onStashSave(msg, stashIncludeUntracked);
+    if (result !== false) {
+      setStashMessage("");
+      setStashFormOpen(false);
+    }
+  }
+
+  const renderBranchRow = (refItem: RefItem, iconNode: ReactNode, allowDelete: boolean) => {
     const isActive =
       activeRefName === refItem.name ||
       (activeRefName === null && refItem.is_head && selectedCommitOid === refItem.target_oid);
+    const isConfirmingDelete = allowDelete && confirmDeleteBranch === refItem.short_name;
+    const checkoutTarget = refItem.kind === "remote_branch" ? refItem.name : refItem.short_name;
 
     return (
-      <button
-        key={refItem.name}
-        type="button"
-        onClick={() => onSelectRef(refItem)}
-        title={`${refItem.name} → ${refItem.target_oid.slice(0, 7)}`}
-        className={`flex w-full items-center justify-between gap-2 rounded-md px-2 py-1 text-left text-xs transition-colors ${
-          isActive
-            ? "bg-[var(--gb-elevated)] text-[var(--gb-fg)] ring-1 ring-[var(--gb-border)]"
-            : "text-[var(--gb-fg)]/85 hover:bg-[var(--gb-elevated)]/70 hover:text-[var(--gb-fg)]"
-        }`}
-      >
-        <span className="flex min-w-0 items-center gap-2">
-          {iconNode}
-          <span className="truncate font-mono text-[11.5px]">{refItem.short_name}</span>
-        </span>
-        {refItem.is_head && (
-          <span className="shrink-0 rounded border border-[var(--gb-border)] bg-[var(--gb-bg)] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[var(--gb-muted)]">
-            HEAD
-          </span>
+      <div key={refItem.name} className="space-y-1">
+        <div
+          className={`group flex items-center justify-between gap-1 rounded-md px-1.5 py-0.5 text-xs transition-colors ${
+            isActive
+              ? "bg-[var(--gb-elevated)] text-[var(--gb-fg)] ring-1 ring-[var(--gb-border)]"
+              : "text-[var(--gb-fg)]/85 hover:bg-[var(--gb-elevated)]/70 hover:text-[var(--gb-fg)]"
+          }`}
+        >
+          <button
+            type="button"
+            onClick={() => onSelectRef(refItem)}
+            title={`${refItem.name} → ${refItem.target_oid.slice(0, 7)}`}
+            className="flex min-w-0 flex-1 items-center gap-2 py-0.5 text-left"
+          >
+            {iconNode}
+            <span className="truncate font-mono text-[11.5px]">{refItem.short_name}</span>
+          </button>
+
+          <div className="flex shrink-0 items-center gap-1">
+            {refItem.is_head ? (
+              <span className="rounded border border-[var(--gb-border)] bg-[var(--gb-bg)] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[var(--gb-muted)]">
+                HEAD
+              </span>
+            ) : (
+              <>
+                {onCheckoutRef && (
+                  <button
+                    type="button"
+                    disabled={mutationBusy}
+                    onClick={() => void onCheckoutRef(checkoutTarget)}
+                    aria-label={`チェックアウト ${refItem.short_name}`}
+                    title={`${refItem.short_name} をチェックアウト`}
+                    className="rounded border border-[var(--gb-border)]/80 bg-[var(--gb-bg)]/80 px-1.5 py-0.5 text-[10px] font-medium text-[var(--gb-fg)] opacity-85 transition-opacity hover:border-[var(--gb-primary)] hover:opacity-100 disabled:opacity-40"
+                  >
+                    Checkout
+                  </button>
+                )}
+                {allowDelete && onDeleteBranch && (
+                  <button
+                    type="button"
+                    disabled={mutationBusy}
+                    onClick={() =>
+                      setConfirmDeleteBranch(isConfirmingDelete ? null : refItem.short_name)
+                    }
+                    aria-label={`削除 ${refItem.short_name}`}
+                    title={`${refItem.short_name} を削除`}
+                    className="rounded p-1 text-[var(--gb-muted)] opacity-75 hover:bg-[var(--gb-error)]/15 hover:text-[var(--gb-error)] hover:opacity-100 disabled:opacity-40"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+
+        {isConfirmingDelete && onDeleteBranch && (
+          <div className="flex items-center justify-between gap-1 rounded border border-[var(--gb-error)]/40 bg-[var(--gb-error)]/10 px-2 py-1 text-[10.5px]">
+            <span className="truncate text-[var(--gb-error)]">削除?</span>
+            <div className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                disabled={mutationBusy}
+                onClick={async () => {
+                  const ok = await onDeleteBranch(refItem.short_name, false);
+                  if (ok !== false) setConfirmDeleteBranch(null);
+                }}
+                className="rounded bg-[var(--gb-error)] px-1.5 py-0.5 font-medium text-white hover:opacity-90 disabled:opacity-50"
+              >
+                削除
+              </button>
+              <button
+                type="button"
+                disabled={mutationBusy}
+                onClick={async () => {
+                  const ok = await onDeleteBranch(refItem.short_name, true);
+                  if (ok !== false) setConfirmDeleteBranch(null);
+                }}
+                title="未マージでも強制削除 (-D)"
+                className="rounded border border-[var(--gb-error)]/60 px-1.5 py-0.5 font-medium text-[var(--gb-error)] hover:bg-[var(--gb-error)]/20 disabled:opacity-50"
+              >
+                強制
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteBranch(null)}
+                className="rounded px-1 py-0.5 text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
+              >
+                取消
+              </button>
+            </div>
+          </div>
         )}
-      </button>
+      </div>
     );
+  };
+
+  const renderPrIssuesBody = () => {
+    if (prIssuesLoading) {
+      return (
+        <div className="flex items-center gap-1.5 px-2 py-1 text-[11px] text-[var(--gb-muted)]">
+          <Loader2 className="h-3 w-3 animate-spin text-[var(--gb-primary)]" />
+          <span>PR / Issue を読み込み中...</span>
+        </div>
+      );
+    }
+
+    if (prIssues.length === 0) {
+      if (ghAvailable === false || prIssuesError) {
+        return (
+          <div className="px-2 py-1 text-[11px] text-[var(--gb-muted)]">
+            gh CLI 未接続・GitHub リモートなし
+          </div>
+        );
+      }
+      return (
+        <div className="px-2 py-1 text-[11px] text-[var(--gb-muted)]">
+          0件 (オープン中の PR / Issue なし)
+        </div>
+      );
+    }
+
+    return prIssues.map((item) => {
+      const matchedBranch = item.branch
+        ? grouped.local.find((r) => r.short_name === item.branch)
+        : undefined;
+      const isIssue = item.kind === "issue";
+
+      return (
+        <div
+          key={`${item.kind ?? "pr"}-${item.number}`}
+          className="flex items-start gap-1 rounded-md hover:bg-[var(--gb-elevated)]/70"
+        >
+          <button
+            type="button"
+            onClick={() => onSelectPrIssue?.(item)}
+            title={`#${item.number} ${item.title}${item.baseRef ? ` (base: ${item.baseRef})` : ""}`}
+            className="flex min-w-0 flex-1 flex-col gap-0.5 px-2 py-1 text-left text-xs text-[var(--gb-fg)]/90 hover:text-[var(--gb-fg)]"
+          >
+            <div className="flex min-w-0 items-center gap-1.5">
+              {isIssue ? (
+                <CircleDot className="h-3.5 w-3.5 shrink-0 text-[var(--gb-success)]" />
+              ) : (
+                <GitPullRequest
+                  className={`h-3.5 w-3.5 shrink-0 ${
+                    matchedBranch ? "text-[var(--gb-teal)]" : "text-[var(--gb-primary)]"
+                  }`}
+                />
+              )}
+              <span className="truncate">
+                <span className="font-mono text-[var(--gb-muted)]">#{item.number}</span>{" "}
+                {item.title}
+              </span>
+            </div>
+
+            {(matchedBranch || item.branch || item.baseRef) && (
+              <div className="flex flex-wrap items-center gap-1 pl-5 font-mono text-[10px] text-[var(--gb-muted)]">
+                {matchedBranch && (
+                  <span className="rounded border border-[var(--gb-teal)]/40 bg-[var(--gb-teal)]/15 px-1 py-0.2 text-[var(--gb-teal)]">
+                    一致: {matchedBranch.short_name}
+                  </span>
+                )}
+                {!matchedBranch && item.branch && <span className="truncate">{item.branch}</span>}
+                {item.baseRef && <span className="truncate">→ {item.baseRef}</span>}
+              </div>
+            )}
+          </button>
+
+          {item.url && (
+            <a
+              href={item.url}
+              target="_blank"
+              rel="noreferrer"
+              onClick={(e) => e.stopPropagation()}
+              aria-label={`#${item.number} を GitHub で開く`}
+              title="GitHub で開く"
+              className="mt-1 mr-1 shrink-0 rounded p-1 text-[var(--gb-muted)] hover:bg-[var(--gb-bg)] hover:text-[var(--gb-fg)]"
+            >
+              <ExternalLink className="h-3 w-3" />
+            </a>
+          )}
+        </div>
+      );
+    });
   };
 
   return (
     <aside
       aria-label="REPOS & REFS"
-      className="flex w-56 shrink-0 flex-col border-r border-[var(--gb-border)] bg-[var(--gb-surface)]"
+      className="flex w-60 shrink-0 flex-col border-r border-[var(--gb-border)] bg-[var(--gb-surface)]"
     >
       <div className="flex h-9 shrink-0 items-center justify-between border-b border-[var(--gb-border)] px-3 text-[11px] font-semibold tracking-wider text-[var(--gb-muted)]">
         <span>REPOS &amp; REFS</span>
@@ -183,17 +411,31 @@ export function RefsSidebar({
           icon={<Monitor className="h-3.5 w-3.5" />}
           collapsed={collapsedSections.local}
           onToggle={onToggleSection}
+          headerAction={
+            onOpenCreateBranch ? (
+              <button
+                type="button"
+                onClick={onOpenCreateBranch}
+                aria-label="新規ブランチを作成"
+                title="+ Branch"
+                className="rounded p-0.5 text-[var(--gb-muted)] hover:bg-[var(--gb-elevated)] hover:text-[var(--gb-fg)]"
+              >
+                <GitBranchPlus className="h-3.5 w-3.5" />
+              </button>
+            ) : undefined
+          }
         >
           {grouped.local.length === 0 ? (
             <div className="px-2 py-1 text-[11px] text-[var(--gb-muted)]">ブランチなし</div>
           ) : (
             grouped.local.map((refItem) =>
-              renderRefButton(
+              renderBranchRow(
                 refItem,
                 <span
                   className="h-2 w-2 shrink-0 rounded-full"
                   style={{ backgroundColor: resolveRefColor(refItem) }}
                 />,
+                true,
               ),
             )
           )}
@@ -210,9 +452,10 @@ export function RefsSidebar({
             <div className="px-2 py-1 text-[11px] text-[var(--gb-muted)]">リモートブランチなし</div>
           ) : (
             grouped.remote.map((refItem) =>
-              renderRefButton(
+              renderBranchRow(
                 refItem,
                 <span className="h-2 w-2 shrink-0 rotate-45 border border-[var(--gb-muted)]/70" />,
+                false,
               ),
             )
           )}
@@ -221,39 +464,12 @@ export function RefsSidebar({
         <SectionBlock
           sectionKey="pr_issues"
           title="PR & ISSUES"
-          count={prIssues.length === 0 ? 0 : undefined}
+          count={prIssuesLoading ? undefined : prIssues.length}
           icon={<GitPullRequest className="h-3.5 w-3.5" />}
           collapsed={collapsedSections.pr_issues}
           onToggle={onToggleSection}
         >
-          {prIssues.length === 0 ? (
-            <div className="px-2 py-1 text-[11px] text-[var(--gb-muted)]">
-              未接続（Phase 2 で gh 連携）
-            </div>
-          ) : (
-            prIssues.map((item) => {
-              const matchedBranch = item.branch
-                ? grouped.local.find((r) => r.short_name === item.branch)
-                : undefined;
-              return (
-                <button
-                  key={item.number}
-                  type="button"
-                  onClick={() => {
-                    if (matchedBranch) onSelectRef(matchedBranch);
-                  }}
-                  disabled={!matchedBranch}
-                  className="flex w-full items-center gap-2 rounded-md px-2 py-1 text-left text-xs text-[var(--gb-fg)]/85 hover:bg-[var(--gb-elevated)]/70 disabled:cursor-default disabled:opacity-75"
-                >
-                  <GitPullRequest className="h-3.5 w-3.5 shrink-0 text-[var(--gb-muted)]" />
-                  <span className="truncate">
-                    <span className="font-mono text-[var(--gb-muted)]">#{item.number}</span>{" "}
-                    {item.title}
-                  </span>
-                </button>
-              );
-            })
-          )}
+          {renderPrIssuesBody()}
         </SectionBlock>
 
         <SectionBlock
@@ -262,16 +478,58 @@ export function RefsSidebar({
           icon={<Tag className="h-3.5 w-3.5" />}
           collapsed={collapsedSections.tags}
           onToggle={onToggleSection}
+          headerAction={
+            onOpenCreateTag ? (
+              <button
+                type="button"
+                onClick={onOpenCreateTag}
+                aria-label="新規タグを作成"
+                title="+ Tag"
+                className="rounded p-0.5 text-[var(--gb-muted)] hover:bg-[var(--gb-elevated)] hover:text-[var(--gb-fg)]"
+              >
+                <Plus className="h-3.5 w-3.5" />
+              </button>
+            ) : undefined
+          }
         >
           {grouped.tags.length === 0 ? (
             <div className="px-2 py-1 text-[11px] text-[var(--gb-muted)]">タグなし</div>
           ) : (
-            grouped.tags.map((refItem) =>
-              renderRefButton(
-                refItem,
-                <Tag className="h-3 w-3 shrink-0 text-[var(--gb-amber)]/80" />,
-              ),
-            )
+            grouped.tags.map((refItem) => {
+              const isActive = activeRefName === refItem.name;
+              return (
+                <div
+                  key={refItem.name}
+                  className={`flex items-center justify-between gap-1 rounded-md px-1.5 py-0.5 text-xs ${
+                    isActive
+                      ? "bg-[var(--gb-elevated)] text-[var(--gb-fg)] ring-1 ring-[var(--gb-border)]"
+                      : "text-[var(--gb-fg)]/85 hover:bg-[var(--gb-elevated)]/70"
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => onSelectRef(refItem)}
+                    title={`${refItem.name} → ${refItem.target_oid.slice(0, 7)}`}
+                    className="flex min-w-0 flex-1 items-center gap-2 py-0.5 text-left"
+                  >
+                    <Tag className="h-3 w-3 shrink-0 text-[var(--gb-amber)]/80" />
+                    <span className="truncate font-mono text-[11.5px]">{refItem.short_name}</span>
+                  </button>
+                  {onCheckoutRef && (
+                    <button
+                      type="button"
+                      disabled={mutationBusy}
+                      onClick={() => void onCheckoutRef(refItem.name)}
+                      aria-label={`タグ ${refItem.short_name} をチェックアウト`}
+                      title="Detached HEAD でチェックアウト"
+                      className="shrink-0 rounded border border-[var(--gb-border)]/80 bg-[var(--gb-bg)]/80 px-1.5 py-0.5 text-[10px] font-medium text-[var(--gb-muted)] hover:border-[var(--gb-amber)] hover:text-[var(--gb-fg)] disabled:opacity-40"
+                    >
+                      Checkout
+                    </button>
+                  )}
+                </div>
+              );
+            })
           )}
         </SectionBlock>
 
@@ -282,16 +540,151 @@ export function RefsSidebar({
           icon={<Archive className="h-3.5 w-3.5" />}
           collapsed={collapsedSections.stashes}
           onToggle={onToggleSection}
+          headerAction={
+            onStashSave ? (
+              <button
+                type="button"
+                onClick={() => {
+                  if (collapsedSections.stashes) {
+                    onToggleSection("stashes");
+                  }
+                  setStashFormOpen((prev) => !prev);
+                }}
+                aria-label="Stash 保存"
+                title="+ Stash 保存"
+                className="flex items-center gap-0.5 rounded border border-[var(--gb-border)]/70 bg-[var(--gb-elevated)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--gb-fg)] hover:border-[var(--gb-purple)]"
+              >
+                <Plus className="h-2.5 w-2.5 text-[var(--gb-purple)]" />
+                <span>Stash</span>
+              </button>
+            ) : undefined
+          }
         >
+          {stashFormOpen && onStashSave && (
+            <form
+              onSubmit={(e) => void handleStashSubmit(e)}
+              className="mb-1.5 space-y-1.5 rounded-md border border-[var(--gb-purple)]/40 bg-[var(--gb-bg)] p-2 text-[11px]"
+            >
+              <input
+                type="text"
+                value={stashMessage}
+                onChange={(e) => setStashMessage(e.target.value)}
+                placeholder="Stash メッセージ（任意）"
+                aria-label="Stash メッセージ"
+                className="w-full rounded border border-[var(--gb-border)] bg-[var(--gb-surface)] px-2 py-1 text-[11px] text-[var(--gb-fg)] outline-none focus:border-[var(--gb-purple)]"
+              />
+              <label className="flex items-center gap-1.5 text-[10.5px] text-[var(--gb-muted)]">
+                <input
+                  type="checkbox"
+                  checked={stashIncludeUntracked}
+                  onChange={(e) => setStashIncludeUntracked(e.target.checked)}
+                  className="accent-[var(--gb-purple)]"
+                />
+                <span>untracked も含む</span>
+              </label>
+              <div className="flex items-center justify-end gap-1">
+                <button
+                  type="button"
+                  onClick={() => setStashFormOpen(false)}
+                  className="rounded px-2 py-0.5 text-[10.5px] text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  disabled={mutationBusy}
+                  className="rounded bg-[var(--gb-purple)] px-2 py-0.5 text-[10.5px] font-semibold text-white hover:opacity-90 disabled:opacity-50"
+                >
+                  保存
+                </button>
+              </div>
+            </form>
+          )}
+
           {grouped.stashes.length === 0 ? (
             <div className="px-2 py-1 text-[11px] text-[var(--gb-muted)]">スタッシュなし</div>
           ) : (
-            grouped.stashes.map((refItem) =>
-              renderRefButton(
-                refItem,
-                <Archive className="h-3 w-3 shrink-0 text-[var(--gb-purple)]" />,
-              ),
-            )
+            grouped.stashes.map((refItem, idx) => {
+              const stashIndex = parseStashIndex(refItem, idx);
+              const isConfirmingDrop = confirmDropStash === stashIndex;
+              return (
+                <div
+                  key={refItem.name}
+                  className="space-y-1 rounded-md border border-transparent px-1.5 py-1 hover:border-[var(--gb-border)]/60 hover:bg-[var(--gb-elevated)]/60"
+                >
+                  <button
+                    type="button"
+                    onClick={() => onSelectRef(refItem)}
+                    className="flex w-full items-center gap-1.5 text-left text-xs text-[var(--gb-fg)]/90"
+                    title={`${refItem.name} → ${refItem.target_oid.slice(0, 7)}`}
+                  >
+                    <Archive className="h-3 w-3 shrink-0 text-[var(--gb-purple)]" />
+                    <span className="truncate font-mono text-[11px]">{refItem.short_name}</span>
+                  </button>
+
+                  {(onStashApply || onStashDrop) && (
+                    <div className="flex items-center gap-1 pl-4">
+                      {onStashApply && (
+                        <>
+                          <button
+                            type="button"
+                            disabled={mutationBusy}
+                            onClick={() => void onStashApply(stashIndex, false)}
+                            aria-label={`Apply stash@{${stashIndex}}`}
+                            className="rounded border border-[var(--gb-border)] bg-[var(--gb-bg)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--gb-fg)] hover:border-[var(--gb-primary)] disabled:opacity-40"
+                          >
+                            Apply
+                          </button>
+                          <button
+                            type="button"
+                            disabled={mutationBusy}
+                            onClick={() => void onStashApply(stashIndex, true)}
+                            aria-label={`Pop stash@{${stashIndex}}`}
+                            className="rounded border border-[var(--gb-border)] bg-[var(--gb-bg)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--gb-teal)] hover:border-[var(--gb-teal)] disabled:opacity-40"
+                          >
+                            Pop
+                          </button>
+                        </>
+                      )}
+                      {onStashDrop &&
+                        (isConfirmingDrop ? (
+                          <>
+                            <button
+                              type="button"
+                              disabled={mutationBusy}
+                              onClick={() => {
+                                void onStashDrop(stashIndex);
+                                setConfirmDropStash(null);
+                              }}
+                              aria-label={`Confirm Drop stash@{${stashIndex}}`}
+                              className="rounded bg-[var(--gb-error)] px-1.5 py-0.5 text-[10px] font-semibold text-white hover:opacity-90 disabled:opacity-40"
+                            >
+                              破棄確定
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDropStash(null)}
+                              className="rounded px-1 py-0.5 text-[10px] text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
+                            >
+                              取消
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={mutationBusy}
+                            onClick={() => setConfirmDropStash(stashIndex)}
+                            aria-label={`Drop stash@{${stashIndex}}`}
+                            className="rounded border border-[var(--gb-border)] bg-[var(--gb-bg)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--gb-error)]/90 hover:border-[var(--gb-error)] disabled:opacity-40"
+                          >
+                            Drop
+                          </button>
+                        ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })
           )}
         </SectionBlock>
 
@@ -306,12 +699,40 @@ export function RefsSidebar({
           {grouped.worktrees.length === 0 ? (
             <div className="px-2 py-1 text-[11px] text-[var(--gb-muted)]">Worktree なし</div>
           ) : (
-            grouped.worktrees.map((refItem) =>
-              renderRefButton(
-                refItem,
-                <Folder className="h-3 w-3 shrink-0 text-[var(--gb-teal)]" />,
-              ),
-            )
+            grouped.worktrees.map((refItem) => {
+              const isCurrent = refItem.is_head;
+              return (
+                <button
+                  key={refItem.name}
+                  type="button"
+                  onClick={() => {
+                    if (!isCurrent && onSwitchWorktree) {
+                      void onSwitchWorktree(refItem.name);
+                    } else {
+                      onSelectRef(refItem);
+                    }
+                  }}
+                  title={
+                    isCurrent
+                      ? `現在のワークツリー: ${refItem.name}`
+                      : `ワークツリーへ切り替え: ${refItem.name}`
+                  }
+                  className={`flex w-full items-center justify-between gap-2 rounded-md px-2 py-1 text-left text-xs transition-colors ${
+                    isCurrent
+                      ? "bg-[var(--gb-elevated)] text-[var(--gb-fg)] ring-1 ring-[var(--gb-teal)]/40"
+                      : "text-[var(--gb-fg)]/85 hover:bg-[var(--gb-elevated)]/70 hover:text-[var(--gb-fg)]"
+                  }`}
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    <Folder className="h-3 w-3 shrink-0 text-[var(--gb-teal)]" />
+                    <span className="truncate font-mono text-[11.5px]">{refItem.short_name}</span>
+                  </span>
+                  <span className="shrink-0 rounded border border-[var(--gb-border)] bg-[var(--gb-bg)] px-1.5 py-0.5 font-mono text-[9.5px] text-[var(--gb-muted)]">
+                    {isCurrent ? "現在" : "切替"}
+                  </span>
+                </button>
+              );
+            })
           )}
         </SectionBlock>
       </div>

@@ -1,31 +1,57 @@
 import { AlertCircle, Loader2, RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type {
+  CloneRequest_Deserialize,
   CommitDetail,
   CommitNode,
   GraphSnapshot,
   RangeDetail,
   RefItem,
+  RepoSummary,
+  WorkingTreeStatus,
 } from "../../generated/bindings";
 import {
+  checkoutRef,
+  cloneRepository,
+  createBranch,
+  createTag,
+  deleteBranch,
   fetchCommitDetail,
   fetchGraphSnapshot,
+  fetchPrIssues,
   fetchRangeDetail,
+  fetchWorkingTreeStatus,
   formatGraphError,
+  gitFetch,
+  gitPull,
+  gitPush,
   isTauriRuntime,
+  openRepository,
+  resolvePrDiffTarget,
+  stashApply,
+  stashDrop,
+  stashSave,
 } from "./api";
 import { CommitInspector } from "./CommitInspector";
-import { isCommitHead, resolveCompareBaseTarget } from "./graphLayout";
+import { GraphToolbar, type InlineGraphFormKind } from "./GraphToolbar";
+import { filterCommits, isCommitHead, resolveCompareBaseTarget } from "./graphLayout";
 import { HorizontalGraphView } from "./HorizontalGraphView";
-import {
-  buildPreviewCommitDetail,
-  buildPreviewRangeDetail,
-  PREVIEW_GRAPH_SNAPSHOT,
-  PREVIEW_PR_ISSUES,
-} from "./mockData";
 import { RefsSidebar } from "./RefsSidebar";
-import type { GraphScreenProps, SidebarSectionKey } from "./types";
+import {
+  hasGithubRemote,
+  loadRecentRepos,
+  recordRecentRepo,
+  removeRecentRepo,
+} from "./recentRepos";
+import type {
+  GraphScreenProps,
+  PrIssueItem,
+  RecentRepoEntry,
+  SidebarSectionKey,
+  TreeOrientation,
+} from "./types";
 import { VerticalGraphView } from "./VerticalGraphView";
+import { WelcomeRepoHub } from "./WelcomeRepoHub";
 
 export type { GraphScreenProps, TreeOrientation } from "./types";
 
@@ -46,22 +72,68 @@ export function GraphScreen({
   sidebarOpen,
   onToggleSidebar,
   onOpenDiff,
+  onOpenFileDiff,
   onBriefMe,
+  onChangeOrientation,
+  onOpenRepo,
+  onCloneRepo,
+  onPickRepoFolder,
+  onSwitchWorktree,
+  onSelectPrIssue,
+  onRepoMutated,
+  workingTreeStatus: workingTreeStatusProp,
   prIssuesOverride,
+  prIssuesLoading: prIssuesLoadingProp,
+  prIssuesError: prIssuesErrorProp,
+  ghAvailable: ghAvailableProp,
+  recentReposOverride,
   snapshotOverride,
   detailOverride,
   rangeDetailOverride,
 }: GraphScreenProps) {
   const tauriActive = isTauriRuntime();
-  const isLiveRepo = repo !== null && tauriActive && !snapshotOverride;
 
-  const [snapshot, setSnapshot] = useState<GraphSnapshot>(
-    () => snapshotOverride ?? PREVIEW_GRAPH_SNAPSHOT,
-  );
+  const [internalRepo, setInternalRepo] = useState<RepoSummary | null>(null);
+  const activeRepo = repo ?? internalRepo;
+  const isLiveRepo = activeRepo !== null && tauriActive && !snapshotOverride;
+
+  const [snapshot, setSnapshot] = useState<GraphSnapshot | null>(() => snapshotOverride ?? null);
   const [limit, setLimit] = useState<number>(DEFAULT_SNAPSHOT_LIMIT);
   const [snapshotLoading, setSnapshotLoading] = useState<boolean>(false);
   const [snapshotError, setSnapshotError] = useState<string | null>(null);
-  const [_reloadNonce, setReloadNonce] = useState<number>(0);
+  const [reloadNonce, setReloadNonce] = useState<number>(0);
+
+  const [localOrientation, setLocalOrientation] = useState<TreeOrientation>(orientation);
+  useEffect(() => {
+    setLocalOrientation(orientation);
+  }, [orientation]);
+  const effectiveOrientation = onChangeOrientation ? orientation : localOrientation;
+
+  const handleChangeOrientation = useCallback(
+    (next: TreeOrientation) => {
+      setLocalOrientation(next);
+      onChangeOrientation?.(next);
+    },
+    [onChangeOrientation],
+  );
+
+  const [recentRepos, setRecentRepos] = useState<RecentRepoEntry[]>(
+    () => recentReposOverride ?? loadRecentRepos(),
+  );
+  useEffect(() => {
+    if (recentReposOverride) {
+      setRecentRepos(recentReposOverride);
+    }
+  }, [recentReposOverride]);
+
+  useEffect(() => {
+    if (activeRepo) {
+      setRecentRepos(recordRecentRepo(activeRepo));
+    }
+  }, [activeRepo]);
+
+  const [searchQuery, setSearchQuery] = useState<string>("");
+  const [activeInlineForm, setActiveInlineForm] = useState<InlineGraphFormKind>(null);
 
   const [inspectorOpen, setInspectorOpen] = useState<boolean>(true);
   const [collapsedSections, setCollapsedSections] = useState<Record<SidebarSectionKey, boolean>>(
@@ -69,8 +141,12 @@ export function GraphScreen({
   );
 
   const [selectedCommitOid, setSelectedCommitOid] = useState<string | null>(() => {
-    const initial = snapshotOverride ?? PREVIEW_GRAPH_SNAPSHOT;
-    return initial.commits.find((c) => isCommitHead(c))?.oid ?? initial.commits[0]?.oid ?? null;
+    if (!snapshotOverride) return null;
+    return (
+      snapshotOverride.commits.find((c) => isCommitHead(c))?.oid ??
+      snapshotOverride.commits[0]?.oid ??
+      null
+    );
   });
   const [activeRefName, setActiveRefName] = useState<string | null>(null);
   const [scrollRequest, setScrollRequest] = useState<{
@@ -87,9 +163,26 @@ export function GraphScreen({
   const [rangeLoading, setRangeLoading] = useState<boolean>(false);
   const [rangeError, setRangeError] = useState<string | null>(null);
 
-  // Reset limit and caches when repo changes
+  const [internalWtStatus, setInternalWtStatus] = useState<WorkingTreeStatus | null>(null);
+  const effectiveWtStatus =
+    workingTreeStatusProp !== undefined ? workingTreeStatusProp : internalWtStatus;
+
+  const [internalPrIssues, setInternalPrIssues] = useState<PrIssueItem[]>([]);
+  const [internalPrIssuesLoading, setInternalPrIssuesLoading] = useState<boolean>(false);
+  const [internalPrIssuesError, setInternalPrIssuesError] = useState<string | null>(null);
+
+  const [syncBusyAction, setSyncBusyAction] = useState<"fetch" | "pull" | "push" | null>(null);
+  const [mutationBusy, setMutationBusy] = useState<boolean>(false);
+  const [syncStatusMessage, setSyncStatusMessage] = useState<string | null>(null);
+  const [syncErrorMessage, setSyncErrorMessage] = useState<string | null>(null);
+
+  // Reset limit, search, and caches when repo changes
+  const activeRepoPath = activeRepo?.path ?? null;
   useEffect(() => {
+    void activeRepoPath;
     setLimit(DEFAULT_SNAPSHOT_LIMIT);
+    setSearchQuery("");
+    setActiveInlineForm(null);
     setDetailCache({});
     setRangeCache({});
     setCompareMode(false);
@@ -97,39 +190,33 @@ export function GraphScreen({
     setSnapshotError(null);
     setDetailError(null);
     setRangeError(null);
-  }, []);
+    setSyncStatusMessage(null);
+    setSyncErrorMessage(null);
+    setInternalWtStatus(null);
+  }, [activeRepoPath]);
 
-  // Sync snapshot from override, preview, or live Tauri command
+  // Sync snapshot from override or live Tauri command (never inject dummy commits!)
   useEffect(() => {
+    void reloadNonce;
     if (snapshotOverride) {
       setSnapshot(snapshotOverride);
       setSnapshotLoading(false);
       setSnapshotError(null);
-      setSelectedCommitOid(
-        snapshotOverride.commits.find((c) => isCommitHead(c))?.oid ??
-          snapshotOverride.commits[0]?.oid ??
-          null,
+      setSelectedCommitOid((prev) =>
+        prev && snapshotOverride.commits.some((c) => c.oid === prev)
+          ? prev
+          : (snapshotOverride.commits.find((c) => isCommitHead(c))?.oid ??
+            snapshotOverride.commits[0]?.oid ??
+            null),
       );
       return;
     }
 
-    if (!repo || !tauriActive) {
-      const fallbackSnapshot = repo
-        ? {
-            ...PREVIEW_GRAPH_SNAPSHOT,
-            repo,
-          }
-        : PREVIEW_GRAPH_SNAPSHOT;
-      setSnapshot(fallbackSnapshot);
+    if (!activeRepo || !tauriActive) {
+      setSnapshot(null);
       setSnapshotLoading(false);
       setSnapshotError(null);
-      setSelectedCommitOid((prev) =>
-        prev && fallbackSnapshot.commits.some((c) => c.oid === prev)
-          ? prev
-          : (fallbackSnapshot.commits.find((c) => isCommitHead(c))?.oid ??
-            fallbackSnapshot.commits[0]?.oid ??
-            null),
-      );
+      setSelectedCommitOid(null);
       return;
     }
 
@@ -137,7 +224,7 @@ export function GraphScreen({
     setSnapshotLoading(true);
     setSnapshotError(null);
 
-    void fetchGraphSnapshot(repo.path, limit)
+    void fetchGraphSnapshot(activeRepo.path, limit)
       .then((nextSnapshot) => {
         if (cancelled) return;
         setSnapshot(nextSnapshot);
@@ -154,6 +241,7 @@ export function GraphScreen({
       })
       .catch((err) => {
         if (cancelled) return;
+        setSnapshot(null);
         setSnapshotError(formatGraphError(err));
       })
       .finally(() => {
@@ -165,31 +253,112 @@ export function GraphScreen({
     return () => {
       cancelled = true;
     };
-  }, [repo, tauriActive, snapshotOverride, limit]);
+  }, [activeRepo, tauriActive, snapshotOverride, limit, reloadNonce]);
+
+  // Fetch WorkingTreeStatus when live and not overridden by parent
+  useEffect(() => {
+    void reloadNonce;
+    if (workingTreeStatusProp !== undefined || !isLiveRepo || !activeRepo) {
+      return;
+    }
+    let cancelled = false;
+    void fetchWorkingTreeStatus(activeRepo.path)
+      .then((status) => {
+        if (!cancelled) {
+          setInternalWtStatus(status);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setInternalWtStatus(null);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [workingTreeStatusProp, isLiveRepo, activeRepo, reloadNonce]);
+
+  // Fetch PR / Issues when live and prIssuesOverride is not supplied
+  useEffect(() => {
+    void reloadNonce;
+    if (prIssuesOverride !== undefined) return;
+    if (!isLiveRepo || !activeRepo) {
+      setInternalPrIssues([]);
+      setInternalPrIssuesLoading(false);
+      setInternalPrIssuesError(null);
+      return;
+    }
+    let cancelled = false;
+    setInternalPrIssuesLoading(true);
+    setInternalPrIssuesError(null);
+    void fetchPrIssues(activeRepo.path)
+      .then((items) => {
+        if (cancelled) return;
+        setInternalPrIssues(
+          items.map((item) => ({
+            number: item.number,
+            title: item.title,
+            branch: item.head_ref ?? undefined,
+            kind: item.kind,
+            baseRef: item.base_ref ?? null,
+            url: item.url ?? null,
+            state: item.state,
+          })),
+        );
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setInternalPrIssues([]);
+        setInternalPrIssuesError(formatGraphError(err));
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setInternalPrIssuesLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [prIssuesOverride, isLiveRepo, activeRepo, reloadNonce]);
+
+  const filteredCommits = useMemo(() => {
+    if (!snapshot) return [];
+    return filterCommits(snapshot.commits, searchQuery);
+  }, [snapshot, searchQuery]);
+
+  const headCommitOid = useMemo(() => {
+    if (!snapshot) return null;
+    return (
+      snapshot.commits.find((c) => isCommitHead(c))?.oid ??
+      snapshot.refs.find((r) => r.is_head)?.target_oid ??
+      null
+    );
+  }, [snapshot]);
 
   const selectedCommit = useMemo(() => {
-    if (!selectedCommitOid) return null;
+    if (!selectedCommitOid || !snapshot) return null;
     return (
       snapshot.commits.find((c) => c.oid === selectedCommitOid) ??
       detailCache[selectedCommitOid]?.commit ??
       null
     );
-  }, [snapshot.commits, selectedCommitOid, detailCache]);
+  }, [snapshot, selectedCommitOid, detailCache]);
 
   const commitLaneByOid = useMemo(() => {
     const map: Record<string, number> = {};
+    if (!snapshot) return map;
     for (const commit of snapshot.commits) {
       map[commit.oid] = commit.lane;
     }
     return map;
-  }, [snapshot.commits]);
+  }, [snapshot]);
 
-  const compareTarget = useMemo(
-    () => resolveCompareBaseTarget(snapshot.commits, snapshot.refs, selectedCommit),
-    [snapshot.commits, snapshot.refs, selectedCommit],
-  );
+  const compareTarget = useMemo(() => {
+    if (!snapshot) return null;
+    return resolveCompareBaseTarget(snapshot.commits, snapshot.refs, selectedCommit);
+  }, [snapshot, selectedCommit]);
 
-  // Fetch commit detail whenever selectedCommitOid changes
+  // Fetch commit detail whenever selectedCommitOid changes (only in live Tauri mode)
   useEffect(() => {
     if (detailOverride || !selectedCommitOid) return;
     if (detailCache[selectedCommitOid]) {
@@ -197,14 +366,7 @@ export function GraphScreen({
       return;
     }
 
-    if (!isLiveRepo || !repo) {
-      if (selectedCommit) {
-        const previewDetail = buildPreviewCommitDetail(selectedCommit);
-        setDetailCache((prev) => ({
-          ...prev,
-          [selectedCommitOid]: previewDetail,
-        }));
-      }
+    if (!isLiveRepo || !activeRepo) {
       return;
     }
 
@@ -212,7 +374,7 @@ export function GraphScreen({
     setDetailLoading(true);
     setDetailError(null);
 
-    void fetchCommitDetail(repo.path, selectedCommitOid)
+    void fetchCommitDetail(activeRepo.path, selectedCommitOid)
       .then((detail) => {
         if (cancelled) return;
         setDetailCache((prev) => ({
@@ -233,7 +395,7 @@ export function GraphScreen({
     return () => {
       cancelled = true;
     };
-  }, [detailOverride, selectedCommitOid, detailCache, isLiveRepo, repo, selectedCommit]);
+  }, [detailOverride, selectedCommitOid, detailCache, isLiveRepo, activeRepo]);
 
   // Fetch range detail when Compare mode is enabled
   const rangeKey = compareTarget ? `${compareTarget.baseOid}..${compareTarget.headOid}` : null;
@@ -247,12 +409,7 @@ export function GraphScreen({
       return;
     }
 
-    if (!isLiveRepo || !repo) {
-      const previewRange = buildPreviewRangeDetail(compareTarget.baseOid, compareTarget.headOid);
-      setRangeCache((prev) => ({
-        ...prev,
-        [rangeKey]: previewRange,
-      }));
+    if (!isLiveRepo || !activeRepo) {
       return;
     }
 
@@ -260,7 +417,7 @@ export function GraphScreen({
     setRangeLoading(true);
     setRangeError(null);
 
-    void fetchRangeDetail(repo.path, compareTarget.baseOid, compareTarget.headOid)
+    void fetchRangeDetail(activeRepo.path, compareTarget.baseOid, compareTarget.headOid)
       .then((detail) => {
         if (cancelled) return;
         setRangeCache((prev) => ({
@@ -281,7 +438,15 @@ export function GraphScreen({
     return () => {
       cancelled = true;
     };
-  }, [rangeDetailOverride, compareMode, compareTarget, rangeKey, rangeCache, isLiveRepo, repo]);
+  }, [
+    rangeDetailOverride,
+    compareMode,
+    compareTarget,
+    rangeKey,
+    rangeCache,
+    isLiveRepo,
+    activeRepo,
+  ]);
 
   const handleToggleSection = useCallback((section: SidebarSectionKey) => {
     setCollapsedSections((prev) => ({
@@ -308,9 +473,326 @@ export function GraphScreen({
     }));
   }, []);
 
+  const handleJumpToHead = useCallback(() => {
+    if (!headCommitOid) return;
+    if (searchQuery.trim() && !filteredCommits.some((c) => c.oid === headCommitOid)) {
+      setSearchQuery("");
+    }
+    setActiveRefName(null);
+    setCompareMode(false);
+    setSelectedCommitOid(headCommitOid);
+    setInspectorOpen(true);
+    setScrollRequest((prev) => ({
+      oid: headCommitOid,
+      nonce: (prev?.nonce ?? 0) + 1,
+    }));
+  }, [headCommitOid, searchQuery, filteredCommits]);
+
   const handleOpenWorkingTreeDiff = useCallback(() => {
     onOpenDiff({ kind: "working_tree" });
   }, [onOpenDiff]);
+
+  const handleOpenRepo = useCallback(
+    async (path: string) => {
+      if (onOpenRepo) {
+        const result = await onOpenRepo(path);
+        if (result) {
+          setRecentRepos(recordRecentRepo(result));
+        }
+        return;
+      }
+      if (!tauriActive) {
+        throw new Error(
+          "ローカルリポジトリの読み込みは Tauri デスクトップ起動時（just dev）に動作します。",
+        );
+      }
+      const summary = await openRepository(path);
+      setInternalRepo(summary);
+      setRecentRepos(recordRecentRepo(summary));
+      setReloadNonce((n) => n + 1);
+    },
+    [onOpenRepo, tauriActive],
+  );
+
+  const handleCloneRepo = useCallback(
+    async (request: CloneRequest_Deserialize) => {
+      if (onCloneRepo) {
+        const result = await onCloneRepo(request);
+        if (result) {
+          setRecentRepos(recordRecentRepo(result));
+        }
+        return;
+      }
+      if (!tauriActive) {
+        throw new Error(
+          "リモートリポジトリのクローンは Tauri デスクトップ起動時（just dev）に動作します。",
+        );
+      }
+      const summary = await cloneRepository(request);
+      setInternalRepo(summary);
+      setRecentRepos(recordRecentRepo(summary));
+      setReloadNonce((n) => n + 1);
+    },
+    [onCloneRepo, tauriActive],
+  );
+
+  const handleRemoveRecentRepo = useCallback((path: string) => {
+    setRecentRepos(removeRecentRepo(path));
+  }, []);
+
+  const refreshAfterMutation = useCallback(
+    async (summary?: RepoSummary) => {
+      setDetailCache({});
+      setRangeCache({});
+      setReloadNonce((n) => n + 1);
+      if (summary && !repo) {
+        setInternalRepo(summary);
+      }
+      if (summary) {
+        setRecentRepos(recordRecentRepo(summary));
+      }
+      await onRepoMutated?.(summary);
+    },
+    [repo, onRepoMutated],
+  );
+
+  const handleGitSync = useCallback(
+    async (action: "fetch" | "pull" | "push") => {
+      if (!activeRepo || !tauriActive) {
+        setSyncErrorMessage("Git 同期操作は Tauri デスクトップ起動時に動作します。");
+        return;
+      }
+      setSyncBusyAction(action);
+      setSyncStatusMessage(null);
+      setSyncErrorMessage(null);
+      try {
+        const result =
+          action === "fetch"
+            ? await gitFetch(activeRepo.path)
+            : action === "pull"
+              ? await gitPull(activeRepo.path)
+              : await gitPush(activeRepo.path);
+        setInternalWtStatus((prev) =>
+          prev ? { ...prev, ahead: result.ahead, behind: result.behind } : prev,
+        );
+        setSyncStatusMessage(result.summary || `${action.toUpperCase()} が完了しました`);
+        await refreshAfterMutation();
+      } catch (err) {
+        setSyncErrorMessage(formatGraphError(err));
+      } finally {
+        setSyncBusyAction(null);
+      }
+    },
+    [activeRepo, tauriActive, refreshAfterMutation],
+  );
+
+  const handleCheckoutRef = useCallback(
+    async (refName: string) => {
+      if (!activeRepo || !tauriActive) {
+        setSyncErrorMessage("チェックアウト操作は Tauri デスクトップ起動時に動作します。");
+        return;
+      }
+      setMutationBusy(true);
+      setSyncStatusMessage(null);
+      setSyncErrorMessage(null);
+      try {
+        const summary = await checkoutRef(activeRepo.path, refName);
+        setSyncStatusMessage(`${refName} をチェックアウトしました`);
+        await refreshAfterMutation(summary);
+      } catch (err) {
+        setSyncErrorMessage(formatGraphError(err));
+      } finally {
+        setMutationBusy(false);
+      }
+    },
+    [activeRepo, tauriActive, refreshAfterMutation],
+  );
+
+  const handleCreateBranch = useCallback(
+    async (branchName: string, startPoint: string | null, checkout: boolean): Promise<boolean> => {
+      if (!activeRepo || !tauriActive) {
+        setSyncErrorMessage("ブランチ作成は Tauri デスクトップ起動時に動作します。");
+        return false;
+      }
+      setMutationBusy(true);
+      setSyncStatusMessage(null);
+      setSyncErrorMessage(null);
+      try {
+        const summary = await createBranch(activeRepo.path, branchName, startPoint, checkout);
+        setSyncStatusMessage(`ブランチ ${branchName} を作成しました`);
+        await refreshAfterMutation(summary);
+        return true;
+      } catch (err) {
+        setSyncErrorMessage(formatGraphError(err));
+        return false;
+      } finally {
+        setMutationBusy(false);
+      }
+    },
+    [activeRepo, tauriActive, refreshAfterMutation],
+  );
+
+  const handleDeleteBranch = useCallback(
+    async (branchName: string, force: boolean): Promise<boolean> => {
+      if (!activeRepo || !tauriActive) {
+        setSyncErrorMessage("ブランチ削除は Tauri デスクトップ起動時に動作します。");
+        return false;
+      }
+      setMutationBusy(true);
+      setSyncStatusMessage(null);
+      setSyncErrorMessage(null);
+      try {
+        const summary = await deleteBranch(activeRepo.path, branchName, force);
+        setSyncStatusMessage(`ブランチ ${branchName} を削除しました`);
+        await refreshAfterMutation(summary);
+        return true;
+      } catch (err) {
+        setSyncErrorMessage(formatGraphError(err));
+        return false;
+      } finally {
+        setMutationBusy(false);
+      }
+    },
+    [activeRepo, tauriActive, refreshAfterMutation],
+  );
+
+  const handleCreateTag = useCallback(
+    async (tagName: string, targetOid: string | null, message: string | null): Promise<boolean> => {
+      if (!activeRepo || !tauriActive) {
+        setSyncErrorMessage("タグ作成は Tauri デスクトップ起動時に動作します。");
+        return false;
+      }
+      setMutationBusy(true);
+      setSyncStatusMessage(null);
+      setSyncErrorMessage(null);
+      try {
+        const summary = await createTag(activeRepo.path, tagName, targetOid, message);
+        setSyncStatusMessage(`タグ ${tagName} を作成しました`);
+        await refreshAfterMutation(summary);
+        return true;
+      } catch (err) {
+        setSyncErrorMessage(formatGraphError(err));
+        return false;
+      } finally {
+        setMutationBusy(false);
+      }
+    },
+    [activeRepo, tauriActive, refreshAfterMutation],
+  );
+
+  const handleStashSave = useCallback(
+    async (message: string | null, includeUntracked: boolean): Promise<boolean> => {
+      if (!activeRepo || !tauriActive) {
+        setSyncErrorMessage("Stash 保存は Tauri デスクトップ起動時に動作します。");
+        return false;
+      }
+      setMutationBusy(true);
+      setSyncStatusMessage(null);
+      setSyncErrorMessage(null);
+      try {
+        const nextStatus = await stashSave(activeRepo.path, message, includeUntracked);
+        setInternalWtStatus(nextStatus);
+        setSyncStatusMessage("作業ツリーを Stash に保存しました");
+        await refreshAfterMutation();
+        return true;
+      } catch (err) {
+        setSyncErrorMessage(formatGraphError(err));
+        return false;
+      } finally {
+        setMutationBusy(false);
+      }
+    },
+    [activeRepo, tauriActive, refreshAfterMutation],
+  );
+
+  const handleStashApply = useCallback(
+    async (stashIndex: number, pop: boolean) => {
+      if (!activeRepo || !tauriActive) {
+        setSyncErrorMessage("Stash 適用は Tauri デスクトップ起動時に動作します。");
+        return;
+      }
+      setMutationBusy(true);
+      setSyncStatusMessage(null);
+      setSyncErrorMessage(null);
+      try {
+        const nextStatus = await stashApply(activeRepo.path, stashIndex, pop);
+        setInternalWtStatus(nextStatus);
+        setSyncStatusMessage(
+          `stash@{${stashIndex}} を${pop ? "適用して削除 (Pop)" : "適用 (Apply)"}しました`,
+        );
+        await refreshAfterMutation();
+      } catch (err) {
+        setSyncErrorMessage(formatGraphError(err));
+      } finally {
+        setMutationBusy(false);
+      }
+    },
+    [activeRepo, tauriActive, refreshAfterMutation],
+  );
+
+  const handleStashDrop = useCallback(
+    async (stashIndex: number) => {
+      if (!activeRepo || !tauriActive) {
+        setSyncErrorMessage("Stash 削除は Tauri デスクトップ起動時に動作します。");
+        return;
+      }
+      setMutationBusy(true);
+      setSyncStatusMessage(null);
+      setSyncErrorMessage(null);
+      try {
+        const summary = await stashDrop(activeRepo.path, stashIndex);
+        setSyncStatusMessage(`stash@{${stashIndex}} を破棄しました`);
+        await refreshAfterMutation(summary);
+      } catch (err) {
+        setSyncErrorMessage(formatGraphError(err));
+      } finally {
+        setMutationBusy(false);
+      }
+    },
+    [activeRepo, tauriActive, refreshAfterMutation],
+  );
+
+  const handleSwitchWorktree = useCallback(
+    async (worktreePath: string) => {
+      if (onSwitchWorktree) {
+        await onSwitchWorktree(worktreePath);
+        return;
+      }
+      try {
+        await handleOpenRepo(worktreePath);
+        setSyncStatusMessage(`Worktree (${worktreePath}) へ切り替えました`);
+      } catch (err) {
+        setSyncErrorMessage(formatGraphError(err));
+      }
+    },
+    [onSwitchWorktree, handleOpenRepo],
+  );
+
+  const handleSelectPrIssue = useCallback(
+    async (item: PrIssueItem) => {
+      if (onSelectPrIssue) {
+        await onSelectPrIssue(item);
+        return;
+      }
+      if (snapshot && item.branch) {
+        const matchedBranch = snapshot.refs.find(
+          (r) => r.kind === "local_branch" && r.short_name === item.branch,
+        );
+        if (matchedBranch) {
+          handleSelectRef(matchedBranch);
+        }
+      }
+      if (isLiveRepo && activeRepo && item.kind !== "issue") {
+        try {
+          const target = await resolvePrDiffTarget(activeRepo.path, item.number);
+          onOpenDiff(target);
+        } catch (err) {
+          setSyncErrorMessage(formatGraphError(err));
+        }
+      }
+    },
+    [onSelectPrIssue, snapshot, handleSelectRef, isLiveRepo, activeRepo, onOpenDiff],
+  );
 
   const activeCommitDetail =
     detailOverride ?? (selectedCommitOid ? (detailCache[selectedCommitOid] ?? null) : null);
@@ -318,9 +800,71 @@ export function GraphScreen({
   const activeRangeDetail =
     rangeDetailOverride ?? (rangeKey ? (rangeCache[rangeKey] ?? null) : null);
 
-  const isDirty = snapshot.repo.is_dirty || Boolean(repo?.is_dirty);
-  const prIssues = prIssuesOverride ?? (isLiveRepo || snapshotOverride ? [] : PREVIEW_PR_ISSUES);
-  const isPreviewBannerVisible = !isLiveRepo && !snapshotOverride;
+  // When snapshot === null and not currently loading, render WelcomeRepoHub (or error recovery)
+  if (snapshot === null) {
+    if (snapshotLoading) {
+      return (
+        <div className="flex flex-1 flex-col items-center justify-center gap-2 bg-[var(--gb-bg)] text-xs text-[var(--gb-muted)]">
+          <Loader2 className="h-5 w-5 animate-spin text-[var(--gb-primary)]" />
+          <span>コミットグラフを読み込んでいます...</span>
+        </div>
+      );
+    }
+
+    if (snapshotError && activeRepo) {
+      return (
+        <div className="flex flex-1 flex-col items-center justify-center gap-4 bg-[var(--gb-bg)] p-6 text-xs">
+          <div className="flex max-w-lg items-start gap-2 rounded-lg border border-[var(--gb-error)]/40 bg-[var(--gb-error)]/10 px-4 py-3 text-[var(--gb-error)]">
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+            <span>{snapshotError}</span>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setReloadNonce((n) => n + 1)}
+              className="flex items-center gap-1.5 rounded-md border border-[var(--gb-border)] bg-[var(--gb-surface)] px-3 py-1.5 font-medium text-[var(--gb-fg)] hover:border-[var(--gb-primary)]"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              <span>再試行</span>
+            </button>
+          </div>
+        </div>
+      );
+    }
+
+    return (
+      <WelcomeRepoHub
+        recentRepos={recentRepos}
+        pendingRepo={activeRepo}
+        tauriActive={tauriActive}
+        onOpenRepo={handleOpenRepo}
+        onCloneRepo={handleCloneRepo}
+        onRemoveRecentRepo={handleRemoveRecentRepo}
+        onPickDirectory={onPickRepoFolder}
+        externalError={snapshotError}
+        onClearExternalError={() => setSnapshotError(null)}
+      />
+    );
+  }
+
+  const stagedCount = effectiveWtStatus?.staged_count ?? 0;
+  const unstagedCount = effectiveWtStatus?.unstaged_count ?? 0;
+  const isDirty =
+    snapshot.repo.is_dirty || Boolean(activeRepo?.is_dirty) || stagedCount > 0 || unstagedCount > 0;
+  const ahead = effectiveWtStatus?.ahead ?? 0;
+  const behind = effectiveWtStatus?.behind ?? 0;
+  const remoteName = effectiveWtStatus?.remote_name ?? null;
+
+  const prIssues = prIssuesOverride ?? internalPrIssues;
+  const prIssuesLoading = prIssuesLoadingProp ?? internalPrIssuesLoading;
+  const prIssuesError = prIssuesErrorProp ?? internalPrIssuesError;
+  const resolvedGhAvailable =
+    ghAvailableProp ??
+    (prIssuesError
+      ? false
+      : effectiveWtStatus
+        ? hasGithubRemote(effectiveWtStatus.remote_url)
+        : true);
 
   return (
     <div className="flex h-full min-h-0 flex-1 overflow-hidden">
@@ -333,22 +877,61 @@ export function GraphScreen({
         activeRefName={activeRefName}
         commitLaneByOid={commitLaneByOid}
         prIssues={prIssues}
+        prIssuesLoading={prIssuesLoading}
+        prIssuesError={prIssuesError}
+        ghAvailable={resolvedGhAvailable}
         collapsedSections={collapsedSections}
         onToggleSection={handleToggleSection}
         onSelectRef={handleSelectRef}
         onOpenWorkingTreeDiff={handleOpenWorkingTreeDiff}
+        onSelectPrIssue={handleSelectPrIssue}
+        onCheckoutRef={handleCheckoutRef}
+        onDeleteBranch={handleDeleteBranch}
+        onOpenCreateBranch={() => setActiveInlineForm("branch")}
+        onOpenCreateTag={() => setActiveInlineForm("tag")}
+        onStashSave={handleStashSave}
+        onStashApply={handleStashApply}
+        onStashDrop={handleStashDrop}
+        onSwitchWorktree={handleSwitchWorktree}
+        mutationBusy={mutationBusy || syncBusyAction !== null}
       />
 
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        {isPreviewBannerVisible && (
-          <div className="flex shrink-0 items-center justify-between border-b border-[var(--gb-border)] bg-[var(--gb-surface)]/70 px-3 py-1 text-[11px] text-[var(--gb-muted)]">
-            <span>
-              プレビューデータ表示中（{snapshot.repo.name}）— Tauri
-              デスクトップ起動時に実リポジトリの履歴を読み込みます
-            </span>
-            <span className="font-mono text-[10.5px] text-[var(--gb-teal)]">PREVIEW</span>
-          </div>
-        )}
+        <GraphToolbar
+          headBranch={snapshot.repo.head_branch ?? effectiveWtStatus?.head_branch ?? null}
+          orientation={effectiveOrientation}
+          onChangeOrientation={handleChangeOrientation}
+          searchQuery={searchQuery}
+          onChangeSearchQuery={setSearchQuery}
+          totalCommitCount={snapshot.commits.length}
+          filteredCommitCount={filteredCommits.length}
+          hasHeadCommit={headCommitOid !== null}
+          onJumpToHead={handleJumpToHead}
+          isDirty={isDirty}
+          stagedCount={stagedCount}
+          unstagedCount={unstagedCount}
+          ahead={ahead}
+          behind={behind}
+          remoteName={remoteName}
+          syncBusyAction={syncBusyAction}
+          syncStatusMessage={syncStatusMessage}
+          syncErrorMessage={syncErrorMessage}
+          onDismissSyncMessage={() => {
+            setSyncStatusMessage(null);
+            setSyncErrorMessage(null);
+          }}
+          onGitFetch={() => void handleGitSync("fetch")}
+          onGitPull={() => void handleGitSync("pull")}
+          onGitPush={() => void handleGitSync("push")}
+          onOpenWorkingTreeDiff={handleOpenWorkingTreeDiff}
+          onCreateBranch={handleCreateBranch}
+          onCreateTag={handleCreateTag}
+          defaultTargetOid={selectedCommit?.oid ?? headCommitOid}
+          defaultTargetLabel={selectedCommit?.short_oid ?? null}
+          activeInlineForm={activeInlineForm}
+          onChangeActiveInlineForm={setActiveInlineForm}
+          mutationBusy={mutationBusy || syncBusyAction !== null}
+        />
 
         {snapshotError && (
           <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--gb-error)]/40 bg-[var(--gb-error)]/15 px-3 py-1.5 text-xs text-[var(--gb-error)]">
@@ -367,18 +950,24 @@ export function GraphScreen({
           </div>
         )}
 
-        {snapshotLoading && snapshot.commits.length === 0 ? (
-          <div className="flex flex-1 flex-col items-center justify-center gap-2 bg-[var(--gb-bg)] text-xs text-[var(--gb-muted)]">
-            <Loader2 className="h-5 w-5 animate-spin text-[var(--gb-primary)]" />
-            <span>コミットグラフを読み込んでいます...</span>
+        {searchQuery.trim().length > 0 && filteredCommits.length === 0 ? (
+          <div className="flex flex-1 flex-col items-center justify-center gap-2 bg-[var(--gb-bg)] p-6 text-xs text-[var(--gb-muted)]">
+            <span>「{searchQuery}」に一致するコミットがありません。</span>
+            <button
+              type="button"
+              onClick={() => setSearchQuery("")}
+              className="rounded border border-[var(--gb-border)] bg-[var(--gb-surface)] px-3 py-1 text-xs font-medium text-[var(--gb-fg)] hover:border-[var(--gb-primary)]"
+            >
+              検索をクリア
+            </button>
           </div>
-        ) : orientation === "vertical" ? (
+        ) : effectiveOrientation === "vertical" ? (
           <div className="flex min-h-0 flex-1 overflow-hidden">
             <VerticalGraphView
-              commits={snapshot.commits}
+              commits={filteredCommits}
               selectedCommitOid={selectedCommitOid}
               scrollRequest={scrollRequest}
-              hasMore={snapshot.has_more}
+              hasMore={snapshot.has_more && searchQuery.trim().length === 0}
               loadingMore={snapshotLoading}
               onSelectCommit={handleSelectCommit}
               onLoadMore={() => setLimit((prev) => prev + 500)}
@@ -397,12 +986,17 @@ export function GraphScreen({
               rangeError={rangeError}
               onToggleCompare={() => setCompareMode((prev) => !prev)}
               onOpenDiff={onOpenDiff}
+              onOpenFileDiff={onOpenFileDiff}
               onBriefMe={onBriefMe}
+              onCheckoutCommit={handleCheckoutRef}
+              onCreateBranchFromCommit={handleCreateBranch}
+              onCreateTagFromCommit={handleCreateTag}
+              mutationBusy={mutationBusy || syncBusyAction !== null}
             />
           </div>
         ) : (
           <HorizontalGraphView
-            commits={snapshot.commits}
+            commits={filteredCommits}
             refs={snapshot.refs}
             selectedCommitOid={selectedCommitOid}
             scrollRequest={scrollRequest}
