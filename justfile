@@ -8,6 +8,21 @@ default:
 dev:
     pnpm tauri dev
 
+# LGTMP (Grafana / Loki / Tempo / Prometheus / Pyroscope) 開発スタック起動・停止
+lgtmp-up:
+    docker compose -f docker-compose.otel.yml up -d
+
+lgtmp-down:
+    docker compose -f docker-compose.otel.yml down
+
+# LGTMP + Pyroscope プロファイリング有効で Tauri 開発起動
+dev-lgtmp:
+    GITBRIEF_OTEL_ENDPOINT=http://localhost:4317 GITBRIEF_PYROSCOPE_URL=http://localhost:4040 pnpm tauri dev -- --features profiling
+
+# 再現可能なローカル負荷計測ベンチマーク (1,000コミット・1万行超ファイル合成リポジトリ)
+perf-bench:
+    cargo run --manifest-path src-tauri/Cargo.toml --release --bin perf_bench
+
 # Rust の IPC 契約から TypeScript バインディングを再生成
 gen-types:
     cargo test --manifest-path src-tauri/Cargo.toml --lib export_bindings -- --nocapture

@@ -89,3 +89,13 @@ pub struct CommitDetail {
     pub commit: CommitNode,
     pub modules: Vec<ChangedModuleSummary>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct RangeDetail {
+    pub base_oid: String,
+    pub head_oid: String,
+    pub modules: Vec<ChangedModuleSummary>,
+    pub additions: u32,
+    pub deletions: u32,
+    pub changed_files_count: u32,
+}

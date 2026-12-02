@@ -2,6 +2,9 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import "./app/theme.css";
 import { App } from "./App";
+import { ErrorBoundary, installGlobalErrorHooks } from "./app/ErrorBoundary";
+
+installGlobalErrorHooks();
 
 const rootEl = document.getElementById("root");
 if (!rootEl) {
@@ -10,6 +13,8 @@ if (!rootEl) {
 
 createRoot(rootEl).render(
   <StrictMode>
-    <App />
+    <ErrorBoundary>
+      <App />
+    </ErrorBoundary>
   </StrictMode>,
 );

@@ -2,11 +2,12 @@ use std::path::Path;
 
 use git2::{Repository, StatusOptions};
 
-use crate::contracts::{AppError, CommitDetail, GraphSnapshot, RepoSummary};
+use crate::contracts::{AppError, CommitDetail, GraphSnapshot, RangeDetail, RepoSummary};
 
 /// Walking Skeleton: open a local Git repository via libgit2 and return its summary.
 #[tauri::command]
 #[specta::specta]
+#[tracing::instrument(skip_all, fields(repo_path = %repo_path))]
 pub fn open_repository(repo_path: String) -> Result<RepoSummary, AppError> {
     let repo = Repository::discover(&repo_path)
         .map_err(|err| AppError::RepoNotFound(format!("{repo_path}: {err}")))?;
@@ -28,6 +29,7 @@ pub fn open_repository(repo_path: String) -> Result<RepoSummary, AppError> {
 /// Phase 1 (Worker A): return branch/tag refs and DAG commits with lane assignments.
 #[tauri::command]
 #[specta::specta]
+#[tracing::instrument(skip_all, fields(limit = limit))]
 pub fn get_graph_snapshot(repo_path: String, limit: u32) -> Result<GraphSnapshot, AppError> {
     let _ = (repo_path, limit);
     Err(AppError::NotImplemented(
@@ -38,10 +40,26 @@ pub fn get_graph_snapshot(repo_path: String, limit: u32) -> Result<GraphSnapshot
 /// Phase 1 (Worker A): return commit metadata and changed modules/files summary.
 #[tauri::command]
 #[specta::specta]
+#[tracing::instrument(skip_all, fields(oid = %oid))]
 pub fn get_commit_detail(repo_path: String, oid: String) -> Result<CommitDetail, AppError> {
     let _ = (repo_path, oid);
     Err(AppError::NotImplemented(
         "get_commit_detail will be implemented in Phase 1 (repo_graph)".into(),
+    ))
+}
+
+/// Phase 1 (Worker A): return 2-point range comparison (`base..head`) modules/files summary.
+#[tauri::command]
+#[specta::specta]
+#[tracing::instrument(skip_all, fields(base_oid = %base_oid, head_oid = %head_oid))]
+pub fn get_range_detail(
+    repo_path: String,
+    base_oid: String,
+    head_oid: String,
+) -> Result<RangeDetail, AppError> {
+    let _ = (repo_path, base_oid, head_oid);
+    Err(AppError::NotImplemented(
+        "get_range_detail will be implemented in Phase 1 (repo_graph)".into(),
     ))
 }
 
