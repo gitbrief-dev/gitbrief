@@ -57,10 +57,19 @@ export function isCommitHead(commit: CommitNode): boolean {
   return commit.refs.some((refItem) => refItem.is_head);
 }
 
+/**
+ * Return refs suitable for inline pill display on commit rows/nodes.
+ * Worktrees and stashes are shown exclusively in the REPOS & REFS sidebar.
+ */
+export function getCommitDisplayRefs(commit: CommitNode): RefItem[] {
+  return commit.refs.filter((refItem) => refItem.kind !== "worktree" && refItem.kind !== "stash");
+}
+
 export function hasStackedRefPills(commit: CommitNode): boolean {
-  if (commit.refs.length === 0) return false;
-  if (commit.refs.length > 1) return true;
-  const first = commit.refs[0];
+  const displayRefs = getCommitDisplayRefs(commit);
+  if (displayRefs.length === 0) return false;
+  if (displayRefs.length > 1) return true;
+  const first = displayRefs[0];
   return first.is_head || first.kind === "local_branch" || first.kind === "remote_branch";
 }
 
@@ -94,6 +103,18 @@ export function formatShortDateLabel(isoString: string): string {
   const month = MONTH_ABBR[date.getUTCMonth()];
   const day = String(date.getUTCDate()).padStart(2, "0");
   return `${month} ${day}`;
+}
+
+export function formatShortDateTimeLabel(isoString: string): string {
+  const date = new Date(isoString);
+  if (Number.isNaN(date.getTime())) {
+    return "";
+  }
+  const month = MONTH_ABBR[date.getUTCMonth()];
+  const day = String(date.getUTCDate()).padStart(2, "0");
+  const hours = String(date.getUTCHours()).padStart(2, "0");
+  const minutes = String(date.getUTCMinutes()).padStart(2, "0");
+  return `${month} ${day} ${hours}:${minutes}`;
 }
 
 export function groupRefsByKind(refs: RefItem[]): GroupedRefs {
@@ -260,15 +281,81 @@ export function buildVerticalGraphLayout(commits: CommitNode[]): VerticalLayout 
   };
 }
 
+class MinHeap<T> {
+  private readonly items: T[] = [];
+  private readonly compare: (a: T, b: T) => number;
+
+  constructor(compare: (a: T, b: T) => number) {
+    this.compare = compare;
+  }
+
+  get size(): number {
+    return this.items.length;
+  }
+
+  push(item: T): void {
+    this.items.push(item);
+    this.bubbleUp(this.items.length - 1);
+  }
+
+  pop(): T | undefined {
+    if (this.items.length === 0) return undefined;
+    const top = this.items[0];
+    const last = this.items.pop();
+    if (this.items.length > 0 && last !== undefined) {
+      this.items[0] = last;
+      this.sinkDown(0);
+    }
+    return top;
+  }
+
+  private bubbleUp(index: number): void {
+    let idx = index;
+    while (idx > 0) {
+      const parentIdx = (idx - 1) >> 1;
+      if (this.compare(this.items[idx], this.items[parentIdx]) >= 0) break;
+      const tmp = this.items[idx];
+      this.items[idx] = this.items[parentIdx];
+      this.items[parentIdx] = tmp;
+      idx = parentIdx;
+    }
+  }
+
+  private sinkDown(index: number): void {
+    let idx = index;
+    const length = this.items.length;
+    while (true) {
+      const left = idx * 2 + 1;
+      const right = left + 1;
+      let smallest = idx;
+      if (left < length && this.compare(this.items[left], this.items[smallest]) < 0) {
+        smallest = left;
+      }
+      if (right < length && this.compare(this.items[right], this.items[smallest]) < 0) {
+        smallest = right;
+      }
+      if (smallest === idx) break;
+      const tmp = this.items[idx];
+      this.items[idx] = this.items[smallest];
+      this.items[smallest] = tmp;
+      idx = smallest;
+    }
+  }
+}
+
 export function orderCommitsChronologically(commits: CommitNode[]): CommitNode[] {
   if (commits.length <= 1) return [...commits];
 
   const byOid = new Map<string, CommitNode>();
+  const timestampByOid = new Map<string, number>();
   const originalOrder = new Map<string, number>();
-  commits.forEach((commit, idx) => {
+
+  for (let idx = 0; idx < commits.length; idx += 1) {
+    const commit = commits[idx];
     byOid.set(commit.oid, commit);
+    timestampByOid.set(commit.oid, Date.parse(commit.committed_at));
     originalOrder.set(commit.oid, commits.length - 1 - idx);
-  });
+  }
 
   const childrenMap = new Map<string, string[]>();
   const inDegree = new Map<string, number>();
@@ -289,27 +376,22 @@ export function orderCommitsChronologically(commits: CommitNode[]): CommitNode[]
     inDegree.set(commit.oid, degree);
   }
 
-  const compareReady = (aOid: string, bOid: string): number => {
-    const a = byOid.get(aOid);
-    const b = byOid.get(bOid);
-    if (!a || !b) return 0;
-    const tA = Date.parse(a.committed_at);
-    const tB = Date.parse(b.committed_at);
+  const heap = new MinHeap<string>((aOid, bOid) => {
+    const tA = timestampByOid.get(aOid) ?? Number.NaN;
+    const tB = timestampByOid.get(bOid) ?? Number.NaN;
     if (!Number.isNaN(tA) && !Number.isNaN(tB) && tA !== tB) {
       return tA - tB;
     }
     return (originalOrder.get(aOid) ?? 0) - (originalOrder.get(bOid) ?? 0);
-  };
+  });
 
-  const ready: string[] = [];
   for (const [oid, deg] of inDegree.entries()) {
-    if (deg === 0) ready.push(oid);
+    if (deg === 0) heap.push(oid);
   }
-  ready.sort(compareReady);
 
   const ordered: CommitNode[] = [];
-  while (ready.length > 0) {
-    const currentOid = ready.shift();
+  while (heap.size > 0) {
+    const currentOid = heap.pop();
     if (!currentOid) break;
     const current = byOid.get(currentOid);
     if (current) {
@@ -319,8 +401,7 @@ export function orderCommitsChronologically(commits: CommitNode[]): CommitNode[]
       const nextDeg = (inDegree.get(childOid) ?? 0) - 1;
       inDegree.set(childOid, nextDeg);
       if (nextDeg === 0) {
-        ready.push(childOid);
-        ready.sort(compareReady);
+        heap.push(childOid);
       }
     }
   }
@@ -433,6 +514,8 @@ export function buildHorizontalGraphLayout(
         id: `${parentOid}->${child.oid}`,
         fromOid: parentOid,
         toOid: child.oid,
+        minX: Math.min(parentNode.x, node.x),
+        maxX: Math.max(parentNode.x, node.x),
         path: buildHorizontalBezierPath(
           parentNode.x,
           parentNode.y,
@@ -482,21 +565,32 @@ export function buildHorizontalGraphLayout(
     });
   }
 
-  // Date ruler ticks (deduplicated by date label + min spacing so labels stay readable)
+  // Date ruler ticks: emit a day label when the date changes, and periodic same-day time ticks
+  // so horizontal scrolling across same-day commits never leaves the ruler empty.
   const dateTicks: HorizontalDateTick[] = [];
   let lastTickX = -Infinity;
-  let lastLabel = "";
+  let lastDayLabel = "";
   for (const node of nodes) {
-    const label = formatShortDateLabel(node.commit.committed_at);
-    if (!label) continue;
-    if (label !== lastLabel && node.x - lastTickX >= 72) {
+    const dayLabel = formatShortDateLabel(node.commit.committed_at);
+    if (!dayLabel) continue;
+
+    const isNewDay = dayLabel !== lastDayLabel;
+    if (isNewDay && node.x - lastTickX >= 84) {
       dateTicks.push({
-        key: `${label}-${node.commit.oid}`,
-        label,
+        key: `${dayLabel}-${node.commit.oid}`,
+        label: dayLabel,
         x: node.x,
       });
       lastTickX = node.x;
-      lastLabel = label;
+      lastDayLabel = dayLabel;
+    } else if (!isNewDay && node.x - lastTickX >= 160) {
+      const timeLabel = formatShortDateTimeLabel(node.commit.committed_at) || dayLabel;
+      dateTicks.push({
+        key: `${timeLabel}-${node.commit.oid}`,
+        label: timeLabel,
+        x: node.x,
+      });
+      lastTickX = node.x;
     }
   }
 
@@ -517,6 +611,20 @@ export function buildHorizontalGraphLayout(
     canvasHeight,
     laneRowHeight: HORIZONTAL_LANE_ROW_HEIGHT,
     topPadding: HORIZONTAL_TOP_PADDING,
+  };
+}
+
+export function computeHorizontalVisibleRange(
+  scrollLeft: number,
+  viewportWidth: number,
+  stickyColWidth: number,
+  overscanX = 280,
+): { startX: number; endX: number } {
+  const safeScroll = Math.max(0, scrollLeft);
+  const graphViewportWidth = Math.max(360, viewportWidth - stickyColWidth);
+  return {
+    startX: Math.max(0, safeScroll - overscanX),
+    endX: safeScroll + graphViewportWidth + overscanX,
   };
 }
 

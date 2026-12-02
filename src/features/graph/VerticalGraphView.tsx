@@ -5,6 +5,7 @@ import type { CommitNode, RefItem } from "../../generated/bindings";
 import {
   buildVerticalGraphLayout,
   formatRelativeTime,
+  getCommitDisplayRefs,
   getLaneColor,
   getVerticalRowHeight,
   hasStackedRefPills,
@@ -173,12 +174,13 @@ export function VerticalGraphView({
               const commit = commits[item.index];
               if (!commit) return null;
               const isSelected = commit.oid === selectedCommitOid;
-              const isHead = commit.refs.some((r) => r.is_head);
+              const displayRefs = getCommitDisplayRefs(commit);
+              const isHead = displayRefs.some((r) => r.is_head);
               const stacked = hasStackedRefPills(commit);
-              const visibleRefs = commit.refs.filter(
-                (r) => r.kind !== "remote_branch" || commit.refs.length <= 2,
+              const visibleRefs = displayRefs.filter(
+                (r) => r.kind !== "remote_branch" || displayRefs.length <= 2,
               );
-              const shownRefs = visibleRefs.length > 0 ? visibleRefs : commit.refs.slice(0, 2);
+              const shownRefs = visibleRefs.length > 0 ? visibleRefs : displayRefs.slice(0, 2);
 
               return (
                 <button

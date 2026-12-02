@@ -1,5 +1,5 @@
 import { GitCompareArrows, Loader2, Sparkles, Tag, X } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   CommitDetail,
   CommitNode,
@@ -7,7 +7,11 @@ import type {
   RangeDetail,
   RefItem,
 } from "../../generated/bindings";
-import { buildHorizontalGraphLayout } from "./graphLayout";
+import {
+  buildHorizontalGraphLayout,
+  computeHorizontalVisibleRange,
+  getCommitDisplayRefs,
+} from "./graphLayout";
 import type { CompareRangeTarget } from "./types";
 
 interface HorizontalGraphViewProps {
@@ -28,6 +32,8 @@ interface HorizontalGraphViewProps {
 
 const STICKY_LANE_COL_WIDTH = 208;
 const RULER_HEIGHT = 38;
+const HORIZONTAL_OVERSCAN_X = 280;
+const DEFAULT_VIEWPORT_WIDTH = 960;
 
 export function HorizontalGraphView({
   commits,
@@ -45,7 +51,10 @@ export function HorizontalGraphView({
   onOpenDiff,
 }: HorizontalGraphViewProps) {
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const rafRef = useRef<number | null>(null);
   const [cardDismissedForOid, setCardDismissedForOid] = useState<string | null>(null);
+  const [scrollLeft, setScrollLeft] = useState<number>(0);
+  const [viewportWidth, setViewportWidth] = useState<number>(DEFAULT_VIEWPORT_WIDTH);
 
   const layout = useMemo(() => buildHorizontalGraphLayout(commits, refs), [commits, refs]);
 
@@ -54,6 +63,48 @@ export function HorizontalGraphView({
     layout.nodes.find((n) => n.isHead) ??
     layout.nodes[layout.nodes.length - 1] ??
     null;
+
+  // Track horizontal viewport width with ResizeObserver for culling
+  useEffect(() => {
+    const container = scrollContainerRef.current;
+    if (!container) return;
+
+    const updateWidth = () => {
+      if (container.clientWidth > 0) {
+        setViewportWidth(container.clientWidth);
+      }
+    };
+    updateWidth();
+
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(updateWidth);
+    observer.observe(container);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (rafRef.current !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(rafRef.current);
+      }
+    };
+  }, []);
+
+  const handleScroll = useCallback(() => {
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    const nextLeft = container.scrollLeft;
+    if (typeof requestAnimationFrame !== "function") {
+      setScrollLeft(nextLeft);
+      return;
+    }
+    if (rafRef.current !== null) return;
+    rafRef.current = requestAnimationFrame(() => {
+      rafRef.current = null;
+      const latestLeft = scrollContainerRef.current?.scrollLeft ?? nextLeft;
+      setScrollLeft((prev) => (Math.abs(latestLeft - prev) >= 64 ? latestLeft : prev));
+    });
+  }, []);
 
   // Center horizontal scroll on selected node when requested or initially mounted
   useEffect(() => {
@@ -66,14 +117,54 @@ export function HorizontalGraphView({
     if (!targetOid) return;
     const node = layout.nodeByOid[targetOid];
     if (!node) return;
+    const visibleGraphWidth = Math.max(200, container.clientWidth - STICKY_LANE_COL_WIDTH);
+    const targetLeft = Math.max(0, node.x - visibleGraphWidth * 0.6);
+    setScrollLeft(targetLeft);
     if (typeof container.scrollTo === "function") {
-      const targetLeft = Math.max(
-        0,
-        node.x - Math.max(200, (container.clientWidth - STICKY_LANE_COL_WIDTH) * 0.6),
-      );
       container.scrollTo({ left: targetLeft, behavior: "smooth" });
     }
   }, [scrollRequest, layout.nodeByOid, selectedNode?.commit.oid]);
+
+  const visibleRange = useMemo(
+    () =>
+      computeHorizontalVisibleRange(
+        scrollLeft,
+        viewportWidth,
+        STICKY_LANE_COL_WIDTH,
+        HORIZONTAL_OVERSCAN_X,
+      ),
+    [scrollLeft, viewportWidth],
+  );
+
+  const visibleNodes = useMemo(
+    () =>
+      layout.nodes.filter(
+        (node) =>
+          (node.x >= visibleRange.startX && node.x <= visibleRange.endX) ||
+          node.commit.oid === selectedNode?.commit.oid,
+      ),
+    [layout.nodes, visibleRange, selectedNode?.commit.oid],
+  );
+
+  const visibleEdges = useMemo(
+    () =>
+      layout.edges.filter(
+        (edge) => edge.maxX >= visibleRange.startX && edge.minX <= visibleRange.endX,
+      ),
+    [layout.edges, visibleRange],
+  );
+
+  const visibleDateTicks = useMemo(
+    () =>
+      layout.dateTicks.filter(
+        (tick) => tick.x >= visibleRange.startX - 80 && tick.x <= visibleRange.endX + 80,
+      ),
+    [layout.dateTicks, visibleRange],
+  );
+
+  const svgLeft = Math.max(0, Math.floor(visibleRange.startX));
+  const svgRight = Math.min(layout.canvasWidth, Math.ceil(visibleRange.endX));
+  const svgWidth = Math.max(1, svgRight - svgLeft);
 
   if (commits.length === 0) {
     return (
@@ -128,6 +219,7 @@ export function HorizontalGraphView({
   return (
     <div
       ref={scrollContainerRef}
+      onScroll={handleScroll}
       className="relative flex min-w-0 flex-1 overflow-auto bg-[var(--gb-bg)]"
     >
       <div
@@ -149,12 +241,12 @@ export function HorizontalGraphView({
             BRANCH LANES
           </div>
 
-          <div className="relative shrink-0" style={{ width: layout.canvasWidth }}>
-            {layout.dateTicks.map((tick) => (
+          <div className="relative shrink-0 overflow-hidden" style={{ width: layout.canvasWidth }}>
+            {visibleDateTicks.map((tick) => (
               <div
                 key={tick.key}
                 style={{ left: tick.x }}
-                className="absolute top-0 flex h-full -translate-x-1/2 items-center font-mono text-[11px] font-medium text-[var(--gb-muted)]"
+                className="absolute top-0 flex h-full -translate-x-1/2 items-center whitespace-nowrap font-mono text-[11px] font-medium text-[var(--gb-muted)]"
               >
                 {tick.label}
               </div>
@@ -244,7 +336,7 @@ export function HorizontalGraphView({
             })}
 
             {/* Vertical Date Gridlines */}
-            {layout.dateTicks.map((tick) => (
+            {visibleDateTicks.map((tick) => (
               <div
                 key={`grid-${tick.key}`}
                 style={{ left: tick.x }}
@@ -252,12 +344,14 @@ export function HorizontalGraphView({
               />
             ))}
 
-            {/* Horizontal Bezier Edges & Node Circles SVG */}
+            {/* Horizontal Bezier Edges & Node Circles SVG (viewport culled) */}
             <svg
               aria-hidden="true"
-              width={layout.canvasWidth}
+              width={svgWidth}
               height={layout.canvasHeight}
-              className="pointer-events-none absolute inset-0"
+              viewBox={`${svgLeft} 0 ${svgWidth} ${layout.canvasHeight}`}
+              style={{ left: svgLeft, top: 0 }}
+              className="pointer-events-none absolute"
             >
               <defs>
                 <filter id="gb-node-glow" x="-50%" y="-50%" width="200%" height="200%">
@@ -269,7 +363,7 @@ export function HorizontalGraphView({
                 </filter>
               </defs>
 
-              {layout.edges.map((edge) => (
+              {visibleEdges.map((edge) => (
                 <path
                   key={edge.id}
                   d={edge.path}
@@ -294,7 +388,7 @@ export function HorizontalGraphView({
                 />
               )}
 
-              {layout.nodes.map((node) => {
+              {visibleNodes.map((node) => {
                 const isSelected = selectedNode?.commit.oid === node.commit.oid;
                 return (
                   <g key={node.commit.oid}>
@@ -321,12 +415,13 @@ export function HorizontalGraphView({
               })}
             </svg>
 
-            {/* Interactive Node Hit Targets + Ref / Commit Badges */}
-            {layout.nodes.map((node) => {
+            {/* Interactive Node Hit Targets + Ref / Commit Badges (viewport culled) */}
+            {visibleNodes.map((node) => {
               const { commit } = node;
               const isSelected = selectedNode?.commit.oid === commit.oid;
-              const tags = commit.refs.filter((r) => r.kind === "tag");
-              const branches = commit.refs.filter((r) => r.kind === "local_branch" && !r.is_head);
+              const displayRefs = getCommitDisplayRefs(commit);
+              const tags = displayRefs.filter((r) => r.kind === "tag");
+              const branches = displayRefs.filter((r) => r.kind === "local_branch" && !r.is_head);
               const showTipInline =
                 !node.isHead && (branches.length > 0 || isSelected) && commit.lane > 0;
 

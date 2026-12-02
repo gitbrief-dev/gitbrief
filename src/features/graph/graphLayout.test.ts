@@ -5,9 +5,12 @@ import {
   buildHorizontalGraphLayout,
   buildVerticalBezierPath,
   buildVerticalGraphLayout,
+  computeHorizontalVisibleRange,
   formatRelativeTime,
+  getCommitDisplayRefs,
   getLaneColor,
   groupRefsByKind,
+  hasStackedRefPills,
   LANE_COLORS,
   orderCommitsChronologically,
   resolveCompareBaseTarget,
@@ -191,5 +194,80 @@ describe("graphLayout pure geometry & helpers", () => {
     expect(formatRelativeTime("2026-12-02T14:48:00Z", now)).toBe("12m ago");
     expect(formatRelativeTime("2026-12-02T13:00:00Z", now)).toBe("2h ago");
     expect(formatRelativeTime("2026-11-30T15:00:00Z", now)).toBe("2d ago");
+  });
+
+  it("excludes worktree and stash refs from commit display pills", () => {
+    const commit = makeCommit({
+      oid: "abc1234",
+      refs: [
+        {
+          name: "refs/heads/main",
+          short_name: "main",
+          kind: "local_branch",
+          target_oid: "abc1234",
+          is_head: false,
+          lane_hint: 0,
+        },
+        {
+          name: "worktree/gitbrief",
+          short_name: "gitbrief",
+          kind: "worktree",
+          target_oid: "abc1234",
+          is_head: false,
+          lane_hint: 0,
+        },
+        {
+          name: "refs/stash@{0}",
+          short_name: "stash@{0}",
+          kind: "stash",
+          target_oid: "abc1234",
+          is_head: false,
+          lane_hint: 0,
+        },
+      ],
+    });
+
+    const displayRefs = getCommitDisplayRefs(commit);
+    expect(displayRefs.map((r) => r.kind)).toEqual(["local_branch"]);
+
+    const onlyWorktree = makeCommit({
+      oid: "def5678",
+      refs: [
+        {
+          name: "worktree/gitbrief",
+          short_name: "gitbrief",
+          kind: "worktree",
+          target_oid: "def5678",
+          is_head: false,
+          lane_hint: 0,
+        },
+      ],
+    });
+    expect(getCommitDisplayRefs(onlyWorktree)).toHaveLength(0);
+    expect(hasStackedRefPills(onlyWorktree)).toBe(false);
+  });
+
+  it("emits periodic date ruler ticks across same-day commits and computes visible range", () => {
+    const sameDayCommits: CommitNode[] = Array.from({ length: 16 }, (_, idx) => {
+      const rev = 15 - idx;
+      const oid = `commit_${String(rev).padStart(4, "0")}`;
+      const parentOid = rev > 0 ? `commit_${String(rev - 1).padStart(4, "0")}` : null;
+      return makeCommit({
+        oid,
+        short_oid: oid.slice(0, 7),
+        committed_at: `2026-12-02T${String(10 + Math.floor(rev / 4)).padStart(2, "0")}:${String((rev % 4) * 15).padStart(2, "0")}:00Z`,
+        parent_oids: parentOid ? [parentOid] : [],
+        lane: 0,
+      });
+    });
+
+    const hLayout = buildHorizontalGraphLayout(sameDayCommits, []);
+    expect(hLayout.dateTicks.length).toBeGreaterThanOrEqual(4);
+    expect(hLayout.dateTicks[0].label).toBe("Dec 02");
+    expect(hLayout.dateTicks[1].label).toContain("Dec 02 ");
+    expect(hLayout.dateTicks[hLayout.dateTicks.length - 1].x).toBeGreaterThan(500);
+
+    const range = computeHorizontalVisibleRange(400, 1200, 208, 280);
+    expect(range).toEqual({ startX: 120, endX: 1672 });
   });
 });

@@ -269,4 +269,88 @@ describe("GraphScreen & subcomponents", () => {
     detailSpy.mockRestore();
     rangeSpy.mockRestore();
   });
+
+  it("omits worktree/stash pills from commit rows and culls horizontal 1,000-commit render", () => {
+    const headWithWorktree = {
+      ...PREVIEW_GRAPH_SNAPSHOT.commits[0],
+      refs: [
+        ...PREVIEW_GRAPH_SNAPSHOT.commits[0].refs,
+        {
+          name: "worktree/gitbrief-wt",
+          short_name: "gitbrief-wt",
+          kind: "worktree" as const,
+          target_oid: PREVIEW_GRAPH_SNAPSHOT.commits[0].oid,
+          is_head: false,
+          lane_hint: 1,
+        },
+        {
+          name: "refs/stash@{0}",
+          short_name: "stash@{0}",
+          kind: "stash" as const,
+          target_oid: PREVIEW_GRAPH_SNAPSHOT.commits[0].oid,
+          is_head: false,
+          lane_hint: 1,
+        },
+      ],
+    };
+
+    const verticalHtml = renderToStaticMarkup(
+      <GraphScreen
+        repo={PREVIEW_GRAPH_SNAPSHOT.repo}
+        orientation="vertical"
+        sidebarOpen={false}
+        onToggleSidebar={vi.fn()}
+        onOpenDiff={vi.fn()}
+        snapshotOverride={{
+          ...PREVIEW_GRAPH_SNAPSHOT,
+          commits: [headWithWorktree, ...PREVIEW_GRAPH_SNAPSHOT.commits.slice(1)],
+        }}
+      />,
+    );
+    expect(verticalHtml).not.toContain("gitbrief-wt");
+    expect(verticalHtml).not.toContain("stash@{0}");
+
+    // 1,000 commits in Horizontal mode should cull offscreen nodes instead of rendering all 1,000
+    const manyCommits = Array.from({ length: 1000 }, (_, idx) => {
+      const rev = 999 - idx;
+      const oid = `oid_${String(rev).padStart(6, "0")}`;
+      const parentOid = rev > 0 ? `oid_${String(rev - 1).padStart(6, "0")}` : null;
+      return {
+        oid,
+        short_oid: oid.slice(0, 7),
+        message_subject: `commit ${rev}`,
+        message_body: "",
+        author_name: "m-horikawa",
+        author_email: "m@example.com",
+        committed_at: "2026-12-02T12:00:00Z",
+        parent_oids: parentOid ? [parentOid] : [],
+        refs: [],
+        lane: rev % 3,
+        additions: 1,
+        deletions: 0,
+        changed_files_count: 1,
+      };
+    });
+
+    const horizontalHtml = renderToStaticMarkup(
+      <GraphScreen
+        repo={PREVIEW_GRAPH_SNAPSHOT.repo}
+        orientation="horizontal"
+        sidebarOpen={false}
+        onToggleSidebar={vi.fn()}
+        onOpenDiff={vi.fn()}
+        snapshotOverride={{
+          repo: PREVIEW_GRAPH_SNAPSHOT.repo,
+          refs: [],
+          commits: manyCommits,
+          has_more: false,
+        }}
+      />,
+    );
+
+    const renderedButtons = (horizontalHtml.match(/aria-label="oid_/g) ?? []).length;
+    expect(renderedButtons).toBeGreaterThan(5);
+    expect(renderedButtons).toBeLessThan(35);
+    expect(horizontalHtml.length).toBeLessThan(40_000);
+  });
 });

@@ -81,6 +81,8 @@ export interface HorizontalEdge {
   id: string;
   fromOid: string;
   toOid: string;
+  minX: number;
+  maxX: number;
   path: string;
   color: string;
   isMergeEdge: boolean;
