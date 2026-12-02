@@ -7,12 +7,12 @@ use git2::{Repository, Signature};
 
 use crate::contracts::{
     AiProviderKind, AppError, BriefingGenerationMode, BriefingGranularity, BriefingRequest,
-    BriefingScopeOptions, ClosePrRequest, CodeAnchor, DiffRowKind, DiffTarget, EffortLevel,
-    FileChangeStatus, FileStepPriority, FileWalkthroughContextSummary, FileWalkthroughRequest,
-    FullFileDiff, GhDiffSide, GhItemKind, MergePrMethod, MergePrRequest, MinimapMarker,
-    ModuleDiffStream, PostPrInlineCommentRequest, PrOverviewRequest, PrReviewVerdict,
-    ProviderStatus, RefineVoiceDraftRequest, SendFixRequest, SplitDiffRow, SubmitPrReviewRequest,
-    VoiceDraftKind, VoiceReviewRequest,
+    BriefingScopeOptions, ClosePrRequest, CodeAnchor, CommitWalkthroughRequest, DiffRowKind,
+    DiffTarget, EffortLevel, FileChangeStatus, FileStepPriority, FileWalkthroughContextSummary,
+    FileWalkthroughRequest, FullFileDiff, GhDiffSide, GhItemKind, MergePrMethod, MergePrRequest,
+    MinimapMarker, ModuleDiffStream, PostPrInlineCommentRequest, PrOverviewRequest,
+    PrReviewVerdict, ProviderStatus, RefineVoiceDraftRequest, SendFixRequest, SplitDiffRow,
+    SubmitPrReviewRequest, VoiceDraftKind, VoiceReviewRequest,
 };
 use crate::features::ai_providers::{AiProvider, ProviderPromptRequest, ProviderPromptResponse};
 
@@ -21,16 +21,20 @@ use super::gh::{
     parse_gh_pr_list, parse_gh_pr_view, GhCliFailure, GhPrView, GhRunner,
 };
 use super::prompt::{
-    briefing_json_schema, build_briefing_prompts, build_file_walkthrough_prompts,
-    build_pr_overview_prompts, build_refine_voice_draft_prompts, extract_anchor_context,
-    extract_file_hunks, file_walkthrough_json_schema, is_boilerplate_skip_file,
-    parse_file_walkthrough_response, parse_pr_overview_response, parse_review_briefing_response,
+    briefing_json_schema, build_briefing_prompts, build_commit_walkthrough_prompts,
+    build_file_walkthrough_prompts, build_pr_overview_prompts, build_refine_voice_draft_prompts,
+    commit_walkthrough_json_schema, extract_anchor_context, extract_file_hunks,
+    file_walkthrough_json_schema, is_boilerplate_skip_file, parse_commit_walkthrough_response,
+    parse_file_walkthrough_response, parse_pr_overview_response,
+    parse_pr_overview_response_for_commits, parse_review_briefing_response,
     parse_voice_draft_refinement_response, parse_voice_review_reply, pr_overview_json_schema,
-    summarize_module_diff, voice_draft_refinement_json_schema,
+    pr_overview_json_schema_for_granularity, summarize_module_diff,
+    voice_draft_refinement_json_schema,
 };
 use super::{
     ask_review_question_with_provider, close_pull_request, close_pull_request_with_runner,
-    generate_briefing_with_provider, generate_file_walkthrough,
+    collect_target_commits, generate_briefing_with_provider, generate_commit_walkthrough,
+    generate_commit_walkthrough_with_deps, generate_file_walkthrough,
     generate_file_walkthrough_with_deps, generate_pr_overview, generate_pr_overview_with_deps,
     merge_pull_request, merge_pull_request_with_runner, post_pr_inline_comment,
     post_pr_inline_comment_with_runner, refine_voice_draft, refine_voice_draft_with_provider,
@@ -2480,4 +2484,771 @@ fn refine_voice_draft_with_provider_selects_fast_model_handles_fallbacks_and_val
         }))
         .expect_err("async empty raw_text rejected");
     assert!(matches!(async_empty_err, AppError::IoError(_)));
+}
+
+fn commit_repo_files(
+    repo: &Repository,
+    root: &Path,
+    files: &[(&str, &str)],
+    message: &str,
+    parent_oids: &[git2::Oid],
+) -> String {
+    let mut index = repo.index().expect("open index");
+    for (rel, content) in files {
+        let full = root.join(rel);
+        fs::create_dir_all(full.parent().expect("parent dir")).expect("mkdir");
+        fs::write(&full, content).expect("write file");
+        index.add_path(Path::new(rel)).expect("stage file");
+    }
+    index.write().expect("write index");
+    let tree_oid = index.write_tree().expect("write tree");
+    let tree = repo.find_tree(tree_oid).expect("find tree");
+    let sig = Signature::now("Test User", "test@example.com").expect("sig");
+    let parents: Vec<git2::Commit<'_>> = parent_oids
+        .iter()
+        .map(|oid| repo.find_commit(*oid).expect("find parent"))
+        .collect();
+    let parent_refs: Vec<&git2::Commit<'_>> = parents.iter().collect();
+    repo.commit(Some("HEAD"), &sig, &sig, message, &tree, &parent_refs)
+        .expect("create commit")
+        .to_string()
+}
+
+fn create_temp_repo_with_commit_series() -> (tempfile::TempDir, String, String, String, String) {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let root = dir.path();
+    let repo = Repository::init(root).expect("init repo");
+
+    let base_oid = commit_repo_files(
+        &repo,
+        root,
+        &[
+            ("README.md", "# Demo\n"),
+            ("Cargo.lock", "version = 3\n"),
+            ("pnpm-lock.yaml", "lockfileVersion: '9.0'\n"),
+        ],
+        "chore: initial repository setup",
+        &[],
+    );
+    let base_git_oid = git2::Oid::from_str(&base_oid).expect("parse base oid");
+
+    let foundation_oid = commit_repo_files(
+        &repo,
+        root,
+        &[
+            (
+                "src/auth.rs",
+                "pub fn verify_token(token: &str) -> bool {\n    token.trim().len() >= 8\n}\n",
+            ),
+            (
+                "src/session.rs",
+                "pub fn is_session_valid() -> bool {\n    true\n}\n",
+            ),
+        ],
+        "feat: 認証チェックの土台を追加\n\n入力検証とセッション確認の基本処理を追加します。",
+        &[base_git_oid],
+    );
+    let foundation_git_oid = git2::Oid::from_str(&foundation_oid).expect("parse foundation oid");
+
+    let lockfile_oid = commit_repo_files(
+        &repo,
+        root,
+        &[
+            (
+                "Cargo.lock",
+                "version = 3\n[[package]]\nname = \"demo\"\nversion = \"0.2.0\"\n",
+            ),
+            ("pnpm-lock.yaml", "lockfileVersion: '9.0'\nimporters: {}\n"),
+        ],
+        "chore: 依存ロックファイルを更新",
+        &[foundation_git_oid],
+    );
+    let lockfile_git_oid = git2::Oid::from_str(&lockfile_oid).expect("parse lockfile oid");
+
+    let feature_oid = commit_repo_files(
+        &repo,
+        root,
+        &[
+            (
+                "src/ui/LoginView.tsx",
+                "export function LoginView() {\n  return <main>ログインエラー案内</main>;\n}\n",
+            ),
+            (
+                "src/auth.rs",
+                "pub fn verify_token(token: &str) -> bool {\n    let trimmed = token.trim();\n    trimmed.len() >= 8\n}\n",
+            ),
+            (
+                "tests/fixtures/login_fixture.json",
+                "{\"error\":\"too_short\"}\n",
+            ),
+        ],
+        "feat: 利用者画面へ入力エラー案内を追加",
+        &[lockfile_git_oid],
+    );
+
+    (dir, base_oid, foundation_oid, lockfile_oid, feature_oid)
+}
+
+#[test]
+fn collect_target_commits_enumerates_range_in_order_handles_root_and_caps_huge_history() {
+    let (temp, base_oid, foundation_oid, lockfile_oid, feature_oid) =
+        create_temp_repo_with_commit_series();
+    let repo_path = temp.path().to_string_lossy().to_string();
+
+    let range_commits = collect_target_commits(
+        &repo_path,
+        &DiffTarget::Range {
+            base_oid: base_oid.clone(),
+            head_oid: feature_oid.clone(),
+        },
+    )
+    .expect("collect range commits");
+
+    assert_eq!(range_commits.len(), 3);
+    assert_eq!(range_commits[0].oid, foundation_oid);
+    assert_eq!(range_commits[0].short_oid, foundation_oid[..7]);
+    assert_eq!(
+        range_commits[0].message_subject,
+        "feat: 認証チェックの土台を追加"
+    );
+    assert!(range_commits[0].message_body.contains("入力検証"));
+    assert_eq!(range_commits[0].changed_files_count, 2);
+    assert_eq!(range_commits[0].additions, 6);
+    assert_eq!(range_commits[0].deletions, 0);
+    assert!(!range_commits[0].all_files_boilerplate);
+
+    assert_eq!(range_commits[1].oid, lockfile_oid);
+    assert_eq!(range_commits[1].changed_files_count, 2);
+    assert!(range_commits[1].all_files_boilerplate);
+
+    assert_eq!(range_commits[2].oid, feature_oid);
+    assert_eq!(range_commits[2].changed_files_count, 3);
+    assert!(!range_commits[2].all_files_boilerplate);
+
+    // Single commit target (including root commit compared against empty tree).
+    let root_commits = collect_target_commits(
+        &repo_path,
+        &DiffTarget::Commit {
+            oid: base_oid.clone(),
+        },
+    )
+    .expect("collect root commit");
+    assert_eq!(root_commits.len(), 1);
+    assert_eq!(root_commits[0].oid, base_oid);
+    assert_eq!(root_commits[0].changed_files_count, 3);
+    assert_eq!(root_commits[0].additions, 3);
+    assert_eq!(root_commits[0].deletions, 0);
+
+    // WorkingTree is rejected for commit enumeration.
+    let wt_err = collect_target_commits(&repo_path, &DiffTarget::WorkingTree)
+        .expect_err("working tree must be rejected");
+    assert!(matches!(
+        wt_err,
+        AppError::InvalidRevision(msg)
+            if msg == "コミット単位で追うモードを使うには、PR・ブランチ範囲・コミットを選択してください。"
+    ));
+
+    // Safety cap at 60 commits on large history.
+    let cap_dir = tempfile::tempdir().expect("create cap temp dir");
+    let cap_root = cap_dir.path();
+    let cap_repo = Repository::init(cap_root).expect("init cap repo");
+    let first_oid = commit_repo_files(&cap_repo, cap_root, &[("seq.txt", "0\n")], "base", &[]);
+    let mut prev_oid = git2::Oid::from_str(&first_oid).expect("oid");
+    for idx in 1..=65 {
+        let body = format!("{idx}\n");
+        let msg = format!("step {idx}");
+        let next = commit_repo_files(
+            &cap_repo,
+            cap_root,
+            &[("seq.txt", &body)],
+            &msg,
+            &[prev_oid],
+        );
+        prev_oid = git2::Oid::from_str(&next).expect("oid");
+    }
+    let capped = collect_target_commits(
+        &cap_root.to_string_lossy(),
+        &DiffTarget::Range {
+            base_oid: first_oid,
+            head_oid: prev_oid.to_string(),
+        },
+    )
+    .expect("capped range commits");
+    assert_eq!(capped.len(), 60);
+    assert_eq!(capped[0].message_subject, "step 1");
+    assert_eq!(capped[59].message_subject, "step 60");
+}
+
+#[test]
+fn pr_overview_json_schema_for_by_commit_defines_commit_order_and_omits_file_order() {
+    let schema: serde_json::Value = serde_json::from_str(&pr_overview_json_schema_for_granularity(
+        BriefingGranularity::ByCommit,
+    ))
+    .expect("valid by_commit pr_overview schema");
+    assert_eq!(schema["type"], "object");
+    let required = schema["required"].as_array().expect("required array");
+    for field in [
+        "title",
+        "source_label",
+        "scope_badge",
+        "who_and_problem",
+        "overall_approach",
+        "commit_order",
+    ] {
+        assert!(
+            required.iter().any(|v| v == field),
+            "missing required field {field}"
+        );
+    }
+    assert!(
+        schema["properties"].get("file_order").is_none(),
+        "ByCommit overview schema should omit file_order to save tokens"
+    );
+    let priority_enum = schema["properties"]["commit_order"]["items"]["properties"]["priority"]
+        ["enum"]
+        .as_array()
+        .expect("priority enum");
+    assert_eq!(priority_enum.len(), 3);
+}
+
+#[test]
+fn pr_overview_by_commit_reconciles_oids_completes_missing_and_steers_lockfiles() {
+    let (temp, base_oid, foundation_oid, lockfile_oid, feature_oid) =
+        create_temp_repo_with_commit_series();
+    let repo_path = temp.path().to_string_lossy().to_string();
+
+    let gh_runner = MockGhRunner::new(vec![
+        Ok(r#"{
+            "number": 8,
+            "title": "コミット単位で追えるレビュー体験を追加",
+            "body": "複数コミットからなる PR を段階的に確認したい。",
+            "comments": []
+        }"#
+        .to_string()),
+        Ok(r#"{
+            "number": 8,
+            "title": "PR レビュー負荷軽減",
+            "body": "コミットの流れで追いやすくする。",
+            "comments": []
+        }"#
+        .to_string()),
+    ]);
+
+    let feature_short = &feature_oid[..7];
+    let lockfile_short = &lockfile_oid[..7];
+
+    // AI mistakenly puts lockfile commit as must_review, passes short_oid + duplicate + hallucinated OID, and drops foundation_oid.
+    let ai_response = format!(
+        r#"```json
+{{
+  "title": "認証改善と画面案内の段階的レビュー",
+  "source_label": "PR #8",
+  "scope_badge": "画面操作・裏側処理",
+  "who_and_problem": "変更点が多い PR を確認する担当者が、どこから追うべきか迷う困りごとを解決します。",
+  "overall_approach": "利用者画面の案内変更と認証の土台処理を順に確認し、依存ファイルは既定でスキップできるようにしました。",
+  "commit_order": [
+    {{
+      "oid": "{lockfile_short}",
+      "priority": "must_review",
+      "reason": "ロックファイル",
+      "default_skip": false
+    }},
+    {{
+      "oid": "deadbeef1234",
+      "priority": "must_review",
+      "reason": "存在しないコミット",
+      "default_skip": false
+    }},
+    {{
+      "oid": "{feature_short}",
+      "priority": "must_review",
+      "reason": "利用者が最初に見る画面のエラー案内を追加しています",
+      "default_skip": false
+    }},
+    {{
+      "oid": "{feature_oid}",
+      "priority": "related",
+      "reason": "重複エントリは無視されるべき",
+      "default_skip": true
+    }}
+  ]
+}}
+```"#
+    );
+
+    let provider = MockAiProvider::new(ai_response, Some("sess-commit-overview-1"));
+    let overview = generate_pr_overview_with_deps(
+        PrOverviewRequest {
+            repo_path,
+            target: DiffTarget::Range {
+                base_oid,
+                head_oid: feature_oid.clone(),
+            },
+            issue_number: Some(8),
+            pr_number: Some(8),
+            scope: BriefingScopeOptions {
+                include_pr_overview: true,
+                include_file_guide: true,
+                include_hunk_walkthrough: true,
+            },
+            mode: BriefingGenerationMode::OnDemand,
+            granularity: BriefingGranularity::ByCommit,
+            provider: AiProviderKind::Agy,
+            model_id: "gemini-2.5-pro".into(),
+            effort: EffortLevel::High,
+        },
+        &provider,
+        &gh_runner,
+    )
+    .expect("ByCommit overview should succeed");
+
+    assert_eq!(overview.granularity, BriefingGranularity::ByCommit);
+    assert!(
+        overview.file_order.is_empty(),
+        "ByCommit overview must leave file_order empty to save tokens"
+    );
+    assert_eq!(overview.commit_order.len(), 3);
+    assert_eq!(
+        overview.session_id.as_deref(),
+        Some("sess-commit-overview-1")
+    );
+
+    for (idx, step) in overview.commit_order.iter().enumerate() {
+        assert_eq!(step.step_index, (idx + 1) as u32);
+    }
+    assert!(!overview
+        .commit_order
+        .iter()
+        .any(|s| s.oid.starts_with("deadbeef")));
+
+    // Step 1: feature_oid resolved from short_oid prefix, deduplicated, accurate diff stats.
+    let s1 = &overview.commit_order[0];
+    assert_eq!(s1.oid, feature_oid);
+    assert_eq!(s1.short_oid, feature_short);
+    assert_eq!(s1.message_subject, "feat: 利用者画面へ入力エラー案内を追加");
+    assert_eq!(s1.priority, FileStepPriority::MustReview);
+    assert!(!s1.default_skip);
+    assert_eq!(s1.changed_files_count, 3);
+    assert!(s1.additions >= 5);
+
+    // Step 2: missing foundation_oid auto-completed with accurate stats.
+    let s2 = &overview.commit_order[1];
+    assert_eq!(s2.oid, foundation_oid);
+    assert_eq!(s2.priority, FileStepPriority::Related);
+    assert!(!s2.default_skip);
+    assert_eq!(s2.changed_files_count, 2);
+    assert_eq!(s2.additions, 6);
+    assert_eq!(s2.deletions, 0);
+
+    // Step 3: lockfile-only commit steered to SkipRecommended + default_skip=true despite AI's must_review.
+    let s3 = &overview.commit_order[2];
+    assert_eq!(s3.oid, lockfile_oid);
+    assert_eq!(s3.priority, FileStepPriority::SkipRecommended);
+    assert!(s3.default_skip);
+
+    let captured = provider.captured_requests.lock().expect("lock");
+    assert_eq!(captured.len(), 1);
+    assert!(!captured[0].allow_edits);
+    let schema_str = captured[0].json_schema.as_deref().expect("json schema");
+    assert!(schema_str.contains("commit_order"));
+    assert!(captured[0].prompt.contains(&foundation_oid));
+    assert!(captured[0].prompt.contains(&feature_oid));
+    assert!(captured[0]
+        .prompt
+        .contains("feat: 認証チェックの土台を追加"));
+    let sys = captured[0].system_prompt.as_deref().unwrap_or("");
+    for forbidden in ["Whisper", "tokio", "GTK", "IPC"] {
+        assert!(
+            !sys.contains(forbidden) && !captured[0].prompt.contains(forbidden),
+            "ByCommit prompt must not expose forbidden term {forbidden}"
+        );
+    }
+}
+
+#[test]
+fn pr_overview_by_commit_rejects_working_tree_and_falls_back_cleanly() {
+    let (temp, base_oid, foundation_oid, lockfile_oid, feature_oid) =
+        create_temp_repo_with_commit_series();
+    let repo_path = temp.path().to_string_lossy().to_string();
+
+    let provider = MockAiProvider::new("{}", None);
+    let gh_runner = MockGhRunner::new(vec![]);
+
+    let wt_req = PrOverviewRequest {
+        repo_path: repo_path.clone(),
+        target: DiffTarget::WorkingTree,
+        issue_number: None,
+        pr_number: None,
+        scope: BriefingScopeOptions {
+            include_pr_overview: true,
+            include_file_guide: true,
+            include_hunk_walkthrough: false,
+        },
+        mode: BriefingGenerationMode::OnDemand,
+        granularity: BriefingGranularity::ByCommit,
+        provider: AiProviderKind::Agy,
+        model_id: "gemini-2.5-pro".into(),
+        effort: EffortLevel::Medium,
+    };
+
+    let wt_err = generate_pr_overview_with_deps(wt_req, &provider, &gh_runner)
+        .expect_err("WorkingTree + ByCommit must fail");
+    assert!(matches!(
+        wt_err,
+        AppError::InvalidRevision(msg)
+            if msg == "コミット単位で追うモードを使うには、PR・ブランチ範囲・コミットを選択してください。"
+    ));
+    assert!(
+        provider.captured_requests.lock().expect("lock").is_empty(),
+        "WorkingTree rejection must happen before calling AI provider"
+    );
+
+    // Plain-text fallback in ByCommit mode fills commit_order from real commits.
+    let target = DiffTarget::Range {
+        base_oid,
+        head_oid: feature_oid.clone(),
+    };
+    let commits = collect_target_commits(&repo_path, &target).expect("collect commits");
+    let diff_stream = get_module_diff_sync(DiffRequest {
+        repo_path: repo_path.clone(),
+        target: target.clone(),
+        module_filter: None,
+        file_filter: None,
+        ignore_whitespace: false,
+    })
+    .expect("diff stream");
+
+    let req = PrOverviewRequest {
+        repo_path,
+        target,
+        issue_number: None,
+        pr_number: Some(8),
+        scope: BriefingScopeOptions {
+            include_pr_overview: true,
+            include_file_guide: true,
+            include_hunk_walkthrough: true,
+        },
+        mode: BriefingGenerationMode::OnDemand,
+        granularity: BriefingGranularity::ByCommit,
+        provider: AiProviderKind::Claude,
+        model_id: "sonnet".into(),
+        effort: EffortLevel::Medium,
+    };
+
+    let fallback = parse_pr_overview_response_for_commits(
+        "土台の認証処理から画面案内まで順番に確認する構成です。",
+        &req,
+        None,
+        None,
+        &diff_stream,
+        &commits,
+        "PR #8",
+        Some("sess-commit-fallback".into()),
+    )
+    .expect("ByCommit plain fallback succeeds");
+
+    assert!(fallback.file_order.is_empty());
+    assert_eq!(fallback.commit_order.len(), 3);
+    assert_eq!(fallback.commit_order[0].oid, foundation_oid);
+    assert_eq!(
+        fallback.commit_order[0].priority,
+        FileStepPriority::MustReview
+    );
+    assert_eq!(fallback.commit_order[1].oid, feature_oid);
+    assert_eq!(
+        fallback.commit_order[1].priority,
+        FileStepPriority::MustReview
+    );
+    assert_eq!(fallback.commit_order[2].oid, lockfile_oid);
+    assert_eq!(
+        fallback.commit_order[2].priority,
+        FileStepPriority::SkipRecommended
+    );
+    assert!(fallback.commit_order[2].default_skip);
+
+    let empty_err = parse_pr_overview_response_for_commits(
+        "  \n ",
+        &req,
+        None,
+        None,
+        &diff_stream,
+        &commits,
+        "PR #8",
+        None,
+    )
+    .expect_err("empty ByCommit overview response must error");
+    assert!(matches!(empty_err, AppError::ProviderUnavailable(_)));
+}
+
+#[test]
+fn commit_walkthrough_schema_generation_reconciliation_and_async_validation() {
+    let schema: serde_json::Value =
+        serde_json::from_str(&commit_walkthrough_json_schema()).expect("valid commit schema");
+    assert_eq!(schema["type"], "object");
+    let required = schema["required"].as_array().expect("required array");
+    for field in [
+        "why_this_commit",
+        "what_changed",
+        "file_order",
+        "context_takeaway",
+    ] {
+        assert!(
+            required.iter().any(|v| v == field),
+            "missing required field {field}"
+        );
+    }
+
+    let (temp, base_oid, foundation_oid, _lockfile_oid, feature_oid) =
+        create_temp_repo_with_commit_series();
+    let repo_path = temp.path().to_string_lossy().to_string();
+
+    // AI marks fixture file as must_review, hallucinates src/ghost.rs, and omits src/auth.rs.
+    let ai_json = r#"```json
+{
+  "why_this_commit": "前のコミットで作った入力検証を、利用者が画面上で分かりやすく受け取れるようにするために必要です。",
+  "what_changed": "ログイン画面に短い入力時の案内メッセージを表示し、認証チェック前後の空白扱いを整えました。",
+  "file_order": [
+    {
+      "file_path": "tests/fixtures/login_fixture.json",
+      "priority": "must_review",
+      "reason": "テスト用データ",
+      "default_skip": false
+    },
+    {
+      "file_path": "src/ghost.rs",
+      "priority": "must_review",
+      "reason": "存在しないファイル",
+      "default_skip": false
+    },
+    {
+      "file_path": "src/ui/LoginView.tsx",
+      "priority": "must_review",
+      "reason": "利用者へ表示する案内文を追加した中心ファイルです",
+      "default_skip": false
+    }
+  ],
+  "context_takeaway": "画面案内と認証側の空白処理が揃い、短い入力を分かりやすく防げるようになりました。"
+}
+```"#;
+
+    let provider = MockAiProvider::new(ai_json, Some("sess-cw-2"));
+    let gh_runner = MockGhRunner::new(vec![]);
+
+    let walkthrough = generate_commit_walkthrough_with_deps(
+        CommitWalkthroughRequest {
+            repo_path: repo_path.clone(),
+            target: DiffTarget::Range {
+                base_oid: base_oid.clone(),
+                head_oid: feature_oid.clone(),
+            },
+            commit_oid: feature_oid[..7].to_string(),
+            pr_number: Some(8),
+            issue_number: Some(8),
+            include_file_guide: true,
+            include_hunk_walkthrough: true,
+            pr_goal_context: "ログイン時の分かりやすいエラー案内を実現する".into(),
+            reviewed_commits: vec![format!(
+                "{} (feat: 認証チェックの土台を追加): 8文字以上の検査土台を用意しました",
+                &foundation_oid[..7]
+            )],
+            session_id: Some("sess-overview-1".into()),
+            provider: AiProviderKind::Agy,
+            model_id: "gemini-2.5-pro".into(),
+            effort: EffortLevel::High,
+        },
+        &provider,
+        &gh_runner,
+    )
+    .expect("commit walkthrough succeeds");
+
+    assert_eq!(walkthrough.commit_oid, feature_oid);
+    assert_eq!(walkthrough.short_oid, feature_oid[..7]);
+    assert_eq!(
+        walkthrough.message_subject,
+        "feat: 利用者画面へ入力エラー案内を追加"
+    );
+    assert!(walkthrough.why_this_commit.contains("入力検証"));
+    assert!(walkthrough.what_changed.contains("ログイン画面"));
+    assert!(walkthrough.context_takeaway.contains("画面案内"));
+    assert_eq!(walkthrough.session_id.as_deref(), Some("sess-cw-2"));
+
+    // Only the 3 files changed in feature_oid must be present (no Cargo.lock / src/session.rs / src/ghost.rs).
+    assert_eq!(walkthrough.file_order.len(), 3);
+    assert!(!walkthrough
+        .file_order
+        .iter()
+        .any(|s| s.file_path == "src/ghost.rs" || s.file_path == "Cargo.lock"));
+    assert_eq!(walkthrough.file_order[0].file_path, "src/ui/LoginView.tsx");
+    assert_eq!(
+        walkthrough.file_order[0].priority,
+        FileStepPriority::MustReview
+    );
+    assert_eq!(walkthrough.file_order[1].file_path, "src/auth.rs");
+    assert_eq!(
+        walkthrough.file_order[1].priority,
+        FileStepPriority::Related
+    );
+    assert_eq!(
+        walkthrough.file_order[2].file_path,
+        "tests/fixtures/login_fixture.json"
+    );
+    assert_eq!(
+        walkthrough.file_order[2].priority,
+        FileStepPriority::SkipRecommended
+    );
+    assert!(walkthrough.file_order[2].default_skip);
+
+    assert!(
+        gh_runner.calls().is_empty(),
+        "gh should not be called when pr_goal_context is provided"
+    );
+    let captured = provider.captured_requests.lock().expect("lock");
+    assert_eq!(captured.len(), 1);
+    assert!(!captured[0].allow_edits);
+    assert_eq!(captured[0].session_id.as_deref(), Some("sess-overview-1"));
+    assert!(captured[0].json_schema.is_some());
+    assert!(captured[0]
+        .prompt
+        .contains("ログイン時の分かりやすいエラー案内を実現する"));
+    assert!(captured[0]
+        .prompt
+        .contains("8文字以上の検査土台を用意しました"));
+    assert!(captured[0].prompt.contains("src/ui/LoginView.tsx"));
+    assert!(!captured[0].prompt.contains("Cargo.lock"));
+    let sys = captured[0].system_prompt.as_deref().unwrap_or("");
+    for forbidden in ["Whisper", "tokio", "GTK", "IPC"] {
+        assert!(
+            !sys.contains(forbidden) && !captured[0].prompt.contains(forbidden),
+            "commit walkthrough prompt must not contain {forbidden}"
+        );
+    }
+
+    // Fallback to gh_runner when pr_goal_context is empty.
+    let gh_fallback_runner = MockGhRunner::new(vec![Ok(r#"{
+        "number": 8,
+        "title": "PRコンテキストから背景を補完",
+        "body": "PR本文の説明です。",
+        "comments": []
+    }"#
+    .to_string())]);
+    let plain_provider = MockAiProvider::new(
+        "このコミットでは認証入力の前処理と案内表示を整えました。",
+        None,
+    );
+    let fallback_wt = generate_commit_walkthrough_with_deps(
+        CommitWalkthroughRequest {
+            repo_path: repo_path.clone(),
+            target: DiffTarget::Range {
+                base_oid,
+                head_oid: feature_oid.clone(),
+            },
+            commit_oid: feature_oid.clone(),
+            pr_number: Some(8),
+            issue_number: None,
+            include_file_guide: true,
+            include_hunk_walkthrough: false,
+            pr_goal_context: String::new(),
+            reviewed_commits: vec![],
+            session_id: Some("keep-sess".into()),
+            provider: AiProviderKind::Codex,
+            model_id: "gpt-5.4".into(),
+            effort: EffortLevel::Medium,
+        },
+        &plain_provider,
+        &gh_fallback_runner,
+    )
+    .expect("plain fallback commit walkthrough succeeds");
+    assert_eq!(gh_fallback_runner.calls().len(), 1);
+    assert_eq!(fallback_wt.session_id.as_deref(), Some("keep-sess"));
+    assert_eq!(
+        fallback_wt.what_changed,
+        "このコミットでは認証入力の前処理と案内表示を整えました。"
+    );
+    assert_eq!(fallback_wt.file_order.len(), 3);
+    assert_eq!(
+        fallback_wt.file_order[0].priority,
+        FileStepPriority::MustReview
+    );
+    assert!(fallback_wt.file_order[2].default_skip);
+
+    // Empty provider response -> ProviderUnavailable; invalid/missing OID -> InvalidRevision.
+    let single_stream = get_module_diff_sync(DiffRequest {
+        repo_path: repo_path.clone(),
+        target: DiffTarget::Commit {
+            oid: feature_oid.clone(),
+        },
+        module_filter: None,
+        file_filter: None,
+        ignore_whitespace: false,
+    })
+    .expect("commit diff");
+    let empty_req = CommitWalkthroughRequest {
+        repo_path: repo_path.clone(),
+        target: DiffTarget::Commit {
+            oid: feature_oid.clone(),
+        },
+        commit_oid: feature_oid.clone(),
+        pr_number: None,
+        issue_number: None,
+        include_file_guide: true,
+        include_hunk_walkthrough: true,
+        pr_goal_context: String::new(),
+        reviewed_commits: vec![],
+        session_id: None,
+        provider: AiProviderKind::Agy,
+        model_id: "gemini-2.5-pro".into(),
+        effort: EffortLevel::Low,
+    };
+    let (_cw_sys, cw_prompt) = build_commit_walkthrough_prompts(
+        &empty_req,
+        &feature_oid,
+        &feature_oid[..7],
+        "feat: 利用者画面へ入力エラー案内を追加",
+        "",
+        &single_stream,
+        None,
+    );
+    assert!(cw_prompt.contains(&feature_oid));
+
+    let empty_resp_err = parse_commit_walkthrough_response(
+        "   ",
+        &empty_req,
+        &feature_oid,
+        &feature_oid[..7],
+        "feat: 利用者画面へ入力エラー案内を追加",
+        &single_stream,
+        None,
+    )
+    .expect_err("empty commit walkthrough response must error");
+    assert!(matches!(empty_resp_err, AppError::ProviderUnavailable(_)));
+
+    let empty_oid_err = generate_commit_walkthrough_with_deps(
+        CommitWalkthroughRequest {
+            commit_oid: "   ".into(),
+            ..empty_req.clone()
+        },
+        &plain_provider,
+        &gh_runner,
+    )
+    .expect_err("empty commit_oid rejected");
+    assert!(matches!(empty_oid_err, AppError::InvalidRevision(_)));
+
+    let unknown_oid_err = generate_commit_walkthrough_with_deps(
+        CommitWalkthroughRequest {
+            commit_oid: "0000000000000000000000000000000000000000".into(),
+            ..empty_req.clone()
+        },
+        &plain_provider,
+        &gh_runner,
+    )
+    .expect_err("unknown commit_oid rejected");
+    assert!(matches!(unknown_oid_err, AppError::InvalidRevision(_)));
+
+    let async_repo_err =
+        tauri::async_runtime::block_on(generate_commit_walkthrough(CommitWalkthroughRequest {
+            repo_path: "/nonexistent/gitbrief/repo".into(),
+            ..empty_req
+        }))
+        .expect_err("async missing repo fails");
+    assert!(matches!(async_repo_err, AppError::RepoNotFound(_)));
 }

@@ -4,12 +4,13 @@ use std::fmt::Write as _;
 use serde::Deserialize;
 
 use crate::contracts::{
-    AppError, BriefingGenerationMode, BriefingHighlight, BriefingRequest, CallPathStep, CodeAnchor,
-    DiffRowKind, DiffTarget, FileChangeStatus, FileStepPriority, FileWalkthroughBriefing,
+    AppError, BriefingGenerationMode, BriefingGranularity, BriefingHighlight, BriefingRequest,
+    CallPathStep, CodeAnchor, CommitWalkthroughBriefing, CommitWalkthroughRequest, DiffRowKind,
+    DiffTarget, FileChangeStatus, FileStepPriority, FileWalkthroughBriefing,
     FileWalkthroughRequest, FullFileDiff, GhItemKind, HunkWalkthroughGuide, ModuleDiffStream,
-    PrOverviewBriefing, PrOverviewRequest, RecommendedFileStep, RefineVoiceDraftRequest,
-    ReviewBriefing, SendFixRequest, SendFixResult, SplitDiffRow, VoiceDraftKind, VoiceReviewReply,
-    VoiceReviewRequest,
+    PrOverviewBriefing, PrOverviewRequest, RecommendedCommitStep, RecommendedFileStep,
+    RefineVoiceDraftRequest, ReviewBriefing, SendFixRequest, SendFixResult, SplitDiffRow,
+    VoiceDraftKind, VoiceReviewReply, VoiceReviewRequest,
 };
 use crate::features::briefing::gh::GhItemDetail;
 
@@ -71,6 +72,8 @@ struct RawPrOverviewOutput {
     overall_approach: Option<String>,
     #[serde(default)]
     file_order: Vec<RawRecommendedFileStep>,
+    #[serde(default)]
+    commit_order: Vec<RawRecommendedCommitStep>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -83,6 +86,45 @@ struct RawRecommendedFileStep {
     reason: Option<String>,
     #[serde(default)]
     default_skip: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawRecommendedCommitStep {
+    #[serde(default, alias = "commit_oid")]
+    oid: String,
+    #[serde(default)]
+    short_oid: Option<String>,
+    #[serde(default)]
+    priority: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    default_skip: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCommitWalkthroughOutput {
+    #[serde(default)]
+    why_this_commit: Option<String>,
+    #[serde(default)]
+    what_changed: Option<String>,
+    #[serde(default)]
+    file_order: Vec<RawRecommendedFileStep>,
+    #[serde(default)]
+    context_takeaway: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TargetCommitInfo {
+    pub oid: String,
+    pub short_oid: String,
+    pub message_subject: String,
+    pub message_body: String,
+    pub changed_files_count: u32,
+    pub additions: u32,
+    pub deletions: u32,
+    pub changed_paths: Vec<String>,
+    pub all_files_boilerplate: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -232,7 +274,37 @@ pub(crate) fn voice_draft_refinement_json_schema() -> String {
     .to_string()
 }
 
+fn order_step_array_schema(key_field: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": "array",
+        "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [key_field, "priority", "reason", "default_skip"],
+            "properties": {
+                key_field: { "type": "string" },
+                "priority": {
+                    "type": "string",
+                    "enum": ["must_review", "related", "skip_recommended"]
+                },
+                "reason": { "type": "string" },
+                "default_skip": { "type": "boolean" }
+            }
+        }
+    })
+}
+
+#[cfg(test)]
 pub(crate) fn pr_overview_json_schema() -> String {
+    pr_overview_json_schema_for_granularity(BriefingGranularity::ByFile)
+}
+
+pub(crate) fn pr_overview_json_schema_for_granularity(granularity: BriefingGranularity) -> String {
+    let (order_field, order_key) = match granularity {
+        BriefingGranularity::ByFile => ("file_order", "file_path"),
+        BriefingGranularity::ByCommit => ("commit_order", "oid"),
+    };
+
     serde_json::json!({
         "type": "object",
         "additionalProperties": false,
@@ -242,7 +314,7 @@ pub(crate) fn pr_overview_json_schema() -> String {
             "scope_badge",
             "who_and_problem",
             "overall_approach",
-            "file_order"
+            order_field
         ],
         "properties": {
             "title": { "type": "string" },
@@ -250,23 +322,22 @@ pub(crate) fn pr_overview_json_schema() -> String {
             "scope_badge": { "type": "string" },
             "who_and_problem": { "type": "string" },
             "overall_approach": { "type": "string" },
-            "file_order": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["file_path", "priority", "reason", "default_skip"],
-                    "properties": {
-                        "file_path": { "type": "string" },
-                        "priority": {
-                            "type": "string",
-                            "enum": ["must_review", "related", "skip_recommended"]
-                        },
-                        "reason": { "type": "string" },
-                        "default_skip": { "type": "boolean" }
-                    }
-                }
-            }
+            order_field: order_step_array_schema(order_key)
+        }
+    })
+    .to_string()
+}
+
+pub(crate) fn commit_walkthrough_json_schema() -> String {
+    serde_json::json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["why_this_commit", "what_changed", "file_order", "context_takeaway"],
+        "properties": {
+            "why_this_commit": { "type": "string" },
+            "what_changed": { "type": "string" },
+            "file_order": order_step_array_schema("file_path"),
+            "context_takeaway": { "type": "string" }
         }
     })
     .to_string()
@@ -404,16 +475,7 @@ pub(crate) fn is_boilerplate_skip_file(path: &str) -> bool {
     })
 }
 
-#[tracing::instrument(
-    skip_all,
-    fields(
-        diff_files = diff_stream.files.len(),
-        has_pr_detail = pr_detail.is_some(),
-        has_issue_detail = issue_detail.is_some(),
-        mode = ?request.mode,
-        prompt_chars = tracing::field::Empty
-    )
-)]
+#[cfg(test)]
 pub(crate) fn build_pr_overview_prompts(
     request: &PrOverviewRequest,
     pr_detail: Option<&GhItemDetail>,
@@ -421,7 +483,53 @@ pub(crate) fn build_pr_overview_prompts(
     diff_stream: &ModuleDiffStream,
     source_label: &str,
 ) -> (String, String) {
-    let system_prompt = "\
+    build_pr_overview_prompts_for_commits(
+        request,
+        pr_detail,
+        issue_detail,
+        diff_stream,
+        &[],
+        source_label,
+    )
+}
+
+#[tracing::instrument(
+    skip_all,
+    fields(
+        diff_files = diff_stream.files.len(),
+        commits_count = commits.len(),
+        granularity = ?request.granularity,
+        has_pr_detail = pr_detail.is_some(),
+        has_issue_detail = issue_detail.is_some(),
+        mode = ?request.mode,
+        prompt_chars = tracing::field::Empty
+    )
+)]
+pub(crate) fn build_pr_overview_prompts_for_commits(
+    request: &PrOverviewRequest,
+    pr_detail: Option<&GhItemDetail>,
+    issue_detail: Option<&GhItemDetail>,
+    diff_stream: &ModuleDiffStream,
+    commits: &[TargetCommitInfo],
+    source_label: &str,
+) -> (String, String) {
+    let order_guidance = match request.granularity {
+        BriefingGranularity::ByFile => {
+            "- `file_order`: レビュアーが追うべきファイル順序の配列。`file_path` は提示された正確なファイルパスをそのまま使い、\
+`priority` は `must_review`（必読）/ `related`（関連）/ `skip_recommended`（定型・スキップ推奨）から選んでください。\
+ロックファイル（`Cargo.lock`, `pnpm-lock.yaml` 等）、自動生成ファイル、テスト用スナップショット／フィクスチャは \
+`skip_recommended` かつ `default_skip: true` に設定し、中核の変更ファイルを先に並べてください。"
+        }
+        BriefingGranularity::ByCommit => {
+            "- `commit_order`: レビュアーが追うべきコミット順序の配列。`oid` には提示されたコミットの OID をそのまま使い、\
+`priority` は `must_review`（必読）/ `related`（関連）/ `skip_recommended`（定型・スキップ推奨）から選んでください。\
+土台となる設計変更や中核機能のコミットを先に並べ、定型フォーマット修正・依存ロック更新・自動生成物のみのコミットは \
+`skip_recommended` かつ `default_skip: true` に設定してください。`file_order` は出力しないでください。"
+        }
+    };
+
+    let system_prompt = format!(
+        "\
 あなたは変更を担当した AI エンジニアです。\
 最終責任者であるレビュアー本人がコードを読む前に、変更全体の意味・背景・確認すべき順序を数分で把握できるよう、\
 **業務・利用者の言葉**だけで案内を作成してください。\n\
@@ -431,12 +539,9 @@ pub(crate) fn build_pr_overview_prompts(
 - `who_and_problem`: 誰のどんな困りごとを解決するか（2〜3文）。\n\
 - `scope_badge`: 担当スコープを表す短い業務ラベル（例: 「画面操作・レビュー案内」「音声認識・変更一覧表示」）。\n\
 - `overall_approach`: 全体としてどういうアプローチで解決するか（2〜4文）。\n\
-- `file_order`: レビュアーが追うべきファイル順序の配列。`file_path` は提示された正確なファイルパスをそのまま使い、\
-`priority` は `must_review`（必読）/ `related`（関連）/ `skip_recommended`（定型・スキップ推奨）から選んでください。\
-ロックファイル（`Cargo.lock`, `pnpm-lock.yaml` 等）、自動生成ファイル、テスト用スナップショット／フィクスチャは \
-`skip_recommended` かつ `default_skip: true` に設定し、中核の変更ファイルを先に並べてください。\n\
+{order_guidance}\n\
 出力は指定された JSON スキーマに厳密に従ってください。"
-        .to_string();
+    );
 
     let mode_label = match request.mode {
         BriefingGenerationMode::OnDemand => "都度生成（まず全体と順序のみ生成）",
@@ -449,6 +554,14 @@ pub(crate) fn build_pr_overview_prompts(
     let _ = writeln!(prompt, "- Diff 対象: {}", describe_target(&request.target));
     let _ = writeln!(
         prompt,
+        "- 確認粒度: {}",
+        match request.granularity {
+            BriefingGranularity::ByFile => "ファイル単位で追う",
+            BriefingGranularity::ByCommit => "コミット単位で順番を決めて細かく追う",
+        }
+    );
+    let _ = writeln!(
+        prompt,
         "- 案内範囲: PR全体={}, ファイル案内={}, 変更箇所案内={}",
         request.scope.include_pr_overview,
         request.scope.include_file_guide,
@@ -456,39 +569,78 @@ pub(crate) fn build_pr_overview_prompts(
     );
     let _ = writeln!(prompt, "- 生成方式: {mode_label}");
 
-    if let Some(pr) = pr_detail {
-        append_gh_detail(&mut prompt, pr);
-    } else if let Some(num) = request.pr_number {
-        let _ = writeln!(prompt, "\n## PR #{num}（GitHub 詳細未取得）");
-    }
+    append_pr_and_issue_context(
+        &mut prompt,
+        request.pr_number,
+        request.issue_number,
+        pr_detail,
+        issue_detail,
+    );
 
-    if let Some(issue) = issue_detail {
-        append_gh_detail(&mut prompt, issue);
-    } else if let Some(num) = request.issue_number {
-        let _ = writeln!(prompt, "\n## Issue #{num}（GitHub 詳細未取得）");
+    match request.granularity {
+        BriefingGranularity::ByFile => {
+            let diff_summary = summarize_module_diff(diff_stream, BRIEFING_DIFF_CHAR_BUDGET);
+            let _ = writeln!(prompt, "\n## 変更ファイルと差分概要\n{diff_summary}");
+        }
+        BriefingGranularity::ByCommit => {
+            append_commit_list_summary(&mut prompt, commits);
+            let overview = summarize_file_overview(diff_stream);
+            if !overview.is_empty() {
+                let _ = writeln!(
+                    prompt,
+                    "\n## 全体の変更ファイル一覧（計 {} ファイル / +{} / -{}）\n{overview}",
+                    diff_stream.files.len(),
+                    diff_stream.total_additions,
+                    diff_stream.total_deletions
+                );
+            }
+        }
     }
-
-    let diff_summary = summarize_module_diff(diff_stream, BRIEFING_DIFF_CHAR_BUDGET);
-    let _ = writeln!(prompt, "\n## 変更ファイルと差分概要\n{diff_summary}");
 
     tracing::Span::current().record("prompt_chars", prompt.len());
     (system_prompt, prompt)
 }
 
-#[tracing::instrument(
-    skip_all,
-    fields(
-        raw_chars = raw_text.len(),
-        parsed_json = tracing::field::Empty,
-        file_order_count = tracing::field::Empty
-    )
-)]
+#[cfg(test)]
 pub(crate) fn parse_pr_overview_response(
     raw_text: &str,
     request: &PrOverviewRequest,
     pr_detail: Option<&GhItemDetail>,
     issue_detail: Option<&GhItemDetail>,
     diff_stream: &ModuleDiffStream,
+    default_label: &str,
+    session_id: Option<String>,
+) -> Result<PrOverviewBriefing, AppError> {
+    parse_pr_overview_response_for_commits(
+        raw_text,
+        request,
+        pr_detail,
+        issue_detail,
+        diff_stream,
+        &[],
+        default_label,
+        session_id,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tracing::instrument(
+    skip_all,
+    fields(
+        raw_chars = raw_text.len(),
+        granularity = ?request.granularity,
+        parsed_json = tracing::field::Empty,
+        file_order_count = tracing::field::Empty,
+        commit_order_count = tracing::field::Empty
+    )
+)]
+pub(crate) fn parse_pr_overview_response_for_commits(
+    raw_text: &str,
+    request: &PrOverviewRequest,
+    pr_detail: Option<&GhItemDetail>,
+    issue_detail: Option<&GhItemDetail>,
+    diff_stream: &ModuleDiffStream,
+    commits: &[TargetCommitInfo],
     default_label: &str,
     session_id: Option<String>,
 ) -> Result<PrOverviewBriefing, AppError> {
@@ -538,11 +690,21 @@ pub(crate) fn parse_pr_overview_response(
         let overall_approach = non_empty_trimmed(parsed.overall_approach)
             .unwrap_or_else(|| format!("{default_label} の目的を達成するための変更構成です。"));
 
-        let file_order = reconcile_file_order(parsed.file_order, diff_stream, true);
+        let (file_order, commit_order) = match request.granularity {
+            BriefingGranularity::ByFile => (
+                reconcile_file_order(parsed.file_order, diff_stream, true),
+                Vec::new(),
+            ),
+            BriefingGranularity::ByCommit => (
+                Vec::new(),
+                reconcile_commit_order(parsed.commit_order, commits, true),
+            ),
+        };
 
         let span = tracing::Span::current();
         span.record("parsed_json", true);
         span.record("file_order_count", file_order.len());
+        span.record("commit_order_count", commit_order.len());
 
         return Ok(PrOverviewBriefing {
             title,
@@ -552,7 +714,7 @@ pub(crate) fn parse_pr_overview_response(
             overall_approach,
             granularity: request.granularity,
             file_order,
-            commit_order: Vec::new(),
+            commit_order,
             provider: request.provider,
             model_id: request.model_id.clone(),
             effort: request.effort,
@@ -560,10 +722,20 @@ pub(crate) fn parse_pr_overview_response(
         });
     }
 
-    let file_order = reconcile_file_order(Vec::new(), diff_stream, false);
+    let (file_order, commit_order) = match request.granularity {
+        BriefingGranularity::ByFile => (
+            reconcile_file_order(Vec::new(), diff_stream, false),
+            Vec::new(),
+        ),
+        BriefingGranularity::ByCommit => (
+            Vec::new(),
+            reconcile_commit_order(Vec::new(), commits, false),
+        ),
+    };
     let span = tracing::Span::current();
     span.record("parsed_json", false);
     span.record("file_order_count", file_order.len());
+    span.record("commit_order_count", commit_order.len());
 
     Ok(PrOverviewBriefing {
         title: fallback_title,
@@ -573,7 +745,199 @@ pub(crate) fn parse_pr_overview_response(
         overall_approach: trimmed.to_string(),
         granularity: request.granularity,
         file_order,
-        commit_order: Vec::new(),
+        commit_order,
+        provider: request.provider,
+        model_id: request.model_id.clone(),
+        effort: request.effort,
+        session_id,
+    })
+}
+
+#[tracing::instrument(
+    skip_all,
+    fields(
+        short_oid = %short_oid,
+        diff_files = diff_stream.files.len(),
+        reviewed_commits_count = request.reviewed_commits.len(),
+        prompt_chars = tracing::field::Empty
+    )
+)]
+pub(crate) fn build_commit_walkthrough_prompts(
+    request: &CommitWalkthroughRequest,
+    commit_oid: &str,
+    short_oid: &str,
+    message_subject: &str,
+    message_body: &str,
+    diff_stream: &ModuleDiffStream,
+    fallback_gh_detail: Option<&GhItemDetail>,
+) -> (String, String) {
+    let system_prompt = "\
+あなたは変更を担当した AI エンジニアです。\
+レビュー責任者である利用者に向けて、対象コミットが PR 全体の目的の中でなぜ必要だったのか、\
+何を変えたのか、そしてこのコミット内のどのファイルから追うべきかを、**業務・利用者の言葉**だけで分かりやすく説明してください。\n\
+必須規約:\n\
+- スレッド名・非同期ランタイム名・通信境界・ライブラリ名・音声認識エンジン名などの内部実装用語を羅列しないでください。\n\
+- `why_this_commit`: なぜこのコミットが必要か、PR 全体の目的やこれまで確認したコミットの流れからどう位置づくか（1〜3 文）。\n\
+- `what_changed`: このコミットで変えた内容と利用者体験・業務への影響（2〜4 文）。\n\
+- `file_order`: このコミット内で確認すべきファイル順序の配列。`file_path` は提示された正確なファイルパスをそのまま使い、\
+`priority` は `must_review`（必読）/ `related`（関連）/ `skip_recommended`（定型・スキップ推奨）から選んでください。\
+ロックファイル・自動生成物・テスト用スナップショット／フィクスチャは `skip_recommended` かつ `default_skip: true` に設定してください。\n\
+- `context_takeaway`: 次のコミットやファイル確認へ引き継ぐ簡潔な要点（1〜2 文）。\n\
+出力は指定された JSON スキーマに厳密に従ってください。"
+        .to_string();
+
+    let subject_display = if message_subject.trim().is_empty() {
+        "(件名なし)"
+    } else {
+        message_subject.trim()
+    };
+
+    let mut prompt = String::new();
+    let _ = writeln!(prompt, "# コミット単位ガイド作成依頼");
+    let _ = writeln!(prompt, "- 対象コミット: {short_oid} ({commit_oid})");
+    let _ = writeln!(prompt, "- コミット件名: {subject_display}");
+    let trimmed_body = message_body.trim();
+    if !trimmed_body.is_empty() {
+        let _ = writeln!(
+            prompt,
+            "- コミット本文:\n{}",
+            truncate_chars(trimmed_body, 1_000)
+        );
+    }
+    let _ = writeln!(prompt, "- 全体対象: {}", describe_target(&request.target));
+    let _ = writeln!(
+        prompt,
+        "- 案内オプション: ファイル案内={}, 変更箇所案内={}",
+        request.include_file_guide, request.include_hunk_walkthrough
+    );
+
+    let goal_ctx = request.pr_goal_context.trim();
+    if !goal_ctx.is_empty() {
+        let _ = writeln!(
+            prompt,
+            "\n## PR全体の目的・背景\n{}",
+            truncate_chars(goal_ctx, 2_000)
+        );
+    } else if let Some(detail) = fallback_gh_detail {
+        append_gh_detail(&mut prompt, detail);
+    }
+
+    if !request.reviewed_commits.is_empty() {
+        let _ = writeln!(prompt, "\n## これまでに確認したコミットからの引き継ぎ");
+        for item in request.reviewed_commits.iter().take(20) {
+            let trimmed = item.trim();
+            if !trimmed.is_empty() {
+                let _ = writeln!(prompt, "- {}", truncate_chars(trimmed, MAX_COMMENT_CHARS));
+            }
+        }
+    }
+
+    let diff_summary = summarize_module_diff(diff_stream, BRIEFING_DIFF_CHAR_BUDGET);
+    let _ = writeln!(
+        prompt,
+        "\n## このコミットの変更ファイルと差分\n{diff_summary}"
+    );
+
+    tracing::Span::current().record("prompt_chars", prompt.len());
+    (system_prompt, prompt)
+}
+
+#[tracing::instrument(
+    skip_all,
+    fields(
+        raw_chars = raw_text.len(),
+        short_oid = %short_oid,
+        parsed_json = tracing::field::Empty,
+        file_order_count = tracing::field::Empty
+    )
+)]
+pub(crate) fn parse_commit_walkthrough_response(
+    raw_text: &str,
+    request: &CommitWalkthroughRequest,
+    commit_oid: &str,
+    short_oid: &str,
+    message_subject: &str,
+    diff_stream: &ModuleDiffStream,
+    session_id: Option<String>,
+) -> Result<CommitWalkthroughBriefing, AppError> {
+    let trimmed = raw_text.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::ProviderUnavailable(
+            "AI provider returned an empty commit walkthrough response".into(),
+        ));
+    }
+
+    let subject_label = if message_subject.trim().is_empty() {
+        short_oid
+    } else {
+        message_subject.trim()
+    };
+    let fallback_why = if !request.pr_goal_context.trim().is_empty() {
+        format!(
+            "「{}」の目的を進めるため、コミット `{short_oid}`（{subject_label}）の背景と役割を確認します。",
+            truncate_chars(request.pr_goal_context.trim(), 100)
+        )
+    } else {
+        format!("コミット `{short_oid}`（{subject_label}）の目的と変更背景を確認します。")
+    };
+    let fallback_what = format!(
+        "{} ファイルの変更（+{} / -{}）を行いました。",
+        diff_stream.files.len(),
+        diff_stream.total_additions,
+        diff_stream.total_deletions
+    );
+
+    if let Some(parsed) = extract_json_candidate(trimmed)
+        .and_then(|json| serde_json::from_str::<RawCommitWalkthroughOutput>(&json).ok())
+    {
+        let why_this_commit =
+            non_empty_trimmed(parsed.why_this_commit).unwrap_or_else(|| fallback_why.clone());
+        let what_changed =
+            non_empty_trimmed(parsed.what_changed).unwrap_or_else(|| fallback_what.clone());
+        let file_order = reconcile_file_order(parsed.file_order, diff_stream, true);
+        let context_takeaway = non_empty_trimmed(parsed.context_takeaway)
+            .unwrap_or_else(|| truncate_chars(&what_changed, 180));
+
+        let span = tracing::Span::current();
+        span.record("parsed_json", true);
+        span.record("file_order_count", file_order.len());
+
+        return Ok(CommitWalkthroughBriefing {
+            commit_oid: commit_oid.to_string(),
+            short_oid: short_oid.to_string(),
+            message_subject: message_subject.to_string(),
+            why_this_commit,
+            what_changed,
+            file_order,
+            context_takeaway,
+            provider: request.provider,
+            model_id: request.model_id.clone(),
+            effort: request.effort,
+            session_id,
+        });
+    }
+
+    let file_order = reconcile_file_order(Vec::new(), diff_stream, false);
+    let context_takeaway = truncate_chars(
+        trimmed
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or(trimmed),
+        180,
+    );
+
+    let span = tracing::Span::current();
+    span.record("parsed_json", false);
+    span.record("file_order_count", file_order.len());
+
+    Ok(CommitWalkthroughBriefing {
+        commit_oid: commit_oid.to_string(),
+        short_oid: short_oid.to_string(),
+        message_subject: message_subject.to_string(),
+        why_this_commit: fallback_why,
+        what_changed: trimmed.to_string(),
+        file_order,
+        context_takeaway,
         provider: request.provider,
         model_id: request.model_id.clone(),
         effort: request.effort,
@@ -899,6 +1263,43 @@ fn parse_step_priority(raw: Option<&str>) -> FileStepPriority {
     }
 }
 
+fn resolve_step_priority_and_skip(
+    raw_priority: Option<&str>,
+    raw_default_skip: Option<bool>,
+    force_boilerplate_skip: bool,
+) -> (FileStepPriority, bool) {
+    if force_boilerplate_skip {
+        return (FileStepPriority::SkipRecommended, true);
+    }
+    let priority = parse_step_priority(raw_priority);
+    let default_skip = match priority {
+        FileStepPriority::MustReview => false,
+        FileStepPriority::SkipRecommended => true,
+        FileStepPriority::Related => raw_default_skip.unwrap_or(false),
+    };
+    (priority, default_skip)
+}
+
+fn assemble_step_buckets<T>(
+    primary_steps: Vec<T>,
+    missing_must: Vec<T>,
+    missing_related: Vec<T>,
+    skip_steps: Vec<T>,
+    set_index: impl Fn(&mut T, u32),
+) -> Vec<T> {
+    let total = primary_steps.len() + missing_must.len() + missing_related.len() + skip_steps.len();
+    let mut ordered = Vec::with_capacity(total);
+    ordered.extend(primary_steps);
+    ordered.extend(missing_must);
+    ordered.extend(missing_related);
+    ordered.extend(skip_steps);
+
+    for (idx, step) in ordered.iter_mut().enumerate() {
+        set_index(step, (idx + 1) as u32);
+    }
+    ordered
+}
+
 fn default_file_step_reason(
     file: &FullFileDiff,
     priority: FileStepPriority,
@@ -980,17 +1381,8 @@ fn reconcile_file_order(
         }
 
         let boilerplate = is_boilerplate_skip_file(&file.path);
-        let (priority, default_skip) = if boilerplate {
-            (FileStepPriority::SkipRecommended, true)
-        } else {
-            let p = parse_step_priority(raw.priority.as_deref());
-            let skip = match p {
-                FileStepPriority::MustReview => false,
-                FileStepPriority::SkipRecommended => true,
-                FileStepPriority::Related => raw.default_skip.unwrap_or(false),
-            };
-            (p, skip)
-        };
+        let (priority, default_skip) =
+            resolve_step_priority_and_skip(raw.priority.as_deref(), raw.default_skip, boilerplate);
 
         let reason = non_empty_trimmed(raw.reason)
             .unwrap_or_else(|| default_file_step_reason(file, priority, boilerplate));
@@ -1044,16 +1436,164 @@ fn reconcile_file_order(
         }
     }
 
-    let mut ordered = Vec::with_capacity(diff_stream.files.len());
-    ordered.extend(primary_steps);
-    ordered.extend(missing_must);
-    ordered.extend(missing_related);
-    ordered.extend(skip_steps);
+    assemble_step_buckets(
+        primary_steps,
+        missing_must,
+        missing_related,
+        skip_steps,
+        |step, idx| step.step_index = idx,
+    )
+}
 
-    for (idx, step) in ordered.iter_mut().enumerate() {
-        step.step_index = (idx + 1) as u32;
+fn resolve_target_commit<'a>(
+    raw_oid: &str,
+    raw_short_oid: Option<&str>,
+    commits: &'a [TargetCommitInfo],
+) -> Option<&'a TargetCommitInfo> {
+    let primary = raw_oid.trim();
+    let candidate = if !primary.is_empty() {
+        primary
+    } else {
+        raw_short_oid.unwrap_or("").trim()
+    };
+    let lower = candidate.to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
     }
-    ordered
+
+    if let Some(exact) = commits
+        .iter()
+        .find(|c| c.oid.eq_ignore_ascii_case(&lower) || c.short_oid.eq_ignore_ascii_case(&lower))
+    {
+        return Some(exact);
+    }
+
+    if lower.len() < 4 || !lower.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+
+    let mut matches = commits
+        .iter()
+        .filter(|c| c.oid.to_ascii_lowercase().starts_with(&lower));
+    let first = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    Some(first)
+}
+
+fn default_commit_step_reason(commit: &TargetCommitInfo, priority: FileStepPriority) -> String {
+    if commit.all_files_boilerplate {
+        return "依存固定や自動生成など定型ファイルのみの更新のため、既定ではスキップ対象です。"
+            .to_string();
+    }
+    match priority {
+        FileStepPriority::MustReview => format!(
+            "全体の理解に重要な変更を含むコミットです（{} ファイル / +{} / -{}）。",
+            commit.changed_files_count, commit.additions, commit.deletions
+        ),
+        FileStepPriority::Related => format!(
+            "関連する作業を含むコミットです（{} ファイル / +{} / -{}）。",
+            commit.changed_files_count, commit.additions, commit.deletions
+        ),
+        FileStepPriority::SkipRecommended => {
+            "定型作業または補助的な変更のみのため通常はスキップ可能です。".to_string()
+        }
+    }
+}
+
+fn build_commit_step(
+    commit: &TargetCommitInfo,
+    priority: FileStepPriority,
+    reason: String,
+    default_skip: bool,
+) -> RecommendedCommitStep {
+    RecommendedCommitStep {
+        step_index: 0,
+        oid: commit.oid.clone(),
+        short_oid: commit.short_oid.clone(),
+        message_subject: commit.message_subject.clone(),
+        priority,
+        reason,
+        default_skip,
+        changed_files_count: commit.changed_files_count,
+        additions: commit.additions,
+        deletions: commit.deletions,
+    }
+}
+
+fn reconcile_commit_order(
+    raw_steps: Vec<RawRecommendedCommitStep>,
+    commits: &[TargetCommitInfo],
+    parsed_json: bool,
+) -> Vec<RecommendedCommitStep> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut primary_steps: Vec<RecommendedCommitStep> = Vec::new();
+    let mut skip_steps: Vec<RecommendedCommitStep> = Vec::new();
+
+    for raw in raw_steps {
+        let Some(commit) = resolve_target_commit(&raw.oid, raw.short_oid.as_deref(), commits)
+        else {
+            continue;
+        };
+        if !seen.insert(commit.oid.clone()) {
+            continue;
+        }
+
+        let (priority, default_skip) = resolve_step_priority_and_skip(
+            raw.priority.as_deref(),
+            raw.default_skip,
+            commit.all_files_boilerplate,
+        );
+        let reason = non_empty_trimmed(raw.reason)
+            .unwrap_or_else(|| default_commit_step_reason(commit, priority));
+        let step = build_commit_step(commit, priority, reason, default_skip);
+        if priority == FileStepPriority::SkipRecommended {
+            skip_steps.push(step);
+        } else {
+            primary_steps.push(step);
+        }
+    }
+
+    let mut missing_must: Vec<RecommendedCommitStep> = Vec::new();
+    let mut missing_related: Vec<RecommendedCommitStep> = Vec::new();
+    let has_primary = !primary_steps.is_empty();
+
+    for commit in commits {
+        if seen.contains(&commit.oid) {
+            continue;
+        }
+        if commit.all_files_boilerplate {
+            skip_steps.push(build_commit_step(
+                commit,
+                FileStepPriority::SkipRecommended,
+                default_commit_step_reason(commit, FileStepPriority::SkipRecommended),
+                true,
+            ));
+        } else if !parsed_json || !has_primary {
+            missing_must.push(build_commit_step(
+                commit,
+                FileStepPriority::MustReview,
+                default_commit_step_reason(commit, FileStepPriority::MustReview),
+                false,
+            ));
+        } else {
+            missing_related.push(build_commit_step(
+                commit,
+                FileStepPriority::Related,
+                default_commit_step_reason(commit, FileStepPriority::Related),
+                false,
+            ));
+        }
+    }
+
+    assemble_step_buckets(
+        primary_steps,
+        missing_must,
+        missing_related,
+        skip_steps,
+        |step, idx| step.step_index = idx,
+    )
 }
 
 fn resolve_hunk_line_range(rows: &[SplitDiffRow]) -> (u32, u32) {
@@ -1274,17 +1814,13 @@ pub(crate) fn build_briefing_prompts(
     let _ = writeln!(prompt, "- 対象ラベル: {source_label}");
     let _ = writeln!(prompt, "- Diff 対象: {}", describe_target(&request.target));
 
-    if let Some(pr) = pr_detail {
-        append_gh_detail(&mut prompt, pr);
-    } else if let Some(num) = request.pr_number {
-        let _ = writeln!(prompt, "\n## PR #{num}（GitHub 詳細未取得）");
-    }
-
-    if let Some(issue) = issue_detail {
-        append_gh_detail(&mut prompt, issue);
-    } else if let Some(num) = request.issue_number {
-        let _ = writeln!(prompt, "\n## Issue #{num}（GitHub 詳細未取得）");
-    }
+    append_pr_and_issue_context(
+        &mut prompt,
+        request.pr_number,
+        request.issue_number,
+        pr_detail,
+        issue_detail,
+    );
 
     let diff_summary = summarize_module_diff(diff_stream, BRIEFING_DIFF_CHAR_BUDGET);
     let _ = writeln!(prompt, "\n## 変更差分サマリ\n{diff_summary}");
@@ -1985,6 +2521,79 @@ fn format_split_row(row: &SplitDiffRow) -> String {
                 "- L{left_no} (old): {}\n+ L{right_no} (new): {}",
                 row.left_text, row.right_text
             )
+        }
+    }
+}
+
+fn append_pr_and_issue_context(
+    prompt: &mut String,
+    pr_number: Option<u32>,
+    issue_number: Option<u32>,
+    pr_detail: Option<&GhItemDetail>,
+    issue_detail: Option<&GhItemDetail>,
+) {
+    if let Some(pr) = pr_detail {
+        append_gh_detail(prompt, pr);
+    } else if let Some(num) = pr_number {
+        let _ = writeln!(prompt, "\n## PR #{num}（GitHub 詳細未取得）");
+    }
+
+    if let Some(issue) = issue_detail {
+        append_gh_detail(prompt, issue);
+    } else if let Some(num) = issue_number {
+        let _ = writeln!(prompt, "\n## Issue #{num}（GitHub 詳細未取得）");
+    }
+}
+
+fn append_commit_list_summary(prompt: &mut String, commits: &[TargetCommitInfo]) {
+    let _ = writeln!(prompt, "\n## 対象コミット一覧（全 {} 件）", commits.len());
+    if commits.is_empty() {
+        let _ = writeln!(prompt, "(対象範囲内のコミットはありません)");
+        return;
+    }
+
+    for (idx, commit) in commits.iter().enumerate() {
+        let subject = if commit.message_subject.trim().is_empty() {
+            "(件名なし)"
+        } else {
+            commit.message_subject.trim()
+        };
+        let _ = writeln!(
+            prompt,
+            "- #{}: {} (`{}`) | {} | {} files (+{} / -{})",
+            idx + 1,
+            commit.short_oid,
+            commit.oid,
+            subject,
+            commit.changed_files_count,
+            commit.additions,
+            commit.deletions
+        );
+        if !commit.message_body.trim().is_empty() {
+            let _ = writeln!(
+                prompt,
+                "  本文: {}",
+                truncate_chars(commit.message_body.trim(), 240)
+            );
+        }
+        if !commit.changed_paths.is_empty() {
+            let preview: Vec<&str> = commit
+                .changed_paths
+                .iter()
+                .take(8)
+                .map(String::as_str)
+                .collect();
+            let extra = commit.changed_paths.len().saturating_sub(preview.len());
+            if extra > 0 {
+                let _ = writeln!(
+                    prompt,
+                    "  変更ファイル: {} (ほか {} 件)",
+                    preview.join(", "),
+                    extra
+                );
+            } else {
+                let _ = writeln!(prompt, "  変更ファイル: {}", preview.join(", "));
+            }
         }
     }
 }
