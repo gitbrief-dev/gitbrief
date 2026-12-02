@@ -1,0 +1,27 @@
+@import "tailwindcss";
+
+:root {
+  --gb-bg: #0f1117;
+  --gb-surface: #161922;
+  --gb-elevated: #1c202b;
+  --gb-border: #2a2f3d;
+  --gb-fg: #e6edf3;
+  --gb-muted: #8b949e;
+  --gb-primary: #3b82f6;
+  --gb-teal: #14b8a6;
+  --gb-purple: #a855f7;
+  --gb-amber: #f59e0b;
+  --gb-success: #22c55e;
+  --gb-error: #ef4444;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  overflow: hidden;
+}

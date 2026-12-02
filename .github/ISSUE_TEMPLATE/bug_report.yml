@@ -1,0 +1,29 @@
+name: バグ報告
+description: 再現手順と環境を添えて不具合を報告する
+labels:
+  - bug
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 困っていること（発生している事象）
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: 再現手順
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: 環境（OS・GitBrief バージョン・対象リポジトリ規模など）
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 本来どう動いてほしいか
+    validations:
+      required: true

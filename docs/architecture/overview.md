@@ -1,0 +1,69 @@
+# アーキテクチャ & 並行開発（Swarm）設計
+
+## 基本原則
+
+1. **縦割りディレクトリ（Vertical Slice）で共有ホットファイルを排除する**
+   - 機能単位で Rust・TypeScript の双方を `features/<feature>/` へ閉じ込め、並行作業時のコンフリクトを構造で防ぐ。
+2. **IPC 契約を正本にし、型生成を機械化する**
+   - Rust 側 `src-tauri/src/contracts/` にすべての Tauri Command 入出力型を集約し、`tauri-specta` 経由で `just gen-types` により `src/generated/bindings.ts` を生成する。
+   - JSON 境界および `specta-typescript` の互換性のため、契約型の整数は `u32` / `i32`（BigInt 回避）、日時は ISO-8601 `String` に統一する。
+
+## ディレクトリ構成
+
+```text
+gitbrief/
+  docs/
+    requirements/overview.md     # 背景・課題・ロードマップ
+    ui/                          # 確定3画面案 PNG と screens.md
+    architecture/overview.md     # 本書
+  src-tauri/src/
+    contracts/                   # IPC 公開型定義 (tauri-specta 正本)
+      error.rs                   # AppError
+      repo.rs                    # RepoSummary, GraphSnapshot, CommitDetail 等
+      diff.rs                    # DiffRequest, FullFileDiff, ModuleDiffStream 等
+      ai.rs                      # AiProviderKind, EffortLevel, Briefing/Voice 等
+    features/
+      repo_graph/                # Git リポジトリ読み込み・DAG・レーン計算
+      diff_engine/               # 全行/単語 Diff・モジュール連続ストリーム・ミニマップ
+      ai_providers/              # AiProvider トレイト + agy / claude / codex アダプター
+      briefing/                  # Issue/PR コンテキスト取得とレビュー説明生成
+      voice/                     # VoiceAdapter トレイト + ローカル whisper.cpp 連携
+  src/
+    app/                         # テーマトークン・共通レイアウト状態
+    generated/bindings.ts        # just gen-types で自動生成 (手編集禁止)
+    features/
+      graph/                     # Graph 画面 (縦/横ツリー + 開閉式左サイドバー)
+      diff/                      # Diff 画面 (Split/Unified + 開閉式左サイドバー + ミニマップ)
+      briefing/                  # AI セレクタ (Provider/Model/Effort) + Brief Me + インラインカード
+      voice/                     # 下端フローティング音声バー
+```
+
+## AI プロバイダ & 音声認識の設計方針
+
+- **`AiProvider` トレイト（`src-tauri/src/features/ai_providers/`）**
+  - 既定: `agy` CLI（`agy models`, `--model`, `--effort`, `-p --output-format stream-json`, `--json-schema`, `-r`）
+  - 切替: `claude` CLI（`--model`, `--effort`, `-p --output-format stream-json`, `-r`）
+  - 切替: `codex` CLI（`codex exec`, `-c model=...`, reasoning effort, `codex exec resume`）
+  - 認証状態管理は各公式 CLI に委譲し、アプリ側で秘密トークンを保持しない。
+- **`VoiceAdapter` トレイト（`src-tauri/src/features/voice/`）**
+  - 既定: `whisper.cpp` ローカル推論（推奨：`large-v3-turbo` 量子化モデルを初回利用時にアプリデータ領域へ取得）。
+  - 録音開始時のアクティブなファイル名・シンボル名を `initial_prompt` へ渡すことで、英語識別子混じりの日本語レビュー発話を高精度に認識する。
+
+## Swarm 並行開発ワーカー分割ガイド
+
+Phase 0 のマージ後、各ワーカーは以下の所有境界に従って並列実行する（`contracts/` の変更が必要な場合は単独の先行 PR として合意してから再生成する）。
+
+### Phase 1（コア Git クライアント）— 4 ワーカー並列
+| ワーカー | 所有ディレクトリ | 担当内容 |
+| :--- | :--- | :--- |
+| **Worker A (`repo-graph-be`)** | `src-tauri/src/features/repo_graph/` | `git2` による Ref / Branch / Tag / Stash / Worktree 取得、DAG トポロジカル整列、レーン割り当て、`get_graph_snapshot`・`get_commit_detail` 実装 |
+| **Worker B (`diff-engine-be`)** | `src-tauri/src/features/diff_engine/` | `git2` Blob 全量取得、`similar` による行・単語 Diff、Split 行揃え、モジュール連続ストリーム＆ミニマップ座標算出（`get_module_diff` 実装） |
+| **Worker C (`graph-ui`)** | `src/features/graph/` | 開閉式 `REPOS & REFS` 左サイドバー、縦ツリー（GitKraken 風）↔ 横ツリー（GitHub 風）SVG 描画、右コミットインスペクタ、`Open Full Diff` 遷移 |
+| **Worker D (`diff-ui`)** | `src/features/diff/` | 開閉式 `MODULES` 左サイドバー、`@tanstack/react-virtual` によるカットなし全行 Split / Unified Diff、右端インタラクティブミニマップ、変更ジャンプ |
+
+### Phase 2（AI ブリーフィング & 音声レビュー）— 3 ワーカー並列
+| ワーカー | 所有ディレクトリ | 担当内容 |
+| :--- | :--- | :--- |
+| **Worker E (`ai-providers-be`)** | `src-tauri/src/features/ai_providers/` | `agy`（既定）/ `claude` / `codex` CLI アダプター、認証状態・利用可能モデル動的取得、`effort` マッピング、ストリーミング実行 |
+| **Worker F (`briefing-voice-be`)** | `src-tauri/src/features/briefing/`, `src-tauri/src/features/voice/` | `gh` CLI 経由の Issue/PR コンテキスト取得、`Brief Me` 構造化プロンプト生成、ローカル `whisper.cpp` 音声文字起こし |
+| **Worker G (`briefing-voice-ui`)** | `src/features/briefing/`, `src/features/voice/` | プロバイダ／モデル／エフォート切替ポップオーバー、`Brief Me` オーバーレイ、Diff インライン音声スレッドカード、下端フローティング音声波形バー、`Send Fix to Agent` 導線 |

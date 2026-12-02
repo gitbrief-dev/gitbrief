@@ -1,0 +1,25 @@
+name: 課題・要望
+description: 利用者（開発者・運用者を含む）の困りごとを起票する
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 困っていること
+      description: タイトルにも利用者の困りごとを書く（実装手段ではなく課題を書く）
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 解決後に誰が何をできるようになるか
+    validations:
+      required: true
+  - type: textarea
+    id: completion
+    attributes:
+      label: 完了イメージ・更新する現在像（着手直前）
+      description: GUI案・IPC契約・CLI入出力と、あわせて更新する docs/
+  - type: textarea
+    id: out_of_scope
+    attributes:
+      label: 今回作らないもの（任意）

@@ -1,0 +1,91 @@
+use serde::{Deserialize, Serialize};
+use specta::Type;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct RepoSummary {
+    pub path: String,
+    pub name: String,
+    pub head_branch: Option<String>,
+    pub is_dirty: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum RefKind {
+    LocalBranch,
+    RemoteBranch,
+    Tag,
+    Stash,
+    Worktree,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct RefItem {
+    pub name: String,
+    pub short_name: String,
+    pub kind: RefKind,
+    pub target_oid: String,
+    pub is_head: bool,
+    pub lane_hint: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct CommitNode {
+    pub oid: String,
+    pub short_oid: String,
+    pub message_subject: String,
+    pub message_body: String,
+    pub author_name: String,
+    pub author_email: String,
+    /// ISO-8601 UTC timestamp
+    pub committed_at: String,
+    pub parent_oids: Vec<String>,
+    pub refs: Vec<RefItem>,
+    pub lane: u32,
+    pub additions: u32,
+    pub deletions: u32,
+    pub changed_files_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct GraphSnapshot {
+    pub repo: RepoSummary,
+    pub refs: Vec<RefItem>,
+    pub commits: Vec<CommitNode>,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum FileChangeStatus {
+    Added,
+    Modified,
+    Deleted,
+    Renamed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct ChangedFileSummary {
+    pub path: String,
+    pub old_path: Option<String>,
+    pub file_name: String,
+    pub module_path: String,
+    pub status: FileChangeStatus,
+    pub additions: u32,
+    pub deletions: u32,
+    pub is_binary: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct ChangedModuleSummary {
+    pub module_path: String,
+    pub files: Vec<ChangedFileSummary>,
+    pub additions: u32,
+    pub deletions: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct CommitDetail {
+    pub commit: CommitNode,
+    pub modules: Vec<ChangedModuleSummary>,
+}
