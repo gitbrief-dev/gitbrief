@@ -196,3 +196,42 @@ just perf-bench
 - 縦向き・横向きグラフ（無選択初期表示・2 点範囲選択・密 Ref）: `buildVerticalGraphLayout(1000)` **0.52 ms**、`VerticalGraphView(1000)` single/range **1.50 / 1.32 ms**（SLO `<= 50 ms`）、`buildHorizontalGraphLayout(1000)` **2.06 ms**、`HorizontalGraphView(1000)` unselected/range **3.96 / 3.69 ms** (14,497 / 16,898 B, SLO `<= 30 ms` / `< 50 KB`)、`HorizontalGraphView(500)` unselected/range **2.45 / 2.43 ms**、密 Ref (500 commits, 56 refs@131ch) `HorizontalGraphView` / `RefsSidebar` **0.92 / 1.13 ms**
 - 右サイドバー・AI⇄GitHub コメント・音声整形: `WorkingTreePanel` (`variant="sidebar"`, 20 files) **1.36 ms**、`InlineReviewCard` (`ai` 4 msgs / `github` + `VoiceDictateButton`) **0.35 / 0.33 ms**、`VoiceDictateButton` (`idle`/`recording`) / `VoiceDock` **0.03 / 0.05 / 0.14 ms**
 - シナリオ別ガイド・コミット/PR 単位・完了モーダル: `BriefMePopover` **0.35 ms**、`PrOverviewGuidePanel` **0.53 ms**、`CommitOverviewGuidePanel` **0.29 ms**、`GuidedTourBar` / `OnDemandFilePromptCard` / `FileWalkthroughHeader` / `WalkthroughInlineCard` **0.21 / 0.17 / 0.11 / 0.15 ms**、`PrCompletionModal` / `WorktreeCleanupModal(8件)` **0.41 / 0.45 ms**、`AiProviderPill` / `BriefingOverlay` / `WelcomeRepoHub` **0.09–0.50 ms**
+
+## 8. v0.3.0 (`issue-10` / `4720b96`) Agent Bot 連携・CLI フック追加後ベースライン
+
+> 注記: 計測対象コア実装は `4720b96`（v0.3.0 全機能・App 配線完了時点）。後続の UI 不具合修正 `003787b` は `PrCompletionModal` の状態リセット `useEffect` と `<header>` レスポンシブクラス調整のみ。
+- **環境**: macOS (`Darwin arm64`) / `rustc 1.98.1` / Node `v22.20.0` / `pnpm 11.22.0`
+- **リリースバイナリ (`--release --features profiling`)**: `gitbrief` **33,080,000 B** (31.5 MiB / 33.1 MB), `perf_bench` **15,213,312 B** (14.5 MiB / 15.2 MB)
+
+### 合成 `perf_bench`（`--release --features profiling`, LGTMP 有効, Warmup 1 + 3 回中央値）
+- `open_repository`: **0.92 ms** (1.03 / 0.78 / 0.92 ms, SLO `<= 5 ms` / PASS)
+- `get_graph_snapshot(1000)`: **52.70 ms** (52.39 / 52.70 / 60.39 ms, `d1cb6b1` 比 +0.5%, SLO `<= 250 ms` / PASS)
+- `get_commit_detail(head)`: **3.91 ms** (3.53 / 3.91 / 4.00 ms, SLO `<= 15 ms` / PASS)
+- `get_module_diff(single_module:src/core)`: **0.44 ms** (0.36 / 0.44 / 0.50 ms, SLO `<= 5 ms` / PASS)
+- `get_module_diff(large_module:src/diff)`: **4.34 ms** (4.16 / 4.34 / 5.75 ms, SLO `<= 25 ms` / PASS)
+
+### 実巨大リポジトリ実測（`--repo /Users/m-horikawa/repos/leadingtechdev/the-job-site`, `--release --features profiling`, LGTMP 有効, Warmup 1 + 3 回中央値）
+- `observability_init`（OTLP + Pyroscope 初期化込み）: **12.02 ms** (14.21 / 12.02 / 7.27 ms)
+- `open_repository`: **85.41 ms** (91.60 / 85.41 / 85.02 ms, 改修前 143.1 ms 比 **-40.3%**)
+- `get_working_tree_status`: **102.76 ms** (102.76 / 107.32 / 102.64 ms)
+- `get_graph_snapshot(500)`（`commits=500, refs=52`）: **91.82 ms** (92.60 / 91.82 / 89.00 ms, 改修前 1,472.7 ms 比 **-93.8% / 16.0x**, `via_commit_graph=true`, `stats_computed_commits=32`)
+- `list_ai_providers`（全体並列）: **2,010.28 ms** (SLO `<= 5,000 ms`, 自前パース **0.064 ms**)
+- `get_commit_detail(head)`（`116 files, 26 modules`）: **78.31 ms** (79.09 / 74.82 / 78.31 ms)
+- `get_module_diff(module:backend/core/.../integration)`: **0.85 ms** (改修前 46.8 ms 比 **-98.2%**)
+- `get_module_diff(single_file:...contracts.py)`: **0.65 ms** (改修前 46.7 ms 比 **-98.6% / 71.8x**)
+
+### ヘッドレス CLI 起動・フック判定レイテンシ（`./src-tauri/target/release/gitbrief`, 隔離 `HOME`, Warmup 2 + 5 回中央値）
+- `gitbrief agent-auth --help`: **7.73 ms** (Tauri/GTK 初期化前早期分岐)
+- `gitbrief agent-auth status --json` (未設定時 `gh api user` 試行込み): **41.84 ms**
+- `agent-auth hook --client agy` / `claude` / `codex` (非対象コマンド即時スルー): **6.07 / 5.66 / 5.38 ms**
+
+### Tempo スパン・Pyroscope CPU プロファイル（異常なし）
+- Tempo: 全 **56 traces / 284 spans**（1 トレースあたり **1〜12 spans**, WARN 閾値 `>100 spans` に対し大幅余裕）
+- Pyroscope (`service_name="gitbrief-perf-bench"`): 合成 4 回合算 14,160 ms（大半がテスト用リポ生成、アプリ処理は `get_graph_snapshot_sync` 200 ms）、`the-job-site` 4 回合算 810 ms（`get_commit_detail_sync` 290 ms / `get_working_tree_status_sync` 260 ms / `get_graph_snapshot_sync` 190 ms / `open_repository_sync` 30 ms / `list_ai_providers_sync` 10 ms）で異常スパイクなし
+
+### Frontend UI / Vite SSR レイテンシ（Vite SSR + `renderToStaticMarkup`, Warmup 3 + 5 回中央値, SLO `<= 50 ms`）
+- `AgentBotSetupModal` (設定済み 3 CLI + トークン疎通結果): **7.24 ms** (再測定 13.05 ms, 22,002 B / PASS)
+- `CreateBotPrModal` (役割分離バナー + PR 作成結果): **2.41 ms** (再測定 3.40 ms, 13,348 B / PASS)
+- `PrCompletionModal` (`bot_authored` / `self_authored`): **1.94 / 2.46 ms** (再測定 5.47 / 7.31 ms, 15,160 / 18,346 B / PASS)
+- `GraphToolbar` (Bot 操作込み): **1.91 ms** (再測定 2.38 ms, 10,082 B / PASS)
+- `WorkingTreePanel` (`variant="sidebar"`, Bot 操作込み, 20 files / 0 files): **4.78 / 0.28 ms** (再測定 6.97 / 0.40 ms, 55,949 / 11,041 B / PASS)

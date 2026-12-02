@@ -44,3 +44,6 @@ GitBrief は **「Graph 画面」と「Diff 画面」を別画面に分離** し
   - **指差し確認表示**: `ファイルの責務`・`使われる場面と入口からの経路` ヘッダー、該当 Hunk のシアン枠ハイライト＋`指差し確認中` バッジ、直下インラインカード（`この処理の責務`・`変更前`・`なぜ変更したか（業務上の理由）`・`この変更を確認して次へ`・`音声で質問`・`修正を指示`）
 - **単一アクティブインラインコメント窓 & PR 完了**: 展開／折りたたみ双方に `×` 閉じ・`Esc` 閉じを備え、空枠破棄・既存スレッド自動折りたたみで 1 窓のみ開く。`PR レビュー提出 / マージ` モーダルで `LGTM (Approve)`・会話引用・Merge/Close・Worktree 掃除導線へ完結
 - **下端フローティング音声認識バー**: 「音声認識を準備 / 音声認識準備中 X% (裏実行中) / 音声認識 待機中」表記（特定エンジン名非露出）、ネイティブ録音ライブ波形 16 本、選択アンカー、現在プロバイダ表示、テキスト代替入力
+- **Shared Topbar & Agent Bot 設定モーダル (`AgentBotSetupModal`)**: 右上 `Bot 設定` / `<app_slug>` ピル（狭い解像度では折返し・クリップ無しで表示）。1 クリック GitHub App Manifest 作成・手動 App ID/PEM 登録・All repositories 導入確認・3 大 AI CLI（`agy`・Swarm・Teamwork / `claude` / `codex`）の `PreToolUse` 一括/個別導入＆ポリシー切替（`auto_rewrite` 推奨 / `block_ai_push`）・生トークン非露出のリポジトリ疎通テスト（期限到来時・数日間の長期タスク中自動再発行明示）
+- **Bot PR 作成モーダル (`CreateBotPrModal`)**: Graph ツールバー（`Bot Push` / `Bot PR作成`）および Diff 右サイドバー `WorkingTreePanel` から起動。Bot/人間役割分離バナー、Head/Base ブランチ候補選択、PR タイトル／Markdown 本文の `VoiceDictateButton`（`kind="pr_description"`）音声整形、作成後の Diff＋`Brief Me` レビュー遷移
+- **PR 完了モーダル自己 PR ガード (`PrCompletionModal`)**: Bot 作成 PR は「Approve 可（Bot 作成 PR）」として `LGTM (Approve)` を有効化、人間自己 PR は `Approve` を無効化し「自己 PR 検知（Approve 不可）」警告＋「確認済みコメントを投稿して Merge」＋ Agent Bot 設定導線を表示（モーダル再オープン／PR 切替時に前回の結果・エラー・下書きを自動リセット）
