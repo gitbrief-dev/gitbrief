@@ -189,26 +189,30 @@ jobs:
           tar -czf apt-repo.tar.gz -C apt-repo .
           ls -lh apt-repo/ apt-repo.tar.gz
 
-      - name: Smoke-test APT installation in clean ubuntu:24.04 container
+      - name: Smoke-test APT installation in clean ubuntu:24.04 and ubuntu:26.04 containers
         run: |
-          docker run --rm \
-            -v "${PWD}/apt-repo:/apt-repo:ro" \
-            -e DEBIAN_FRONTEND=noninteractive \
-            ubuntu:24.04 \
-            bash -euo pipefail -c '
-              if [[ -f /apt-repo/gitbrief-archive-keyring.gpg ]]; then
-                install -d -m 0755 /usr/share/keyrings
-                install -m 0644 /apt-repo/gitbrief-archive-keyring.gpg /usr/share/keyrings/gitbrief-archive-keyring.gpg
-                echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/gitbrief-archive-keyring.gpg] file:///apt-repo stable main" > /etc/apt/sources.list.d/gitbrief.list
-              else
-                echo "deb [arch=$(dpkg --print-architecture) trusted=yes] file:///apt-repo stable main" > /etc/apt/sources.list.d/gitbrief.list
-              fi
-              apt-get update
-              apt-get install -y gitbrief
-              dpkg -s gitbrief
-              ls -l /usr/bin/gitbrief
-              test -f /usr/share/applications/GitBrief.desktop
-            '
+          for runtime_image in ubuntu:24.04 ubuntu:26.04; do
+            echo "=== Smoke testing ${runtime_image} ==="
+            docker run --rm \
+              -v "${PWD}/apt-repo:/apt-repo:ro" \
+              -e DEBIAN_FRONTEND=noninteractive \
+              -e SIGNED="${{ steps.build_apt.outputs.signed }}" \
+              "${runtime_image}" \
+              bash -euo pipefail -c '
+                if [[ "${SIGNED}" == "true" ]]; then
+                  bash /apt-repo/install.sh --repo-url file:///apt-repo --require-signed
+                else
+                  bash /apt-repo/install.sh --repo-url file:///apt-repo --allow-unsigned
+                fi
+                dpkg -s gitbrief
+                ls -l /usr/bin/gitbrief
+                test -f /usr/share/applications/GitBrief.desktop
+                if ldd /usr/bin/gitbrief | grep -q "not found"; then
+                  ldd /usr/bin/gitbrief | grep "not found"
+                  exit 1
+                fi
+              '
+          done
 
       - name: Stage APT release assets
         run: |

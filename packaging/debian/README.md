@@ -6,7 +6,7 @@ GitBrief の `.deb` パッケージ生成は Tauri v2 バンドラー（`pnpm ta
 
 ## パッケージ仕様サマリ（`src-tauri/tauri.conf.json` と同期）
 
-Tauri バンドラーは `productName: "GitBrief"` から `Package: git-brief` を生成するため、`packaging/debian/normalize-deb.sh`（および `build-apt-repo.sh`）で `Package: gitbrief` / `Provides: git-brief` / `gitbrief_<version>_<arch>.deb` へ正規化して配信します。
+Tauri バンドラーは `productName: "GitBrief"` から `Package: git-brief` を生成し、また `libgtk-3-0` 等を自動付加する場合があるため、`packaging/debian/normalize-deb.sh`（および `build-apt-repo.sh`）で `Package: gitbrief` / `Provides: git-brief` / `t64 | legacy` 依存（Ubuntu 24.04・26.04 両対応）へ正規化して配信します。
 
 | 項目 | 値 |
 | :--- | :--- |
@@ -17,7 +17,7 @@ Tauri バンドラーは `productName: "GitBrief"` から `Package: git-brief` �
 | Priority | `optional` |
 | Binary | `/usr/bin/gitbrief` |
 | Desktop Entry | `/usr/share/applications/GitBrief.desktop` |
-| Runtime Depends | `git`, `libwebkit2gtk-4.1-0`, `libgtk-3-0`, `libssl3` |
+| Runtime Depends | `git`, `libwebkit2gtk-4.1-0`, `libgtk-3-0t64 \| libgtk-3-0`, `libssl3t64 \| libssl3`, `libasound2t64 \| libasound2` |
 
 ## Ubuntu 24.04 ビルド依存パッケージ
 

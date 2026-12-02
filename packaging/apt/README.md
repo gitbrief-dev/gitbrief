@@ -1,6 +1,6 @@
 # GitBrief APT Repository
 
-Ubuntu 24.04 (Noble) / Debian 系 Linux 向けの `gitbrief` 公式 APT パッケージ配信手順です（対応アーキテクチャ: `amd64`, `arm64`）。
+Ubuntu 24.04 (Noble) / Ubuntu 26.04 (Resolute) / Debian 系 Linux 向けの `gitbrief` 公式 APT パッケージ配信手順です（対応アーキテクチャ: `amd64`, `arm64`）。
 
 ## クイックインストール（ワンライナー）
 
@@ -10,8 +10,8 @@ GitHub Pages で公開されている APT リポジトリを利用する場合�
 curl -fsSL https://gitbrief-dev.github.io/gitbrief/install.sh | bash
 ```
 
-- 署名鍵 `gitbrief-archive-keyring.gpg` が公開されている場合は自動的に `/usr/share/keyrings/gitbrief-archive-keyring.gpg` へ導入し、`signed-by=...` で設定します。
-- 未署名リポジトリの場合は警告を出した上で `[trusted=yes]` を設定します（署名必須にする場合は `--require-signed` を指定してください）。
+- 署名鍵 `gitbrief-archive-keyring.gpg` が公開されている場合は自動的に `/usr/share/keyrings/gitbrief-archive-keyring.gpg` へ導入し、`/etc/apt/sources.list.d/gitbrief.sources`（DEB822 形式・`Signed-By` 指定）を設定します。
+- 未署名リポジトリの場合は警告を出した上で `Trusted: yes` を設定します（署名必須にする場合は `--require-signed` を指定してください）。
 
 ### オプション例
 
@@ -28,15 +28,21 @@ curl -fsSL https://gitbrief-dev.github.io/gitbrief/install.sh | bash -s -- --uni
 
 ## 手動セットアップ
 
-### 1. GPG 署名ありリポジトリの場合（推奨）
+### 1. GPG 署名ありリポジトリの場合（推奨・DEB822 `.sources` 形式）
 
 ```bash
 sudo install -d -m 0755 /usr/share/keyrings
 curl -fsSL https://gitbrief-dev.github.io/gitbrief/gitbrief-archive-keyring.gpg \
   | sudo tee /usr/share/keyrings/gitbrief-archive-keyring.gpg >/dev/null
 
-echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/gitbrief-archive-keyring.gpg] https://gitbrief-dev.github.io/gitbrief stable main" \
-  | sudo tee /etc/apt/sources.list.d/gitbrief.list >/dev/null
+sudo tee /etc/apt/sources.list.d/gitbrief.sources >/dev/null <<EOF
+Types: deb
+URIs: https://gitbrief-dev.github.io/gitbrief
+Suites: stable
+Components: main
+Architectures: $(dpkg --print-architecture)
+Signed-By: /usr/share/keyrings/gitbrief-archive-keyring.gpg
+EOF
 
 sudo apt-get update
 sudo apt-get install -y gitbrief
@@ -45,8 +51,14 @@ sudo apt-get install -y gitbrief
 ### 2. 未署名リポジトリ（開発・ローカル検証）の場合
 
 ```bash
-echo "deb [arch=$(dpkg --print-architecture) trusted=yes] https://gitbrief-dev.github.io/gitbrief stable main" \
-  | sudo tee /etc/apt/sources.list.d/gitbrief.list >/dev/null
+sudo tee /etc/apt/sources.list.d/gitbrief.sources >/dev/null <<EOF
+Types: deb
+URIs: https://gitbrief-dev.github.io/gitbrief
+Suites: stable
+Components: main
+Architectures: $(dpkg --print-architecture)
+Trusted: yes
+EOF
 
 sudo apt-get update
 sudo apt-get install -y gitbrief
@@ -78,11 +90,11 @@ GPG_KEY_ID="<YOUR_GPG_KEY_FINGERPRINT>" \
 
 `dpkg-scanpackages` (`dpkg-dev`) と `apt-ftparchive` (`apt-utils`) を優先使用し、未導入環境では Python フォールバックでメタデータを生成します。
 
-### Docker (`ubuntu:24.04`) での実ビルド＋実インストール検証 (`verify-apt-install-docker.sh`)
+### Docker (`ubuntu:24.04` / `ubuntu:26.04`) での実ビルド＋実インストール検証 (`verify-apt-install-docker.sh`)
 
 ```bash
 # 1) ubuntu:24.04 コンテナ内で Tauri 実 .deb をビルド
 # 2) build-apt-repo.sh でローカル APT リポジトリを構築（署名あり/なし両対応）
-# 3) 別のクリーンな ubuntu:24.04 コンテナで apt-get update && apt-get install -y gitbrief を検証
+# 3) クリーンな ubuntu:24.04 および ubuntu:26.04 両コンテナで apt-get update && apt-get install -y gitbrief + ldd を検証
 ./packaging/apt/verify-apt-install-docker.sh
 ```

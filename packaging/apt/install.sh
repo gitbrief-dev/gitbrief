@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# GitBrief APT repository installer for Debian / Ubuntu
+# GitBrief APT repository installer for Debian / Ubuntu (24.04 Noble, 26.04 Resolute+)
 # Usage:
 #   curl -fsSL https://gitbrief-dev.github.io/gitbrief/install.sh | bash
 #   curl -fsSL https://gitbrief-dev.github.io/gitbrief/install.sh | bash -s -- --repo-only
@@ -11,7 +11,8 @@ SUITE="${GITBRIEF_SUITE:-stable}"
 COMPONENT="${GITBRIEF_COMPONENT:-main}"
 KEYRING_URL="${GITBRIEF_KEYRING_URL:-}"
 KEYRING_PATH="/usr/share/keyrings/gitbrief-archive-keyring.gpg"
-LIST_PATH="/etc/apt/sources.list.d/gitbrief.list"
+SOURCES_PATH="/etc/apt/sources.list.d/gitbrief.sources"
+LEGACY_LIST_PATH="/etc/apt/sources.list.d/gitbrief.list"
 PACKAGE_NAME="gitbrief"
 ALLOW_UNSIGNED="${GITBRIEF_ALLOW_UNSIGNED:-1}"
 REQUIRE_SIGNED=0
@@ -20,7 +21,7 @@ UNINSTALL=0
 
 usage() {
   cat <<'EOF'
-GitBrief APT Installer (Ubuntu / Debian: amd64, arm64)
+GitBrief APT Installer (Ubuntu 24.04+ / Debian: amd64, arm64)
 
 Usage:
   install.sh [OPTIONS]
@@ -30,10 +31,10 @@ Options:
   --suite SUITE       APT suite / codename (default: stable)
   --component COMP    APT component (default: main)
   --keyring-url URL   Override keyring URL (default: <repo-url>/gitbrief-archive-keyring.gpg)
-  --allow-unsigned    Allow [trusted=yes] fallback when repository keyring is not published (default)
+  --allow-unsigned    Allow Trusted: yes fallback when repository keyring is not published (default)
   --require-signed    Fail if the repository GPG keyring cannot be retrieved
   --repo-only         Configure APT source without installing gitbrief
-  --uninstall         Remove gitbrief package, APT source list, and keyring
+  --uninstall         Remove gitbrief package, APT source configuration, and keyring
   -h, --help          Show this help message
 
 Alternative (direct .deb from GitHub Releases):
@@ -109,7 +110,7 @@ fi
 if [[ "${UNINSTALL}" -eq 1 ]]; then
   echo "Removing GitBrief package and APT repository configuration..."
   ${SUDO} apt-get remove -y "${PACKAGE_NAME}" || true
-  ${SUDO} rm -f "${LIST_PATH}" "${KEYRING_PATH}"
+  ${SUDO} rm -f "${SOURCES_PATH}" "${LEGACY_LIST_PATH}" "${KEYRING_PATH}"
   ${SUDO} apt-get update
   echo "GitBrief has been removed."
   exit 0
@@ -155,7 +156,6 @@ TMP_KEYRING="${TMP_DIR}/gitbrief-archive-keyring.gpg"
 
 SIGNED=0
 if fetch_file "${KEYRING_URL}" "${TMP_KEYRING}" 2>/dev/null && [[ -s "${TMP_KEYRING}" ]]; then
-  # If someone published an ASCII-armored key at .gpg, dearmor it when gpg is available.
   if grep -q "BEGIN PGP PUBLIC KEY BLOCK" "${TMP_KEYRING}" 2>/dev/null; then
     if command -v gpg >/dev/null 2>&1; then
       gpg --dearmor --yes -o "${TMP_KEYRING}.bin" "${TMP_KEYRING}"
@@ -177,19 +177,36 @@ else
     echo "Error: Unsigned APT repository rejected. Pass --allow-unsigned to continue." >&2
     exit 1
   fi
-  echo "Warning: GPG keyring not found at ${KEYRING_URL}; configuring APT source with [trusted=yes]." >&2
+  echo "Warning: GPG keyring not found at ${KEYRING_URL}; configuring APT source with Trusted: yes." >&2
 fi
 
-${SUDO} install -d -m 0755 "$(dirname "${LIST_PATH}")"
+${SUDO} install -d -m 0755 "$(dirname "${SOURCES_PATH}")"
+# Remove legacy .list file if upgrading from an older setup to avoid duplicate source warnings
+${SUDO} rm -f "${LEGACY_LIST_PATH}"
+
 if [[ "${SIGNED}" -eq 1 ]]; then
-  SOURCE_LINE="deb [arch=${ARCH} signed-by=${KEYRING_PATH}] ${REPO_URL} ${SUITE} ${COMPONENT}"
+  ${SUDO} tee "${SOURCES_PATH}" >/dev/null <<EOF
+Types: deb
+URIs: ${REPO_URL}
+Suites: ${SUITE}
+Components: ${COMPONENT}
+Architectures: ${ARCH}
+Signed-By: ${KEYRING_PATH}
+EOF
 else
-  SOURCE_LINE="deb [arch=${ARCH} trusted=yes] ${REPO_URL} ${SUITE} ${COMPONENT}"
+  ${SUDO} tee "${SOURCES_PATH}" >/dev/null <<EOF
+Types: deb
+URIs: ${REPO_URL}
+Suites: ${SUITE}
+Components: ${COMPONENT}
+Architectures: ${ARCH}
+Trusted: yes
+EOF
 fi
 
-echo "${SOURCE_LINE}" | ${SUDO} tee "${LIST_PATH}" >/dev/null
-echo "Configured ${LIST_PATH}:"
-echo "  ${SOURCE_LINE}"
+${SUDO} chmod 0644 "${SOURCES_PATH}"
+echo "Configured ${SOURCES_PATH}:"
+sed 's/^/  /' "${SOURCES_PATH}"
 
 ${SUDO} apt-get update
 

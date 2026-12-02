@@ -399,7 +399,7 @@ if [[ -n "${GPG_KEY_ID}" ]]; then
     echo "Error: GPG_KEY_ID is set (${GPG_KEY_ID}) but gpg is not installed." >&2
     exit 1
   fi
-  GPG_ARGS=(--batch --yes --default-key "${GPG_KEY_ID}")
+  GPG_ARGS=(--batch --yes --digest-algo SHA256 --default-key "${GPG_KEY_ID}")
   if [[ -n "${GPG_PASSPHRASE}" ]]; then
     GPG_ARGS+=(--pinentry-mode loopback --passphrase-fd 0)
     printf '%s\n' "${GPG_PASSPHRASE}" | gpg "${GPG_ARGS[@]}" --clearsign -o "${DIST_REL}/InRelease" "${DIST_REL}/Release"
