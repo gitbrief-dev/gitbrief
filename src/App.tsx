@@ -96,7 +96,7 @@ export function App() {
 
           {repo && (
             <span
-              className="hidden max-w-36 truncate rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2 py-0.5 font-mono text-[11px] text-[var(--gb-muted)] sm:inline-block"
+              className="hidden max-w-24 truncate rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2 py-0.5 font-mono text-[11px] text-[var(--gb-muted)] sm:inline-block xl:max-w-36"
               title={repo.path}
             >
               {repo.name}
@@ -268,8 +268,8 @@ export function App() {
                   Unified
                 </button>
               </div>
-              <span className="shrink-0 whitespace-nowrap rounded-full border border-[var(--gb-success)]/40 bg-[var(--gb-success)]/15 px-2.5 py-0.5 font-medium text-[var(--gb-success)]">
-                FULL MODULE · 0 LINES HIDDEN
+              <span className="shrink-0 whitespace-nowrap rounded-full border border-[var(--gb-success)]/40 bg-[var(--gb-success)]/15 px-2 py-0.5 font-medium text-[var(--gb-success)] xl:px-2.5">
+                <span className="hidden xl:inline">FULL MODULE · </span>0 LINES HIDDEN
               </span>
               <div className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2 py-0.5 font-mono text-[11px] text-[var(--gb-fg)]">
                 <span>

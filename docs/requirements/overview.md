@@ -41,6 +41,6 @@
 
 ## 開発ロードマップ（フェーズ分割）
 
-- **Phase 0（現在）**: リポジトリ保護・テンプレート・要件/画面案/設計文書・`just`/`lefthook`/CI・Tauri v2 起動骨格・IPC 契約（`tauri-specta`）の確定
-- **Phase 1**: コア Git クライアント完成（`git2` DAG・縦/横ツリー UI・`similar` 全行/単語 Diff・ミニマップ・フルスクリーン Diff UI）
-- **Phase 2**: AI ブリーフィング & 音声レビュー完成（`agy`/`claude`/`codex` CLI アダプター・Issue/PR 連携・ローカル Whisper・インライン音声スレッド・`Send Fix to Agent`）
+- **Phase 0（完了）**: リポジトリ保護・テンプレート・要件/画面案/設計文書・`just`/`lefthook`/CI・Tauri v2 起動骨格・IPC 契約（`tauri-specta`）の確定
+- **Phase 1（現在・完了）**: LGTMP 観測基盤＋コア Git クライアント完成（`git2` DAG・縦/横ツリー UI・`similar` 全行/単語 Diff・ミニマップ・フルスクリーン Diff UI・SLO 確定）
+- **Phase 2（次期）**: AI ブリーフィング & 音声レビュー完成（`agy`/`claude`/`codex` CLI アダプター・Issue/PR 連携・ローカル Whisper・インライン音声スレッド・`Send Fix to Agent`）

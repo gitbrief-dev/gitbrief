@@ -12,14 +12,18 @@
 
 ```text
 gitbrief/
+  docker-compose.otel.yml        # 開発専用 LGTMP (Grafana/Loki/Tempo/Prometheus/Pyroscope)
   docs/
     requirements/overview.md     # 背景・課題・ロードマップ
     ui/                          # 確定3画面案 PNG と screens.md
     architecture/overview.md     # 本書
+    performance/baseline.md      # LGTMP パフォーマンスベースライン & SLO 正本
   src-tauri/src/
+    observability.rs             # ローカルJSONログ（既定・完全オフライン）+ 任意 OTLP/Pyroscope
+    bin/perf_bench.rs            # 1,000コミット・1万行超ファイル合成ベンチマーク
     contracts/                   # IPC 公開型定義 (tauri-specta 正本)
       error.rs                   # AppError
-      repo.rs                    # RepoSummary, GraphSnapshot, CommitDetail 等
+      repo.rs                    # RepoSummary, GraphSnapshot, CommitDetail, RangeDetail 等
       diff.rs                    # DiffRequest, FullFileDiff, ModuleDiffStream 等
       ai.rs                      # AiProviderKind, EffortLevel, Briefing/Voice 等
     features/
@@ -29,7 +33,7 @@ gitbrief/
       briefing/                  # Issue/PR コンテキスト取得とレビュー説明生成
       voice/                     # VoiceAdapter トレイト + ローカル whisper.cpp 連携
   src/
-    app/                         # テーマトークン・共通レイアウト状態
+    app/                         # テーマトークン・ErrorBoundary・共通レイアウト状態
     generated/bindings.ts        # just gen-types で自動生成 (手編集禁止)
     features/
       graph/                     # Graph 画面 (縦/横ツリー + 開閉式左サイドバー)
