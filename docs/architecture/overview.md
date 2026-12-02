@@ -32,20 +32,20 @@ gitbrief/
       features/
         repo_graph/              # Git リポジトリ読み込み・DAG・クローン・作業ツリー/コミット・同期・Stash
         diff_engine/             # 全行/単語 Diff・モジュール連続ストリーム・ミニマップ
-        ai_providers/            # AiProvider トレイト + agy / claude / codex アダプター
-        briefing/                # gh Issue/PR 取得・PR 差分解決・Brief Me・対話・Send Fix
-        voice/                   # VoiceAdapter トレイト + whisper-rs + オンデマンドDL
+        ai_providers/            # AiProvider トレイト + agy / claude / codex アダプター（軽量低エフォートモデル解決含む）
+        briefing/                # gh Issue/PR 取得・インラインPRコメント/Suggestion投稿・PR/Commit/範囲別ガイド・音声整形
+        voice/                   # VoiceAdapter トレイト + whisper-rs + cpal ネイティブ録音 + オンデマンドDL
   packaging/
     apt/                         # APT リポジトリ構築・install.sh・Ubuntu 24.04/26.04 Docker 実機検証
     debian/                      # .deb 正規化 (t64 依存両対応)・desktop / metainfo
   src/
-    app/                         # テーマトークン・ロゴ SVG・ErrorBoundary・共通レイアウト状態
+    app/                         # テーマトークン・ロゴ SVG・ErrorBoundary・単一アクティブスレッド方針
     generated/bindings.ts        # just gen-types で自動生成 (手編集禁止)
     features/
-      graph/                     # Welcome/Clone ハブ + Graph 画面 (縦/横ツリー・同期・Ref 操作・左サイドバー)
-      diff/                      # Diff 画面 (WorkingTree ステージ/コミット + Split/Unified + 折り返し + ミニマップ)
-      briefing/                  # AI セレクタ (Provider/Model/Effort) + Brief Me + インラインカード
-      voice/                     # 下端フローティング音声バー + 16kHz WAV エンコーダ
+      graph/                     # Welcome/Clone ハブ + Graph 画面 (縦/横ツリー・範囲選択・前回タグ比較・同期・Ref/Worktree 操作)
+      diff/                      # Diff 画面 (WorkingTree 右サイドバー + 範囲選択/色階層 + Split/Unified + 折り返し + ミニマップ)
+      briefing/                  # AI セレクタ + Brief Me (PR/Commit/ファイル粒度 & シナリオ別) + インライン AI/GH カード + PR 完了モーダル
+      voice/                     # 下端フローティング音声波形バー + 共通音声整形ボタン (VoiceDictateButton)
 ```
 
 ## AI プロバイダ & 音声認識の設計方針
