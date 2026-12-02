@@ -4,6 +4,7 @@ import {
   type BriefingGranularity,
   type BriefingHighlight_Serialize,
   type BriefingRequest,
+  type BriefingScenario,
   type BriefingScopeOptions,
   type ClosePrRequest,
   type CodeAnchor,
@@ -21,6 +22,7 @@ import {
   type MergePrMethod,
   type MergePrRequest,
   type ModelOption,
+  type OverviewChangeCategory,
   type PostPrInlineCommentRequest,
   type PostPrInlineCommentResult,
   type PrActionResult,
@@ -404,11 +406,65 @@ export const DEFAULT_BRIEFING_MODE: BriefingGenerationMode = "on_demand";
 
 export const DEFAULT_BRIEFING_GRANULARITY: BriefingGranularity = "by_file";
 
+export const DEFAULT_BRIEFING_SCENARIO: BriefingScenario = "pr_review";
+
+export const BRIEFING_SCENARIO_LABELS: Record<BriefingScenario, string> = {
+  pr_review: "通常レビュー",
+  catch_up_range: "範囲キャッチアップ",
+  release_notes: "リリース差分要約",
+};
+
+export interface OverviewChangeCategoryMeta {
+  label: string;
+  badgeClass: string;
+}
+
+export const OVERVIEW_CHANGE_CATEGORY_META: Record<
+  OverviewChangeCategory,
+  OverviewChangeCategoryMeta
+> = {
+  new_feature: {
+    label: "新機能",
+    badgeClass: "border-emerald-500/45 bg-emerald-500/15 text-emerald-300",
+  },
+  bug_fix: {
+    label: "不具合修正",
+    badgeClass: "border-amber-500/45 bg-amber-500/15 text-amber-200",
+  },
+  improvement: {
+    label: "改善",
+    badgeClass: "border-sky-500/45 bg-sky-500/15 text-sky-300",
+  },
+  breaking_or_note: {
+    label: "注意点・影響",
+    badgeClass: "border-red-500/45 bg-red-500/15 text-red-200",
+  },
+};
+
+export function isUnitGranularity(granularity: BriefingGranularity): boolean {
+  return granularity === "by_commit" || granularity === "by_pull_request";
+}
+
+export function canUseUnitGranularity(
+  target: DiffTarget,
+  selectedItem: GhContextItem | null,
+  granularity?: BriefingGranularity,
+): boolean {
+  if (granularity === "by_file") {
+    return true;
+  }
+  return selectedItem?.kind === "pull_request" || target.kind !== "working_tree";
+}
+
 export function canUseByCommitGranularity(
   target: DiffTarget,
   selectedItem: GhContextItem | null,
 ): boolean {
-  return selectedItem?.kind === "pull_request" || target.kind !== "working_tree";
+  return canUseUnitGranularity(target, selectedItem, "by_commit");
+}
+
+export function formatTourUnitTitle(step: RecommendedCommitStep): string {
+  return step.pr_number ? `PR #${step.pr_number}` : step.short_oid;
 }
 
 export interface FileStepPriorityMeta {
@@ -529,6 +585,8 @@ export interface TourTrailStep {
   title: string;
   filePath?: string;
   commitOid?: string;
+  prNumber?: number | null;
+  unitTarget?: DiffTarget | null;
   isCurrent: boolean;
   reviewed: boolean;
   skipped: boolean;
@@ -654,7 +712,7 @@ function resolveScopedCommitOid(
   if (explicitCommitOid !== undefined) {
     return explicitCommitOid;
   }
-  if (state.granularity !== "by_commit") {
+  if (!isUnitGranularity(state.granularity)) {
     return null;
   }
   if (state.activeStep.kind === "commit_overview") {
@@ -750,7 +808,7 @@ export function createInitialTourState(params: {
   }
 
   let activeStep: ActiveTourStep;
-  if (granularity === "by_commit") {
+  if (isUnitGranularity(granularity)) {
     const firstActiveCommit =
       commitOrderOids.find((oid) => !commitsByOid[oid]?.skipped) ?? commitOrderOids[0] ?? null;
     activeStep =
@@ -824,7 +882,7 @@ export function buildTourTrailSteps(state: BriefingTourState): TourTrailStep[] {
     nextStepNumber += 1;
   }
 
-  if (state.granularity === "by_commit") {
+  if (isUnitGranularity(state.granularity)) {
     for (const commitOid of state.commitOrderOids) {
       const commitEntry = state.commitsByOid[commitOid];
       if (!commitEntry) continue;
@@ -832,8 +890,10 @@ export function buildTourTrailSteps(state: BriefingTourState): TourTrailStep[] {
         id: `commit:${commitOid}`,
         kind: "commit_overview",
         stepNumber: nextStepNumber,
-        title: commitEntry.step.short_oid,
+        title: formatTourUnitTitle(commitEntry.step),
         commitOid,
+        ...(commitEntry.step.pr_number != null ? { prNumber: commitEntry.step.pr_number } : {}),
+        ...(commitEntry.step.unit_target ? { unitTarget: commitEntry.step.unit_target } : {}),
         isCurrent:
           state.activeStep.kind === "commit_overview" && state.activeStep.commitOid === commitOid,
         reviewed: commitEntry.reviewed,
@@ -1003,7 +1063,7 @@ export function selectTourStep(
   if (target.commitOid) {
     resolvedCommitOid = target.commitOid;
     entry = state.commitsByOid[target.commitOid]?.filesByPath[target.filePath];
-  } else if (target.commitOid === undefined && state.granularity === "by_commit") {
+  } else if (target.commitOid === undefined && isUnitGranularity(state.granularity)) {
     const activeCommitOid =
       state.activeStep.kind === "commit_overview"
         ? state.activeStep.commitOid
@@ -1062,7 +1122,7 @@ export function navigateTourStep(
 ): BriefingTourState {
   if (state.activeStep.kind === "overview") {
     if (direction === "prev") return state;
-    if (state.granularity === "by_commit") {
+    if (isUnitGranularity(state.granularity)) {
       const firstCommitOid = findFirstActiveCommitOid(state);
       return firstCommitOid
         ? selectTourStep(state, { kind: "commit_overview", commitOid: firstCommitOid })

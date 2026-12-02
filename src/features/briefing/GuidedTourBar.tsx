@@ -73,6 +73,13 @@ function getVisibleTrailItems(
   return result;
 }
 
+function isPrUnitTrailStep(step: TourTrailStep | null | undefined): boolean {
+  if (step?.kind !== "commit_overview") return false;
+  return (
+    step.prNumber != null || step.unitTarget?.kind === "range" || step.title.startsWith("PR #")
+  );
+}
+
 /**
  * Slim guided review bar displaying overall tour progress, clickable step breadcrumb trail,
  * reviewed/skip controls, and step navigation.
@@ -103,6 +110,7 @@ export function GuidedTourBar({
 
   const isFileStep = activeStep.kind === "file";
   const isCommitStep = activeStep.kind === "commit_overview";
+  const isCurrentPrUnit = isPrUnitTrailStep(currentStep);
   const showFileSkipAction = Boolean(
     onSkipCurrentFile && isFileStep && currentStep && !currentStep.generated,
   );
@@ -192,12 +200,18 @@ export function GuidedTourBar({
                   {step.reviewed && !step.isCurrent && (
                     <Check className="h-3 w-3 shrink-0 text-emerald-400" />
                   )}
-                  {step.kind === "commit_overview" && (
-                    <GitCommitHorizontal
-                      className={`h-3 w-3 shrink-0 ${step.isCurrent ? "text-white" : "text-[var(--gb-teal)]"}`}
-                      aria-hidden="true"
-                    />
-                  )}
+                  {step.kind === "commit_overview" &&
+                    (isPrUnitTrailStep(step) ? (
+                      <GitPullRequest
+                        className={`h-3 w-3 shrink-0 ${step.isCurrent ? "text-white" : "text-[var(--gb-teal)]"}`}
+                        aria-hidden="true"
+                      />
+                    ) : (
+                      <GitCommitHorizontal
+                        className={`h-3 w-3 shrink-0 ${step.isCurrent ? "text-white" : "text-[var(--gb-teal)]"}`}
+                        aria-hidden="true"
+                      />
+                    ))}
                   <span className="truncate">
                     {step.stepNumber}. {step.title}
                     {hunkSuffix}
@@ -219,7 +233,7 @@ export function GuidedTourBar({
             className="inline-flex items-center gap-1 rounded-md border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2.5 py-1 text-[11px] text-[var(--gb-fg)] hover:border-[var(--gb-primary)]"
           >
             <SkipForward className="h-3 w-3 text-[var(--gb-muted)]" />
-            <span>このコミットをスキップ</span>
+            <span>{isCurrentPrUnit ? "この PR をスキップ" : "このコミットをスキップ"}</span>
           </button>
         )}
 
@@ -250,7 +264,9 @@ export function GuidedTourBar({
                 {currentStep?.reviewed
                   ? "確認済み"
                   : isCommitStep
-                    ? "このコミットを確認済みにする"
+                    ? isCurrentPrUnit
+                      ? "この PR を確認済みにする"
+                      : "このコミットを確認済みにする"
                     : "確認済みにする"}
               </span>
             </button>

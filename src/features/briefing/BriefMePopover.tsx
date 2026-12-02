@@ -1,9 +1,19 @@
-import { FileCode2, GitCommitHorizontal, GitPullRequest, Loader2, Sparkles, X } from "lucide-react";
+import {
+  FileCode2,
+  GitCommitHorizontal,
+  GitPullRequest,
+  History,
+  Loader2,
+  Sparkles,
+  Tag,
+  X,
+} from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   type AiProviderKind,
   type BriefingGenerationMode,
   type BriefingGranularity,
+  type BriefingScenario,
   type BriefingScopeOptions,
   commands,
   type DiffTarget,
@@ -11,9 +21,11 @@ import {
   type GhContextItem,
 } from "../../generated/bindings";
 import {
-  canUseByCommitGranularity,
+  BRIEFING_SCENARIO_LABELS,
+  canUseUnitGranularity,
   DEFAULT_BRIEFING_GRANULARITY,
   DEFAULT_BRIEFING_MODE,
+  DEFAULT_BRIEFING_SCENARIO,
   DEFAULT_BRIEFING_SCOPE,
   EFFORT_SHORT_LABELS,
   findGhItemByKey,
@@ -23,6 +35,7 @@ import {
   hasAnyBriefingScope,
   isOverlayDismissKey,
   isTauriRuntime,
+  isUnitGranularity,
   PROVIDER_SHORT_NAMES,
 } from "./briefingModel";
 
@@ -43,12 +56,17 @@ export interface BriefMePopoverProps {
   onChangeMode?: (next: BriefingGenerationMode) => void;
   granularity?: BriefingGranularity;
   onChangeGranularity?: (next: BriefingGranularity) => void;
+  scenario?: BriefingScenario;
+  onChangeScenario?: (next: BriefingScenario) => void;
+  rangeLabel?: string | null;
   loading?: boolean;
   error?: string | null;
   onStartWalkthrough: (params: {
     scope: BriefingScopeOptions;
     mode: BriefingGenerationMode;
     granularity: BriefingGranularity;
+    scenario?: BriefingScenario;
+    rangeLabel?: string | null;
     selectedGhItem: GhContextItem | null;
   }) => void | Promise<void>;
   onOpenPrCompletion?: (item: GhContextItem) => void;
@@ -96,18 +114,27 @@ const GRANULARITY_OPTIONS: ReadonlyArray<{
 }> = [
   {
     value: "by_file",
-    label: "ファイル単位で追う（PR全体のあと、全変更ファイルを順番に確認）",
+    label: "ファイル単位で追う（全体まとめ・変更ファイル順）",
+  },
+  {
+    value: "by_pull_request",
+    label: "PR単位で順番を決めて追う（マージPR／スカッシュPR自動判別・なければコミット単位）",
   },
   {
     value: "by_commit",
-    label:
-      "コミット単位で順番を決めて細かく追う（PR全体のあと、各コミットごとに説明とファイル順番を作成）",
+    label: "コミット単位で順番を決めて細かく追う",
   },
+];
+
+const SCENARIO_OPTIONS: readonly BriefingScenario[] = [
+  "pr_review",
+  "catch_up_range",
+  "release_notes",
 ];
 
 /**
  * Non-modal compact configuration popover anchored beneath `Brief Me`.
- * Allows selecting target PR/Issue, review scope levels, granularity, and token-saving generation mode.
+ * Allows selecting target PR/Issue, review scope levels, scenario, granularity, and token-saving generation mode.
  */
 export function BriefMePopover({
   isOpen,
@@ -126,6 +153,9 @@ export function BriefMePopover({
   onChangeMode,
   granularity,
   onChangeGranularity,
+  scenario,
+  onChangeScenario,
+  rangeLabel = null,
   loading = false,
   error = null,
   onStartWalkthrough,
@@ -138,12 +168,15 @@ export function BriefMePopover({
   const [internalGranularity, setInternalGranularity] = useState<BriefingGranularity>(
     DEFAULT_BRIEFING_GRANULARITY,
   );
+  const [internalScenario, setInternalScenario] =
+    useState<BriefingScenario>(DEFAULT_BRIEFING_SCENARIO);
   const containerRef = useRef<HTMLElement>(null);
 
   const effectiveGhItems = ghItems ?? fetchedGhItems;
   const effectiveScope = scope ?? internalScope;
   const effectiveMode = mode ?? internalMode;
   const effectiveGranularity = granularity ?? internalGranularity;
+  const effectiveScenario = scenario ?? internalScenario;
   const effectiveSelectedKey =
     selectedGhItem !== undefined
       ? selectedGhItem
@@ -155,10 +188,10 @@ export function BriefMePopover({
     () => findGhItemByKey(effectiveGhItems, effectiveSelectedKey),
     [effectiveGhItems, effectiveSelectedKey],
   );
-  const canUseByCommit = canUseByCommitGranularity(target, selectedItem);
-  const resolvedGranularity: BriefingGranularity = canUseByCommit
-    ? effectiveGranularity
-    : "by_file";
+  const canUseUnit = canUseUnitGranularity(target, selectedItem);
+  const resolvedGranularity: BriefingGranularity = canUseUnit ? effectiveGranularity : "by_file";
+  const showScenarioSection =
+    target.kind === "range" || scenario !== undefined || Boolean(rangeLabel?.trim());
 
   useEffect(() => {
     if (!isOpen || ghItems !== undefined || !repoPath || !isTauriRuntime()) {
@@ -231,7 +264,7 @@ export function BriefMePopover({
   }
 
   function updateGranularity(nextGranularity: BriefingGranularity) {
-    if (nextGranularity === "by_commit" && !canUseByCommit) {
+    if (isUnitGranularity(nextGranularity) && !canUseUnit) {
       return;
     }
     if (granularity === undefined) {
@@ -240,11 +273,18 @@ export function BriefMePopover({
     onChangeGranularity?.(nextGranularity);
   }
 
+  function updateScenario(nextScenario: BriefingScenario) {
+    if (scenario === undefined) {
+      setInternalScenario(nextScenario);
+    }
+    onChangeScenario?.(nextScenario);
+  }
+
   function updateSelectedContext(nextItem: GhContextItem | null) {
     if (selectedGhItem === undefined) {
       setInternalSelectedKey(nextItem ? ghItemToKey(nextItem) : "none");
     }
-    if (!canUseByCommitGranularity(target, nextItem) && effectiveGranularity === "by_commit") {
+    if (!canUseUnitGranularity(target, nextItem) && isUnitGranularity(effectiveGranularity)) {
       if (granularity === undefined) {
         setInternalGranularity("by_file");
       }
@@ -347,14 +387,65 @@ export function BriefMePopover({
         </div>
       </div>
 
+      {/* Scenario & Range Label */}
+      {showScenarioSection && (
+        <div
+          data-testid="brief-me-scenario-section"
+          className="mb-3.5 space-y-2 border-t border-[var(--gb-border)] pt-3"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-1.5">
+            <span className="font-medium text-[11px] text-[var(--gb-fg)]">説明スタイル</span>
+            {rangeLabel?.trim() && (
+              <span
+                data-testid="brief-me-range-label"
+                className="inline-flex items-center gap-1 rounded-full border border-[var(--gb-teal)]/45 bg-[var(--gb-teal)]/15 px-2 py-0.5 font-mono text-[10px] font-medium text-teal-200"
+              >
+                {effectiveScenario === "release_notes" ? (
+                  <Tag className="h-2.5 w-2.5 shrink-0" />
+                ) : (
+                  <History className="h-2.5 w-2.5 shrink-0" />
+                )}
+                <span>{rangeLabel}</span>
+              </span>
+            )}
+          </div>
+          <div className="grid grid-cols-3 gap-1">
+            {SCENARIO_OPTIONS.map((option) => {
+              const selected = effectiveScenario === option;
+              return (
+                <button
+                  key={option}
+                  type="button"
+                  aria-pressed={selected}
+                  onClick={() => updateScenario(option)}
+                  data-testid={`brief-me-scenario-${option}`}
+                  className={`rounded-md border px-2 py-1.5 text-center text-[10.5px] font-medium transition-colors ${
+                    selected
+                      ? "border-[var(--gb-teal)]/60 bg-[var(--gb-teal)]/15 text-[var(--gb-fg)]"
+                      : "border-[var(--gb-border)]/70 bg-[var(--gb-bg)]/50 text-[var(--gb-muted)] hover:bg-[var(--gb-elevated)]/60 hover:text-[var(--gb-fg)]"
+                  }`}
+                >
+                  {BRIEFING_SCENARIO_LABELS[option]}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* Granularity Selection */}
       <div className="mb-3.5 space-y-2 border-t border-[var(--gb-border)] pt-3">
         <div className="font-medium text-[11px] text-[var(--gb-fg)]">進め方の粒度</div>
         <div className="space-y-1.5">
           {GRANULARITY_OPTIONS.map((option) => {
             const selected = resolvedGranularity === option.value;
-            const isDisabled = option.value === "by_commit" && !canUseByCommit;
-            const Icon = option.value === "by_commit" ? GitCommitHorizontal : FileCode2;
+            const isDisabled = isUnitGranularity(option.value) && !canUseUnit;
+            const Icon =
+              option.value === "by_pull_request"
+                ? GitPullRequest
+                : option.value === "by_commit"
+                  ? GitCommitHorizontal
+                  : FileCode2;
             return (
               <button
                 key={option.value}
@@ -387,7 +478,7 @@ export function BriefMePopover({
             );
           })}
         </div>
-        {!canUseByCommit && (
+        {!canUseUnit && (
           <p
             data-testid="brief-me-by-commit-note"
             className="rounded-md border border-[var(--gb-amber)]/35 bg-[var(--gb-amber)]/10 px-2.5 py-1.5 text-[10px] text-amber-200"
@@ -465,6 +556,8 @@ export function BriefMePopover({
               scope: effectiveScope,
               mode: effectiveMode,
               granularity: resolvedGranularity,
+              scenario: effectiveScenario,
+              rangeLabel: rangeLabel ?? null,
               selectedGhItem: selectedItem,
             })
           }

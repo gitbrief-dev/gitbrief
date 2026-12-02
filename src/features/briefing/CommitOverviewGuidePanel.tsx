@@ -4,6 +4,7 @@ import {
   Check,
   Cpu,
   GitCommitHorizontal,
+  GitPullRequest,
   Layers,
   Link2,
   Loader2,
@@ -13,7 +14,7 @@ import {
   Target,
 } from "lucide-react";
 import type { CommitWalkthroughBriefing, RecommendedCommitStep } from "../../generated/bindings";
-import { FILE_STEP_PRIORITY_META } from "./briefingModel";
+import { FILE_STEP_PRIORITY_META, formatTourUnitTitle } from "./briefingModel";
 import { RecommendedFileOrderList } from "./PrOverviewGuidePanel";
 
 export interface CommitOverviewGuidePanelProps {
@@ -50,6 +51,10 @@ export function CommitOverviewGuidePanel({
   onConfirmCommitAndStart,
 }: CommitOverviewGuidePanelProps) {
   const priorityMeta = FILE_STEP_PRIORITY_META[commitStep.priority];
+  const isPrUnit = commitStep.pr_number != null || commitStep.unit_target?.kind === "range";
+  const unitLabel = formatTourUnitTitle(commitStep);
+  const unitNoun = isPrUnit ? "PR" : "コミット";
+  const UnitIcon = isPrUnit ? GitPullRequest : GitCommitHorizontal;
 
   if (loading && !walkthrough) {
     return (
@@ -59,7 +64,7 @@ export function CommitOverviewGuidePanel({
       >
         <Loader2 className="h-5 w-5 animate-spin text-[var(--gb-primary)]" />
         <span>
-          {commitStep.short_oid} ({commitStep.message_subject})
+          {unitLabel} ({commitStep.message_subject})
           の変更概要と追うべきファイル順序を生成しています...
         </span>
       </section>
@@ -84,7 +89,9 @@ export function CommitOverviewGuidePanel({
             className="inline-flex items-center gap-1 rounded-md border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-3 py-1 text-xs text-[var(--gb-muted)] hover:border-[var(--gb-primary)] hover:text-[var(--gb-fg)]"
           >
             <SkipForward className="h-3.5 w-3.5" />
-            <span>説明なしでこのコミットをスキップ</span>
+            <span>
+              {isPrUnit ? "説明なしでこの PR をスキップ" : "説明なしでこのコミットをスキップ"}
+            </span>
           </button>
           <button
             type="button"
@@ -103,16 +110,16 @@ export function CommitOverviewGuidePanel({
   if (!walkthrough) {
     return (
       <section
-        aria-label={`${commitStep.short_oid} コミット説明生成確認`}
+        aria-label={`${unitLabel} ${unitNoun}説明生成確認`}
         data-testid="commit-overview-prompt"
         className="m-3 space-y-3 rounded-xl border border-[var(--gb-primary)]/45 bg-[var(--gb-surface)] p-4 text-xs text-[var(--gb-fg)] shadow-lg"
       >
         {/* Header Row */}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-2">
-            <GitCommitHorizontal className="h-4 w-4 shrink-0 text-[var(--gb-teal)]" />
+            <UnitIcon className="h-4 w-4 shrink-0 text-[var(--gb-teal)]" />
             <span className="rounded border border-[var(--gb-teal)]/45 bg-[var(--gb-teal)]/15 px-2 py-0.5 font-mono text-[11px] font-semibold text-teal-200">
-              {commitStep.short_oid}
+              {unitLabel}
             </span>
             <h3 className="truncate font-semibold text-sm text-[var(--gb-fg)]">
               {commitStep.message_subject}
@@ -127,7 +134,7 @@ export function CommitOverviewGuidePanel({
           </span>
         </div>
 
-        {/* Commit Metadata & Context Carryover */}
+        {/* Commit / PR Metadata & Context Carryover */}
         <div className="space-y-1.5 text-xs leading-relaxed">
           <div className="flex flex-wrap items-center gap-2">
             <span
@@ -152,8 +159,9 @@ export function CommitOverviewGuidePanel({
           >
             <Link2 className="h-3.5 w-3.5 shrink-0 text-[var(--gb-teal)]" />
             <span>
-              「PR全体の目的」と「確認済みコミット（{reviewedCommitsCount}
-              件）」を引き継いで解説を作成します
+              {isPrUnit
+                ? `「全体の目的」と「確認済み PR（${reviewedCommitsCount}件）」を引き継いで解説を作成します`
+                : `「PR全体の目的」と「確認済みコミット（${reviewedCommitsCount}件）」を引き継いで解説を作成します`}
             </span>
           </p>
         </div>
@@ -168,7 +176,11 @@ export function CommitOverviewGuidePanel({
             className="inline-flex items-center gap-1.5 rounded-md bg-[var(--gb-primary)] px-3.5 py-1.5 font-medium text-xs text-white transition-opacity hover:opacity-90 disabled:opacity-50"
           >
             <Sparkles className="h-3.5 w-3.5" />
-            <span>このコミットの説明と追う順番を生成する</span>
+            <span>
+              {isPrUnit
+                ? "この PR の説明と追う順番を生成する"
+                : "このコミットの説明と追う順番を生成する"}
+            </span>
           </button>
 
           <button
@@ -179,25 +191,29 @@ export function CommitOverviewGuidePanel({
             className="inline-flex items-center gap-1.5 rounded-md border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-3 py-1.5 text-xs text-[var(--gb-muted)] transition-colors hover:border-[var(--gb-primary)] hover:text-[var(--gb-fg)] disabled:opacity-50"
           >
             <SkipForward className="h-3.5 w-3.5" />
-            <span>説明なしでこのコミットをスキップ</span>
+            <span>
+              {isPrUnit ? "説明なしでこの PR をスキップ" : "説明なしでこのコミットをスキップ"}
+            </span>
           </button>
         </div>
       </section>
     );
   }
 
+  const displayOidBadge = isPrUnit ? unitLabel : walkthrough.short_oid;
+
   return (
     <section
-      aria-label={`${walkthrough.short_oid} コミットガイド`}
+      aria-label={`${displayOidBadge} ${unitNoun}ガイド`}
       data-testid="commit-overview-guide-panel"
       className="m-3 space-y-3 rounded-xl border border-[var(--gb-border)] bg-[var(--gb-surface)] p-4 text-xs text-[var(--gb-fg)] shadow-lg"
     >
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <GitCommitHorizontal className="h-4 w-4 shrink-0 text-[var(--gb-teal)]" />
+          <UnitIcon className="h-4 w-4 shrink-0 text-[var(--gb-teal)]" />
           <span className="rounded border border-[var(--gb-teal)]/45 bg-[var(--gb-teal)]/15 px-2 py-0.5 font-mono text-[11px] font-semibold text-teal-200">
-            {walkthrough.short_oid}
+            {displayOidBadge}
           </span>
           <h2 className="font-semibold text-sm text-[var(--gb-fg)]">
             {walkthrough.message_subject}
@@ -235,12 +251,12 @@ export function CommitOverviewGuidePanel({
         </div>
       )}
 
-      {/* Commit Explanation Cards */}
+      {/* Commit / PR Explanation Cards */}
       <div className="space-y-2.5">
         <div className="rounded-lg border border-[var(--gb-border)] bg-[var(--gb-bg)]/70 p-3">
           <h3 className="mb-1.5 flex items-center gap-1.5 font-semibold text-xs text-[var(--gb-teal)]">
             <Target className="h-3.5 w-3.5 shrink-0" />
-            <span>なぜこのコミットが必要か</span>
+            <span>{isPrUnit ? "なぜこの PR が必要か" : "なぜこのコミットが必要か"}</span>
           </h3>
           <p className="leading-relaxed text-xs text-[var(--gb-fg)]">
             {walkthrough.why_this_commit}
@@ -250,7 +266,7 @@ export function CommitOverviewGuidePanel({
         <div className="rounded-lg border border-[var(--gb-border)] bg-[var(--gb-bg)]/70 p-3">
           <h3 className="mb-1.5 flex items-center gap-1.5 font-semibold text-xs text-sky-300">
             <Layers className="h-3.5 w-3.5 shrink-0" />
-            <span>このコミットで変えたこと</span>
+            <span>{isPrUnit ? "この PR で変えたこと" : "このコミットで変えたこと"}</span>
           </h3>
           <p className="leading-relaxed text-xs text-[var(--gb-fg)]">{walkthrough.what_changed}</p>
         </div>
@@ -266,10 +282,12 @@ export function CommitOverviewGuidePanel({
         </div>
       </div>
 
-      {/* Recommended File Order Within Commit */}
+      {/* Recommended File Order Within Commit / PR */}
       <div className="space-y-2">
         <h3 className="font-semibold text-xs text-[var(--gb-fg)]">
-          このコミット内で追うファイル順序（チェックを外してスキップ可能）
+          {isPrUnit
+            ? "この PR 内で追うファイル順序（チェックを外してスキップ可能）"
+            : "このコミット内で追うファイル順序（チェックを外してスキップ可能）"}
         </h3>
 
         <RecommendedFileOrderList
@@ -290,7 +308,7 @@ export function CommitOverviewGuidePanel({
           className="inline-flex items-center gap-1.5 rounded-md border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-3 py-1.5 text-xs text-[var(--gb-muted)] transition-colors hover:border-[var(--gb-primary)] hover:text-[var(--gb-fg)]"
         >
           <SkipForward className="h-3.5 w-3.5" />
-          <span>このコミットをスキップ</span>
+          <span>{isPrUnit ? "この PR をスキップ" : "このコミットをスキップ"}</span>
         </button>
 
         <button
@@ -300,7 +318,11 @@ export function CommitOverviewGuidePanel({
           className="ml-auto inline-flex items-center gap-1.5 rounded-md bg-[var(--gb-primary)] px-4 py-1.5 font-medium text-xs text-white transition-opacity hover:opacity-90"
         >
           <Check className="h-3.5 w-3.5" />
-          <span>このコミットの概要を確認して 1つ目のファイルへ</span>
+          <span>
+            {isPrUnit
+              ? "この PR の概要を確認して 1つ目のファイルへ"
+              : "このコミットの概要を確認して 1つ目のファイルへ"}
+          </span>
           <ArrowRight className="h-3.5 w-3.5" />
         </button>
       </div>

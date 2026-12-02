@@ -20,6 +20,7 @@ import { BriefMePopover } from "./BriefMePopover";
 import {
   applyCommitWalkthroughResult,
   applyFileWalkthroughResult,
+  BRIEFING_SCENARIO_LABELS,
   buildFixInstruction,
   buildGhInlineCommentBody,
   buildLgtmReviewRequest,
@@ -31,10 +32,12 @@ import {
   buildTourTrailSteps,
   canDiscardEmptyInlineDraft,
   canUseByCommitGranularity,
+  canUseUnitGranularity,
   confirmCurrentHunkAndAdvance,
   createInitialTourState,
   DEFAULT_BRIEFING_GRANULARITY,
   DEFAULT_BRIEFING_MODE,
+  DEFAULT_BRIEFING_SCENARIO,
   DEFAULT_BRIEFING_SCOPE,
   filterOpenPullRequests,
   findFirstActiveCommitOid,
@@ -47,6 +50,7 @@ import {
   formatGhSuggestionBlock,
   formatReviewedCommitsForRequest,
   formatReviewThreadQuote,
+  formatTourUnitTitle,
   getAlternativeProviders,
   getAuthStatusMeta,
   hasInlineCardDraftContent,
@@ -64,9 +68,11 @@ import {
   isPrClosedOrMergedResult,
   isSafeExternalUrl,
   isSuggestionSupportedOnSide,
+  isUnitGranularity,
   markCurrentTourStepReviewed,
   NO_REPO_BRIEFING_NOTICE,
   navigateTourStep,
+  OVERVIEW_CHANGE_CATEGORY_META,
   resolveInlineDraftTextForParent,
   resolveModelId,
   resolveModelLabel,
@@ -1619,7 +1625,7 @@ describe("Commit-by-commit Review Mode (Frontend Briefing)", () => {
     });
   });
 
-  it("renders BriefMePopover granularity options and disables by_commit for working_tree without PR", () => {
+  it("renders BriefMePopover granularity options and disables by_commit/by_pull_request for working_tree without PR", () => {
     const workingTreeHtml = renderToStaticMarkup(
       createElement(BriefMePopover, {
         isOpen: true,
@@ -1637,15 +1643,18 @@ describe("Commit-by-commit Review Mode (Frontend Briefing)", () => {
 
     expect(workingTreeHtml).toContain("進め方の粒度");
     expect(workingTreeHtml).toContain('data-testid="brief-me-granularity-by_file"');
+    expect(workingTreeHtml).toContain('data-testid="brief-me-granularity-by_pull_request"');
     expect(workingTreeHtml).toContain('data-testid="brief-me-granularity-by_commit"');
+    expect(workingTreeHtml).toContain("ファイル単位で追う（全体まとめ・変更ファイル順）");
     expect(workingTreeHtml).toContain(
-      "ファイル単位で追う（PR全体のあと、全変更ファイルを順番に確認）",
+      "PR単位で順番を決めて追う（マージPR／スカッシュPR自動判別・なければコミット単位）",
     );
-    expect(workingTreeHtml).toContain(
-      "コミット単位で順番を決めて細かく追う（PR全体のあと、各コミットごとに説明とファイル順番を作成）",
-    );
+    expect(workingTreeHtml).toContain("コミット単位で順番を決めて細かく追う");
     expect(workingTreeHtml).toContain('data-testid="brief-me-by-commit-note"');
     expect(workingTreeHtml).toContain("PR またはブランチ範囲／コミット選択時に利用できます");
+    expect(workingTreeHtml).toMatch(
+      /<button[^>]*disabled=""[^>]*data-testid="brief-me-granularity-by_pull_request"/,
+    );
     expect(workingTreeHtml).toMatch(
       /<button[^>]*disabled=""[^>]*data-testid="brief-me-granularity-by_commit"/,
     );
@@ -1681,20 +1690,34 @@ describe("Commit-by-commit Review Mode (Frontend Briefing)", () => {
         isOpen: true,
         onClose: vi.fn(),
         repoPath: "/repo/gitbrief",
-        target: { kind: "range", base_oid: "main", head_oid: "HEAD" },
+        target: { kind: "range", base_oid: "v0.1.0", head_oid: "v0.2.0" },
         provider: "agy",
         modelId: "gemini-2.5-pro",
         effort: "high",
         ghItems: SAMPLE_GH_ITEMS,
         selectedGhItem: null,
-        granularity: "by_commit",
+        granularity: "by_pull_request",
+        scenario: "release_notes",
+        rangeLabel: "v0.1.0 .. v0.2.0",
         onStartWalkthrough: vi.fn(),
       }),
     );
 
     expect(rangeTargetHtml).not.toContain('data-testid="brief-me-by-commit-note"');
     expect(rangeTargetHtml).not.toMatch(
-      /<button[^>]*disabled=""[^>]*data-testid="brief-me-granularity-by_commit"/,
+      /<button[^>]*disabled=""[^>]*data-testid="brief-me-granularity-by_pull_request"/,
+    );
+    expect(rangeTargetHtml).toMatch(
+      /<button[^>]*aria-pressed="true"[^>]*data-testid="brief-me-granularity-by_pull_request"/,
+    );
+    expect(rangeTargetHtml).toContain('data-testid="brief-me-scenario-section"');
+    expect(rangeTargetHtml).toContain('data-testid="brief-me-range-label"');
+    expect(rangeTargetHtml).toContain("v0.1.0 .. v0.2.0");
+    expect(rangeTargetHtml).toContain("通常レビュー");
+    expect(rangeTargetHtml).toContain("範囲キャッチアップ");
+    expect(rangeTargetHtml).toContain("リリース差分要約");
+    expect(rangeTargetHtml).toMatch(
+      /<button[^>]*aria-pressed="true"[^>]*data-testid="brief-me-scenario-release_notes"/,
     );
     assertCleanReviewUi(rangeTargetHtml);
   });
@@ -1859,5 +1882,265 @@ describe("Commit-by-commit Review Mode (Frontend Briefing)", () => {
     expect(generatedHtml).toContain('data-testid="commit-start-files-btn"');
     expect(generatedHtml).toContain("このコミットの概要を確認して 1つ目のファイルへ");
     assertCleanReviewUi(generatedHtml);
+  });
+
+  it("supports by_pull_request tour state transitions, scenario highlights, granularity note, and PR-unit walkthrough UI", () => {
+    expect(DEFAULT_BRIEFING_SCENARIO).toBe("pr_review");
+    expect(BRIEFING_SCENARIO_LABELS).toEqual({
+      pr_review: "通常レビュー",
+      catch_up_range: "範囲キャッチアップ",
+      release_notes: "リリース差分要約",
+    });
+    expect(OVERVIEW_CHANGE_CATEGORY_META.new_feature.label).toBe("新機能");
+    expect(OVERVIEW_CHANGE_CATEGORY_META.bug_fix.label).toBe("不具合修正");
+    expect(OVERVIEW_CHANGE_CATEGORY_META.improvement.label).toBe("改善");
+    expect(OVERVIEW_CHANGE_CATEGORY_META.breaking_or_note.label).toBe("注意点・影響");
+    expect(isUnitGranularity("by_pull_request")).toBe(true);
+    expect(isUnitGranularity("by_commit")).toBe(true);
+    expect(isUnitGranularity("by_file")).toBe(false);
+    expect(canUseUnitGranularity({ kind: "working_tree" }, null, "by_pull_request")).toBe(false);
+    expect(canUseUnitGranularity({ kind: "working_tree" }, null, "by_file")).toBe(true);
+    expect(
+      canUseUnitGranularity(
+        { kind: "range", base_oid: "v0.1.0", head_oid: "v0.2.0" },
+        null,
+        "by_pull_request",
+      ),
+    ).toBe(true);
+
+    const prRangeOverview: PrOverviewBriefing_Serialize = {
+      title: "v0.1.0 .. v0.2.0 キャッチアップ要約",
+      source_label: "v0.1.0 .. v0.2.0",
+      scope_badge: "PR単位（2件のマージ・スカッシュPR）",
+      who_and_problem: "数日間の更新を一括でキャッチアップしたい利用者に変化を要約します。",
+      overall_approach: "マージ済みPRのまとまり単位で主要機能と注意点を順番に確認します。",
+      granularity: "by_pull_request",
+      scenario: "catch_up_range",
+      granularity_note: "スカッシュマージを含む履歴から PR ごとの変更単位を構成しました。",
+      highlights: [
+        {
+          category: "new_feature",
+          title: "範囲キャッチアップモード",
+          detail: "2点間範囲から主要PRとハイライトを自動整理します。",
+          related_ref: "PR #42",
+        },
+        {
+          category: "bug_fix",
+          title: "密グラフのラベル重なり解消",
+          detail: "長大ブランチ名の省略表示を追加しました。",
+          related_ref: "PR #43",
+        },
+        {
+          category: "breaking_or_note",
+          title: "最小OS設定の更新",
+          detail: "ビルド時の最小ターゲット指定を確認してください。",
+          related_ref: null,
+        },
+      ],
+      file_order: [],
+      commit_order: [
+        {
+          step_index: 1,
+          oid: "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111",
+          short_oid: "PR #42",
+          message_subject: "待機フリーズ解消と段階的レビュー導線",
+          priority: "must_review",
+          reason: "音声認識とブリーフィング導線の主要変更が含まれます。",
+          default_skip: false,
+          changed_files_count: 4,
+          additions: 120,
+          deletions: 25,
+          pr_number: 42,
+          unit_target: {
+            kind: "range",
+            base_oid: "0000111100001111000011110000111100001111",
+            head_oid: "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111",
+          },
+        },
+        {
+          step_index: 2,
+          oid: "bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222",
+          short_oid: "PR #43",
+          message_subject: "グラフ重なり修正 (#43)",
+          priority: "related",
+          reason: "レイアウト計算の修正をまとめたスカッシュPRです。",
+          default_skip: false,
+          changed_files_count: 2,
+          additions: 34,
+          deletions: 8,
+          pr_number: 43,
+          unit_target: {
+            kind: "commit",
+            oid: "bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222",
+          },
+        },
+      ],
+      provider: "agy",
+      model_id: "gemini-2.5-pro",
+      effort: "high",
+      session_id: "sess-pr-unit-1",
+    };
+
+    const pr1Oid = prRangeOverview.commit_order[0].oid;
+    const pr2Oid = prRangeOverview.commit_order[1].oid;
+    expect(formatTourUnitTitle(prRangeOverview.commit_order[0])).toBe("PR #42");
+
+    let prTour = createInitialTourState({ overview: prRangeOverview });
+    expect(prTour.granularity).toBe("by_pull_request");
+    expect(prTour.activeStep).toEqual({ kind: "overview" });
+
+    prTour = confirmCurrentHunkAndAdvance(prTour);
+    expect(prTour.activeStep).toEqual({ kind: "commit_overview", commitOid: pr1Oid });
+
+    const prTrail = buildTourTrailSteps(prTour);
+    expect(prTrail[1].title).toBe("PR #42");
+    expect(prTrail[1].prNumber).toBe(42);
+    expect(prTrail[1].unitTarget).toEqual(prRangeOverview.commit_order[0].unit_target);
+    expect(prTrail[2].title).toBe("PR #43");
+
+    const prWalkthrough: CommitWalkthroughBriefing_Serialize = {
+      ...SAMPLE_COMMIT_WALKTHROUGH_1,
+      commit_oid: pr1Oid,
+      short_oid: "PR #42",
+      message_subject: "待機フリーズ解消と段階的レビュー導線",
+      file_order: [
+        {
+          step_index: 1,
+          file_path: "src/features/briefing/briefingModel.ts",
+          priority: "must_review",
+          reason: "PR単位状態遷移の中心です。",
+          default_skip: false,
+          additions: 40,
+          deletions: 5,
+        },
+      ],
+    };
+
+    prTour = applyCommitWalkthroughResult(prTour, pr1Oid, prWalkthrough);
+    expect(buildTourStepsByPath(prTour)["src/features/briefing/briefingModel.ts"]?.stepIndex).toBe(
+      1,
+    );
+    prTour = confirmCurrentHunkAndAdvance(prTour);
+    expect(prTour.activeStep).toEqual({
+      kind: "file",
+      filePath: "src/features/briefing/briefingModel.ts",
+      commitOid: pr1Oid,
+      activeHunkIndex: 1,
+    });
+    prTour = confirmCurrentHunkAndAdvance(prTour);
+    expect(prTour.commitsByOid[pr1Oid].reviewed).toBe(true);
+    expect(prTour.activeStep).toEqual({ kind: "commit_overview", commitOid: pr2Oid });
+
+    // Catch-up PrOverviewGuidePanel rendering (highlights, granularity_note, by_pull_request)
+    const catchUpOverviewHtml = renderToStaticMarkup(
+      createElement(PrOverviewGuidePanel, {
+        overview: prRangeOverview,
+        onToggleSkipFile: vi.fn(),
+        onToggleSkipCommit: vi.fn(),
+        onSelectCommit: vi.fn(),
+        onConfirmOverviewAndStart: vi.fn(),
+      }),
+    );
+
+    expect(catchUpOverviewHtml).toContain('data-testid="pr-overview-scenario-badge"');
+    expect(catchUpOverviewHtml).toContain("範囲キャッチアップ");
+    expect(catchUpOverviewHtml).toContain('data-testid="pr-overview-granularity-note"');
+    expect(catchUpOverviewHtml).toContain(
+      "スカッシュマージを含む履歴から PR ごとの変更単位を構成しました。",
+    );
+    expect(catchUpOverviewHtml).toContain("この期間で進んだこと（キャッチアップ要約）");
+    expect(catchUpOverviewHtml).toContain("全体的な変化の傾向と確認ポイント");
+    expect(catchUpOverviewHtml).toContain('data-testid="pr-overview-highlights"');
+    expect(catchUpOverviewHtml).toContain("新機能");
+    expect(catchUpOverviewHtml).toContain("不具合修正");
+    expect(catchUpOverviewHtml).toContain("注意点・影響");
+    expect(catchUpOverviewHtml).toContain("範囲キャッチアップモード");
+    expect(catchUpOverviewHtml).toContain(
+      "AIが提案する追うべき PR 順序（チェックを外してスキップ可能）",
+    );
+    expect(catchUpOverviewHtml).toContain("1. PR #42 待機フリーズ解消と段階的レビュー導線");
+    expect(catchUpOverviewHtml).toContain("全体を確認して 1つ目の PR へ");
+    assertCleanReviewUi(catchUpOverviewHtml);
+
+    // Release notes scenario headings
+    const releaseNotesHtml = renderToStaticMarkup(
+      createElement(PrOverviewGuidePanel, {
+        overview: {
+          ...prRangeOverview,
+          scenario: "release_notes",
+          granularity: "by_commit",
+          granularity_note:
+            "この範囲には PR 単位の統合履歴が見つからなかったため、コミット単位で追う形式へ切り替えました（スカッシュ／直接コミット中心）。",
+        },
+        onToggleSkipFile: vi.fn(),
+        onToggleSkipCommit: vi.fn(),
+        onConfirmOverviewAndStart: vi.fn(),
+      }),
+    );
+    expect(releaseNotesHtml).toContain("リリース差分要約");
+    expect(releaseNotesHtml).toContain("前回リリースからの主な変更点");
+    expect(releaseNotesHtml).toContain("リリース全体の方針・アップグレード時の注意点");
+    expect(releaseNotesHtml).toContain(
+      "AIが提案する追うべきコミット順序（チェックを外してスキップ可能）",
+    );
+    assertCleanReviewUi(releaseNotesHtml);
+
+    // PR-unit CommitOverviewGuidePanel (prompt & generated) and GuidedTourBar
+    const prPromptHtml = renderToStaticMarkup(
+      createElement(CommitOverviewGuidePanel, {
+        commitStep: prRangeOverview.commit_order[0],
+        walkthrough: null,
+        reviewedCommitsCount: 1,
+        onGenerate: vi.fn(),
+        onSkipCommit: vi.fn(),
+        onToggleSkipFile: vi.fn(),
+        onConfirmCommitAndStart: vi.fn(),
+      }),
+    );
+    expect(prPromptHtml).toContain("PR #42");
+    expect(prPromptHtml).toContain("確認済み PR（1件）");
+    expect(prPromptHtml).toContain("この PR の説明と追う順番を生成する");
+    expect(prPromptHtml).toContain("説明なしでこの PR をスキップ");
+    assertCleanReviewUi(prPromptHtml);
+
+    const prGeneratedHtml = renderToStaticMarkup(
+      createElement(CommitOverviewGuidePanel, {
+        commitStep: prRangeOverview.commit_order[0],
+        walkthrough: prWalkthrough,
+        onGenerate: vi.fn(),
+        onSkipCommit: vi.fn(),
+        onToggleSkipFile: vi.fn(),
+        onConfirmCommitAndStart: vi.fn(),
+      }),
+    );
+    expect(prGeneratedHtml).toContain("なぜこの PR が必要か");
+    expect(prGeneratedHtml).toContain("この PR で変えたこと");
+    expect(prGeneratedHtml).toContain(
+      "この PR 内で追うファイル順序（チェックを外してスキップ可能）",
+    );
+    expect(prGeneratedHtml).toContain("この PR をスキップ");
+    expect(prGeneratedHtml).toContain("この PR の概要を確認して 1つ目のファイルへ");
+    assertCleanReviewUi(prGeneratedHtml);
+
+    const atPr1State = confirmCurrentHunkAndAdvance(
+      createInitialTourState({ overview: prRangeOverview }),
+    );
+    const prBarHtml = renderToStaticMarkup(
+      createElement(GuidedTourBar, {
+        steps: buildTourTrailSteps(atPr1State),
+        activeStep: atPr1State.activeStep,
+        onSelectStep: vi.fn(),
+        onMarkReviewed: vi.fn(),
+        onSkipCurrentCommit: vi.fn(),
+        onPrev: vi.fn(),
+        onNext: vi.fn(),
+        onClose: vi.fn(),
+      }),
+    );
+    expect(prBarHtml).toContain("Step 2 / 3 · PR #42");
+    expect(prBarHtml).toContain("2. PR #42");
+    expect(prBarHtml).toContain("この PR をスキップ");
+    expect(prBarHtml).toContain("この PR を確認済みにする");
+    assertCleanReviewUi(prBarHtml);
   });
 });
