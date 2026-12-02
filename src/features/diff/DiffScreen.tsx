@@ -382,7 +382,11 @@ export function DiffScreen({
           scrollContainerRef.current.scrollTop = 0;
         }
         if (effectiveSelection.kind === "all") {
-          setCatalogFiles(result.files);
+          setCatalogFiles((prev) =>
+            prev.length > result.files.length
+              ? mergeLoadedFilesIntoCatalog(prev, result.files)
+              : result.files,
+          );
         } else {
           setCatalogFiles((prev) => mergeLoadedFilesIntoCatalog(prev, result.files));
         }
@@ -973,7 +977,7 @@ export function DiffScreen({
               >
                 <div
                   style={{
-                    height: `${virtualizer.getTotalSize()}px`,
+                    height: `${virtualizer.getTotalSize() + 96}px`,
                     position: "relative",
                     width: "100%",
                   }}

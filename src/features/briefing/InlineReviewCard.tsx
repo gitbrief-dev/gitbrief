@@ -100,7 +100,7 @@ export function InlineReviewCard({
   const [localMessages, setLocalMessages] = useState<InlineReviewMessage[]>([]);
   const [localSessionId, setLocalSessionId] = useState<string | null>(sessionId);
   const [localDismissed, setLocalDismissed] = useState(false);
-  const cardRef = useRef<HTMLDivElement>(null);
+  const cardRef = useRef<HTMLElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
   const effectiveModelId = modelId?.trim() || "default";
@@ -274,8 +274,9 @@ export function InlineReviewCard({
 
   if (collapsed) {
     return (
-      <div
+      <section
         ref={cardRef}
+        aria-label={`${sourceLabel} · ${lineRange}`}
         data-testid="inline-review-card-collapsed"
         className="mx-3 my-1.5 flex items-center justify-between gap-3 rounded-lg border border-[var(--gb-primary)]/50 bg-[var(--gb-surface)]/95 px-3 py-1.5 text-xs shadow-sm"
       >
@@ -309,15 +310,24 @@ export function InlineReviewCard({
             <X className="h-3.5 w-3.5" />
           </button>
         </div>
-      </div>
+      </section>
     );
   }
 
   return (
-    <div
+    <section
       ref={cardRef}
+      aria-label={`${sourceLabel} · ${lineRange}`}
+      tabIndex={-1}
+      onKeyDown={(e) => {
+        if (isOverlayDismissKey(e.key)) {
+          e.preventDefault();
+          e.stopPropagation();
+          handleClose();
+        }
+      }}
       data-testid="inline-review-card"
-      className="mx-3 my-2 rounded-xl border border-[var(--gb-primary)]/75 bg-[var(--gb-surface)] px-4 py-3 text-xs shadow-lg"
+      className="mx-3 my-2 rounded-xl border border-[var(--gb-primary)]/75 bg-[var(--gb-surface)] px-4 py-3 text-xs shadow-lg outline-none"
     >
       {/* Card Header */}
       <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
@@ -503,6 +513,6 @@ export function InlineReviewCard({
           <span>Ask</span>
         </button>
       </form>
-    </div>
+    </section>
   );
 }

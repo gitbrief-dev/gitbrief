@@ -261,7 +261,7 @@ export function HorizontalGraphView({
         >
           <div
             style={{ width: STICKY_LANE_COL_WIDTH }}
-            className="sticky left-0 z-50 flex shrink-0 items-center border-r border-[var(--gb-border)]/60 bg-[var(--gb-surface)]/95 px-3 font-mono text-[10.5px] font-semibold tracking-wider text-[var(--gb-muted)]"
+            className="sticky left-0 z-50 flex shrink-0 items-center border-r border-[var(--gb-border)]/60 bg-[var(--gb-surface)] px-3 font-mono text-[10.5px] font-semibold tracking-wider text-[var(--gb-muted)]"
           >
             BRANCH LANES
           </div>
@@ -287,7 +287,7 @@ export function HorizontalGraphView({
               width: STICKY_LANE_COL_WIDTH,
               height: layout.canvasHeight,
             }}
-            className="sticky left-0 z-30 shrink-0 border-r border-[var(--gb-border)]/60 bg-[var(--gb-bg)]/95 backdrop-blur-sm"
+            className="sticky left-0 z-30 shrink-0 border-r border-[var(--gb-border)]/60 bg-[var(--gb-bg)]"
           >
             {layout.lanes.map((laneHeader) => {
               const isLaneActive = activeLane === laneHeader.lane;

@@ -722,6 +722,7 @@ export function App() {
           );
           if (tourRunIdRef.current !== runId) return;
           effectiveTarget = resolvedTarget;
+          setControlledDiffSelection(undefined);
           setDiffTarget(resolvedTarget);
         } catch {
           // Preserve active target if remote PR ref resolution fails.
@@ -755,7 +756,7 @@ export function App() {
         syncDiffToTourStep(initialTour);
 
         const firstFile = findFirstActiveFilePath(initialTour);
-        if (!params.scope.include_pr_overview && firstFile) {
+        if (firstFile) {
           setControlledDiffSelection({ kind: "file", filePath: firstFile });
         }
 
@@ -1027,6 +1028,7 @@ export function App() {
                 })
               }
               onFixApplied={() => {
+                setControlledDiffSelection(undefined);
                 setDiffTarget({ kind: "working_tree" });
                 setDiffRefreshKey((k) => k + 1);
               }}
