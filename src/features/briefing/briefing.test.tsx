@@ -84,6 +84,8 @@ const SAMPLE_GH_ITEMS: GhContextItem[] = [
     kind: "pull_request",
     title: "Full Module Diff & Voice Review",
     head_ref: "feat/full-module-diff",
+    base_ref: "main",
+    url: "https://github.com/gitbrief-dev/gitbrief/pull/42",
     state: "OPEN",
   },
   {
@@ -91,6 +93,8 @@ const SAMPLE_GH_ITEMS: GhContextItem[] = [
     kind: "issue",
     title: "Graph horizontal lane switching",
     head_ref: null,
+    base_ref: null,
+    url: "https://github.com/gitbrief-dev/gitbrief/issues/18",
     state: "OPEN",
   },
 ];

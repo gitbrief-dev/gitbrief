@@ -22,6 +22,17 @@ use self::prompt::{
     parse_review_briefing_response, parse_voice_review_reply, voice_review_json_schema,
 };
 
+/// Phase 3: resolve a PR number to a concrete `DiffTarget` via local refs or `gh` CLI.
+#[tauri::command]
+#[specta::specta]
+#[tracing::instrument(skip_all, fields(pr_number = pr_number))]
+pub fn resolve_pr_diff_target(repo_path: String, pr_number: u32) -> Result<DiffTarget, AppError> {
+    let _ = (repo_path, pr_number);
+    Err(AppError::GitError(
+        "resolve_pr_diff_target not implemented yet".to_string(),
+    ))
+}
+
 /// Phase 2 (Worker F): fetch open PRs and Issues from `gh` CLI for the given repository.
 #[tauri::command]
 #[specta::specta]

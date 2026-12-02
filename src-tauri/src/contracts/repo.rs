@@ -99,3 +99,42 @@ pub struct RangeDetail {
     pub deletions: u32,
     pub changed_files_count: u32,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct CloneRequest {
+    pub url: String,
+    pub destination_dir: String,
+    pub folder_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct WorkingTreeFile {
+    pub path: String,
+    pub old_path: Option<String>,
+    pub status: FileChangeStatus,
+    pub staged: bool,
+    pub unstaged: bool,
+    pub untracked: bool,
+    pub is_binary: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct WorkingTreeStatus {
+    pub repo_path: String,
+    pub head_branch: Option<String>,
+    pub ahead: u32,
+    pub behind: u32,
+    pub remote_name: Option<String>,
+    pub remote_url: Option<String>,
+    pub files: Vec<WorkingTreeFile>,
+    pub staged_count: u32,
+    pub unstaged_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct GitSyncResult {
+    pub action: String,
+    pub summary: String,
+    pub ahead: u32,
+    pub behind: u32,
+}

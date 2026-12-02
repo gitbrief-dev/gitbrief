@@ -180,6 +180,8 @@ pub(crate) fn parse_gh_pr_list(json: &str) -> Result<Vec<GhContextItem>, AppErro
             kind: GhItemKind::PullRequest,
             title: item.title,
             head_ref: item.head_ref_name.filter(|s| !s.trim().is_empty()),
+            base_ref: None,
+            url: None,
             state: item.state,
         })
         .collect())
@@ -195,6 +197,8 @@ pub(crate) fn parse_gh_issue_list(json: &str) -> Result<Vec<GhContextItem>, AppE
             kind: GhItemKind::Issue,
             title: item.title,
             head_ref: None,
+            base_ref: None,
+            url: None,
             state: item.state,
         })
         .collect())

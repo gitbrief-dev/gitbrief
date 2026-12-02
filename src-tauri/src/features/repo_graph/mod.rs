@@ -9,7 +9,10 @@ use std::path::{Path, PathBuf};
 
 use git2::{Repository, StatusOptions};
 
-use crate::contracts::{AppError, CommitDetail, GraphSnapshot, RangeDetail, RepoSummary};
+use crate::contracts::{
+    AppError, CloneRequest, CommitDetail, CommitNode, GitSyncResult, GraphSnapshot, RangeDetail,
+    RepoSummary, WorkingTreeStatus,
+};
 use crate::features::repo_graph::dag::{assign_lanes, build_commit_node, walk_dag_commits};
 use crate::features::repo_graph::refs::{bind_ref_lanes, collect_refs, collect_refs_for_oid};
 use crate::features::repo_graph::stats::{
@@ -219,4 +222,181 @@ fn check_is_dirty(repo: &Repository) -> Result<bool, AppError> {
         .statuses(Some(&mut opts))
         .map_err(|err| AppError::GitError(err.to_string()))?;
     Ok(!statuses.is_empty())
+}
+
+fn unimplemented_git_op<T>(name: &str) -> Result<T, AppError> {
+    Err(AppError::GitError(format!("{name} not implemented yet")))
+}
+
+#[tauri::command]
+#[specta::specta]
+#[tracing::instrument(skip_all)]
+pub fn clone_repository(request: CloneRequest) -> Result<RepoSummary, AppError> {
+    let _ = request;
+    unimplemented_git_op("clone_repository")
+}
+
+#[tauri::command]
+#[specta::specta]
+#[tracing::instrument(skip_all)]
+pub fn get_working_tree_status(repo_path: String) -> Result<WorkingTreeStatus, AppError> {
+    let _ = repo_path;
+    unimplemented_git_op("get_working_tree_status")
+}
+
+#[tauri::command]
+#[specta::specta]
+#[tracing::instrument(skip_all)]
+pub fn stage_file(repo_path: String, path: String) -> Result<WorkingTreeStatus, AppError> {
+    let _ = (repo_path, path);
+    unimplemented_git_op("stage_file")
+}
+
+#[tauri::command]
+#[specta::specta]
+#[tracing::instrument(skip_all)]
+pub fn unstage_file(repo_path: String, path: String) -> Result<WorkingTreeStatus, AppError> {
+    let _ = (repo_path, path);
+    unimplemented_git_op("unstage_file")
+}
+
+#[tauri::command]
+#[specta::specta]
+#[tracing::instrument(skip_all)]
+pub fn stage_all(repo_path: String) -> Result<WorkingTreeStatus, AppError> {
+    let _ = repo_path;
+    unimplemented_git_op("stage_all")
+}
+
+#[tauri::command]
+#[specta::specta]
+#[tracing::instrument(skip_all)]
+pub fn unstage_all(repo_path: String) -> Result<WorkingTreeStatus, AppError> {
+    let _ = repo_path;
+    unimplemented_git_op("unstage_all")
+}
+
+#[tauri::command]
+#[specta::specta]
+#[tracing::instrument(skip_all)]
+pub fn discard_file_changes(
+    repo_path: String,
+    path: String,
+) -> Result<WorkingTreeStatus, AppError> {
+    let _ = (repo_path, path);
+    unimplemented_git_op("discard_file_changes")
+}
+
+#[tauri::command]
+#[specta::specta]
+#[tracing::instrument(skip_all)]
+pub fn create_commit(
+    repo_path: String,
+    message: String,
+    amend: bool,
+) -> Result<CommitNode, AppError> {
+    let _ = (repo_path, message, amend);
+    unimplemented_git_op("create_commit")
+}
+
+#[tauri::command]
+#[specta::specta]
+#[tracing::instrument(skip_all)]
+pub fn checkout_ref(repo_path: String, ref_name: String) -> Result<RepoSummary, AppError> {
+    let _ = (repo_path, ref_name);
+    unimplemented_git_op("checkout_ref")
+}
+
+#[tauri::command]
+#[specta::specta]
+#[tracing::instrument(skip_all)]
+pub fn create_branch(
+    repo_path: String,
+    branch_name: String,
+    start_point: Option<String>,
+    checkout: bool,
+) -> Result<RepoSummary, AppError> {
+    let _ = (repo_path, branch_name, start_point, checkout);
+    unimplemented_git_op("create_branch")
+}
+
+#[tauri::command]
+#[specta::specta]
+#[tracing::instrument(skip_all)]
+pub fn delete_branch(
+    repo_path: String,
+    branch_name: String,
+    force: bool,
+) -> Result<RepoSummary, AppError> {
+    let _ = (repo_path, branch_name, force);
+    unimplemented_git_op("delete_branch")
+}
+
+#[tauri::command]
+#[specta::specta]
+#[tracing::instrument(skip_all)]
+pub fn create_tag(
+    repo_path: String,
+    tag_name: String,
+    target_oid: Option<String>,
+    message: Option<String>,
+) -> Result<RepoSummary, AppError> {
+    let _ = (repo_path, tag_name, target_oid, message);
+    unimplemented_git_op("create_tag")
+}
+
+#[tauri::command]
+#[specta::specta]
+#[tracing::instrument(skip_all)]
+pub fn git_fetch(repo_path: String) -> Result<GitSyncResult, AppError> {
+    let _ = repo_path;
+    unimplemented_git_op("git_fetch")
+}
+
+#[tauri::command]
+#[specta::specta]
+#[tracing::instrument(skip_all)]
+pub fn git_pull(repo_path: String) -> Result<GitSyncResult, AppError> {
+    let _ = repo_path;
+    unimplemented_git_op("git_pull")
+}
+
+#[tauri::command]
+#[specta::specta]
+#[tracing::instrument(skip_all)]
+pub fn git_push(repo_path: String) -> Result<GitSyncResult, AppError> {
+    let _ = repo_path;
+    unimplemented_git_op("git_push")
+}
+
+#[tauri::command]
+#[specta::specta]
+#[tracing::instrument(skip_all)]
+pub fn stash_save(
+    repo_path: String,
+    message: Option<String>,
+    include_untracked: bool,
+) -> Result<WorkingTreeStatus, AppError> {
+    let _ = (repo_path, message, include_untracked);
+    unimplemented_git_op("stash_save")
+}
+
+#[tauri::command]
+#[specta::specta]
+#[tracing::instrument(skip_all)]
+pub fn stash_apply(
+    repo_path: String,
+    stash_index: u32,
+    pop: bool,
+) -> Result<WorkingTreeStatus, AppError> {
+    let _ = (repo_path, stash_index, pop);
+    unimplemented_git_op("stash_apply")
+}
+
+#[tauri::command]
+#[specta::specta]
+#[tracing::instrument(skip_all)]
+pub fn stash_drop(repo_path: String, stash_index: u32) -> Result<RepoSummary, AppError> {
+    let _ = (repo_path, stash_index);
+    unimplemented_git_op("stash_drop")
 }
