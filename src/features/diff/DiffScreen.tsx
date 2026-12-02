@@ -23,6 +23,7 @@ import {
   useState,
 } from "react";
 import {
+  type AiProviderKind,
   type CodeAnchor,
   commands,
   type DiffTarget,
@@ -88,6 +89,10 @@ export interface DiffScreenProps {
   renderInlineSlot?: (filePath: string, row: SplitDiffRow) => ReactNode;
   refreshKey?: number;
   initialWrapLines?: boolean;
+  initialWorkingTreeOpen?: boolean;
+  provider?: AiProviderKind;
+  modelId?: string;
+  availableModelIds?: readonly string[];
   onStartInlineThread?: (anchor: CodeAnchor, side?: DiffSelectionSide) => void;
   workingTreeStatus?: WorkingTreeStatus | null;
   onStageFile?: (path: string) => void | Promise<void>;
@@ -166,6 +171,10 @@ export function DiffScreen({
   renderInlineSlot,
   refreshKey = 0,
   initialWrapLines = false,
+  initialWorkingTreeOpen = false,
+  provider = "agy",
+  modelId = "",
+  availableModelIds = [],
   onStartInlineThread,
   workingTreeStatus,
   onStageFile,
@@ -192,7 +201,7 @@ export function DiffScreen({
   const [ignoreWhitespace, setIgnoreWhitespace] = useState(false);
   const [hunkOnly, setHunkOnly] = useState(false);
   const [wrapLines, setWrapLines] = useState(initialWrapLines);
-  const [workingTreeOpen, setWorkingTreeOpen] = useState(true);
+  const [workingTreeOpen, setWorkingTreeOpen] = useState(initialWorkingTreeOpen);
   const [expandedHunkIds, setExpandedHunkIds] = useState<ReadonlySet<string>>(() => new Set());
   const [internalAnchor, setInternalAnchor] = useState<CodeAnchor | null>(null);
   const [internalAnchorSide, setInternalAnchorSide] = useState<{
@@ -1089,23 +1098,6 @@ export function DiffScreen({
           </div>
         )}
 
-        {/* Optional Working Tree Staging & Commit Panel */}
-        {workingTreeStatus && workingTreeOpen && (
-          <WorkingTreePanel
-            status={workingTreeStatus}
-            activeFilePath={activeFilePath}
-            onToggleCollapse={() => setWorkingTreeOpen(false)}
-            onJumpToFile={handleJumpToFile}
-            onStageFile={onStageFile}
-            onUnstageFile={onUnstageFile}
-            onStageAll={onStageAll}
-            onUnstageAll={onUnstageAll}
-            onDiscardFile={onDiscardFile}
-            onCommit={onCommit}
-            onStashSave={onStashSave}
-          />
-        )}
-
         {/* Top Banner Slot (PR Overview Guide / On-Demand Prompt / File Walkthrough Header) */}
         {topBannerSlot && (
           <div
@@ -1248,6 +1240,33 @@ export function DiffScreen({
           </div>
         )}
       </section>
+
+      {workingTreeStatus && workingTreeOpen && (
+        <aside
+          data-testid="working-tree-right-sidebar"
+          aria-label="Working Tree 右サイドバー"
+          className="h-full min-h-0 w-80 max-w-[38vw] shrink-0 overflow-hidden"
+        >
+          <WorkingTreePanel
+            variant="sidebar"
+            status={workingTreeStatus}
+            activeFilePath={activeFilePath}
+            repoPath={repo?.path ?? null}
+            provider={provider}
+            modelId={modelId}
+            availableModelIds={availableModelIds}
+            onClose={() => setWorkingTreeOpen(false)}
+            onJumpToFile={handleJumpToFile}
+            onStageFile={onStageFile}
+            onUnstageFile={onUnstageFile}
+            onStageAll={onStageAll}
+            onUnstageAll={onUnstageAll}
+            onDiscardFile={onDiscardFile}
+            onCommit={onCommit}
+            onStashSave={onStashSave}
+          />
+        </aside>
+      )}
     </div>
   );
 }

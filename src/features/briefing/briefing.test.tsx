@@ -738,6 +738,8 @@ describe("InlineReviewCard rendering & close controls", () => {
     expect(expandedHtml).toContain("Codex");
     expect(expandedHtml).toContain("Explain More");
     expect(expandedHtml).toContain("Collapse");
+    expect(expandedHtml).toContain('data-testid="voice-dictate-btn"');
+    expect(expandedHtml).toContain('aria-label="音声"');
     assertCleanReviewUi(expandedHtml);
 
     const collapsedHtml = renderToStaticMarkup(
@@ -928,6 +930,9 @@ describe("InlineReviewCard rendering & close controls", () => {
     expect(ghRightHtml).toContain('data-testid="inline-gh-result"');
     expect(ghRightHtml).toContain('data-testid="inline-gh-result-link"');
     expect(ghRightHtml).toContain("GitHub で開く");
+    expect(ghRightHtml).toContain('data-testid="voice-dictate-btn"');
+    expect(ghRightHtml).toContain('aria-label="音声でコメント"');
+    expect(ghRightHtml).toContain("音声でコメント");
     assertCleanReviewUi(ghRightHtml);
 
     const ghLeftHtml = renderToStaticMarkup(

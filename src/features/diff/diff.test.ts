@@ -728,8 +728,33 @@ describe("WorkingTree model & WorkingTreePanel rendering", () => {
     );
     expect(diffWithWtHtml).toContain('data-testid="working-tree-toggle"');
     expect(diffWithWtHtml).toContain("Changes (3)");
-    expect(diffWithWtHtml).toContain('data-testid="working-tree-panel"');
-    expect(diffWithWtHtml).toContain("src/features/diff/WorkingTreePanel.tsx");
+    expect(diffWithWtHtml).toContain('aria-pressed="false"');
+    expect(diffWithWtHtml).not.toContain('data-testid="working-tree-panel"');
+
+    const diffWithOpenWtHtml = renderToStaticMarkup(
+      createElement(DiffScreen, {
+        repo: null,
+        layoutMode: "split",
+        sidebarOpen: false,
+        initialWorkingTreeOpen: true,
+        onToggleSidebar: vi.fn(),
+        onBackToGraph: vi.fn(),
+        workingTreeStatus: sampleStatus,
+        onStageFile: vi.fn(),
+        onUnstageFile: vi.fn(),
+        onStageAll: vi.fn(),
+        onUnstageAll: vi.fn(),
+        onDiscardFile: vi.fn(),
+        onCommit: vi.fn(),
+        onStashSave: vi.fn(),
+      }),
+    );
+    expect(diffWithOpenWtHtml).toContain('aria-pressed="true"');
+    expect(diffWithOpenWtHtml).toContain('data-testid="working-tree-right-sidebar"');
+    expect(diffWithOpenWtHtml).toContain('data-testid="working-tree-panel"');
+    expect(diffWithOpenWtHtml).toContain('data-variant="sidebar"');
+    expect(diffWithOpenWtHtml).toContain('data-testid="wt-close-btn"');
+    expect(diffWithOpenWtHtml).toContain("src/features/diff/WorkingTreePanel.tsx");
   });
 });
 

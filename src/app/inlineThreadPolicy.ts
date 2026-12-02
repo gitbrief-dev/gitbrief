@@ -2,12 +2,13 @@ import {
   canDiscardEmptyInlineDraft,
   type InlineReviewMessage,
 } from "../features/briefing/briefingModel";
-import { resolveRowLineNumber } from "../features/diff/diffModel";
+import { type DiffSelectionSide, resolveRowLineNumber } from "../features/diff/diffModel";
 import type { CodeAnchor, HunkWalkthroughGuide, SplitDiffRow } from "../generated/bindings";
 
 export interface AnchorThreadState {
   key: string;
   anchor: CodeAnchor;
+  diffSide?: DiffSelectionSide;
   sourceLabel: string;
   messages: InlineReviewMessage[];
   sessionId: string | null;
@@ -50,7 +51,7 @@ export function toggleOrFocusInlineThread(
   prev: Record<string, AnchorThreadState>,
   anchor: CodeAnchor,
   sourceLabel: string,
-  options?: { forceOpen?: boolean; fixInstruction?: string },
+  options?: { forceOpen?: boolean; fixInstruction?: string; diffSide?: DiffSelectionSide },
 ): Record<string, AnchorThreadState> {
   const key = anchorKey(anchor);
   const existing = prev[key];
@@ -75,6 +76,7 @@ export function toggleOrFocusInlineThread(
   next[key] = {
     key,
     anchor,
+    diffSide: options?.diffSide ?? existing?.diffSide ?? "right",
     sourceLabel: existing?.sourceLabel ?? sourceLabel,
     messages: existing?.messages ?? [],
     sessionId: existing?.sessionId ?? null,

@@ -57,7 +57,11 @@ import { PrCompletionModal } from "./features/briefing/PrCompletionModal";
 import { PrOverviewGuidePanel } from "./features/briefing/PrOverviewGuidePanel";
 import { WalkthroughInlineCard } from "./features/briefing/WalkthroughInlineCard";
 import { type DiffLayoutMode, DiffScreen } from "./features/diff/DiffScreen";
-import { resolveRowLineNumber } from "./features/diff/diffModel";
+import {
+  type DiffSelectionSide,
+  extractSelectedLinesText,
+  resolveRowLineNumber,
+} from "./features/diff/diffModel";
 import type { ModuleSelection } from "./features/diff/ModuleSidebar";
 import { GraphScreen, type TreeOrientation } from "./features/graph/GraphScreen";
 import { hasGithubRemote, loadRecentRepos, recordRecentRepo } from "./features/graph/recentRepos";
@@ -161,6 +165,7 @@ export function App() {
   const [prCompletionTargetPr, setPrCompletionTargetPr] = useState<GhContextItem | null>(null);
 
   const [selectedAnchor, setSelectedAnchor] = useState<CodeAnchor | null>(null);
+  const [selectedSide, setSelectedSide] = useState<DiffSelectionSide>("right");
   const [streamFiles, setStreamFiles] = useState<FullFileDiff[]>([]);
   const [activeFilePath, setActiveFilePath] = useState<string | null>(null);
   const [threadsByKey, setThreadsByKey] = useState<Record<string, AnchorThreadState>>({});
@@ -497,12 +502,25 @@ export function App() {
     [applyDiffTarget],
   );
 
+  const handleSelectAnchor = useCallback((anchor: CodeAnchor | null, side?: DiffSelectionSide) => {
+    setSelectedAnchor(anchor);
+    if (side) {
+      setSelectedSide(side);
+    }
+  }, []);
+
   const handleStartInlineThread = useCallback(
-    (anchor: CodeAnchor) => {
+    (anchor: CodeAnchor, side?: DiffSelectionSide) => {
+      const resolvedSide: DiffSelectionSide = side ?? selectedSide;
       setSelectedAnchor(anchor);
-      setThreadsByKey((prev) => toggleOrFocusInlineThread(prev, anchor, activeSourceLabel));
+      setSelectedSide(resolvedSide);
+      setThreadsByKey((prev) =>
+        toggleOrFocusInlineThread(prev, anchor, activeSourceLabel, {
+          diffSide: resolvedSide,
+        }),
+      );
     },
-    [activeSourceLabel],
+    [activeSourceLabel, selectedSide],
   );
 
   const handleVoiceOrTextQuestion = useCallback(
@@ -535,6 +553,7 @@ export function App() {
       setThreadsByKey((prev) => {
         const opened = toggleOrFocusInlineThread(prev, resolvedAnchor, activeSourceLabel, {
           forceOpen: true,
+          diffSide: selectedSide,
         });
         const cur = opened[key];
         if (!cur) return opened;
@@ -584,6 +603,7 @@ export function App() {
     },
     [
       selectedAnchor,
+      selectedSide,
       activeFilePath,
       streamFiles,
       threadsByKey,
@@ -862,6 +882,11 @@ export function App() {
     ghItems.find((item) => item.kind === "pull_request") ??
     null;
 
+  const activeAvailableModelIds = useMemo(
+    () => providers.find((entry) => entry.provider === provider)?.models.map((m) => m.id) ?? [],
+    [providers, provider],
+  );
+
   const linkedWorktreePath = useMemo(() => {
     const branch = activeCompletionPr?.head_ref;
     if (!branch || !worktrees) return null;
@@ -948,10 +973,12 @@ export function App() {
               }}
               onRequestFix={(anchor, targetHunk) => {
                 setSelectedAnchor(anchor);
+                setSelectedSide("right");
                 setThreadsByKey((prev) =>
                   toggleOrFocusInlineThread(prev, anchor, activeSourceLabel, {
                     forceOpen: true,
                     fixInstruction: `${targetHunk.title}: ${targetHunk.business_reason}`,
+                    diffSide: "right",
                   }),
                 );
               }}
@@ -983,61 +1010,87 @@ export function App() {
 
       return (
         <div className="space-y-2">
-          {matchingThreads.map((thread) => (
-            <InlineReviewCard
-              key={thread.key}
-              anchor={thread.anchor}
-              sourceLabel={thread.sourceLabel}
-              provider={provider}
-              modelId={modelId}
-              effort={effort}
-              messages={thread.messages}
-              sessionId={thread.sessionId}
-              repoPath={repo?.path ?? null}
-              target={diffTarget}
-              fixInstruction={thread.fixInstruction}
-              collapsed={thread.collapsed}
-              initialDraft={thread.draftText}
-              autoFocusInput={thread.autoFocusInput}
-              onDraftChange={(draft) =>
-                setThreadsByKey((prev) => updateInlineThreadDraft(prev, thread.key, draft))
-              }
-              onCollapse={() =>
-                setThreadsByKey((prev) => ({
-                  ...prev,
-                  [thread.key]: prev[thread.key]
-                    ? { ...prev[thread.key], collapsed: true, autoFocusInput: false }
-                    : prev[thread.key],
-                }))
-              }
-              onExpand={() => setThreadsByKey((prev) => expandInlineThread(prev, thread.key))}
-              onClose={() => setThreadsByKey((prev) => closeInlineThread(prev, thread.key))}
-              onChangeProvider={handleChangeProvider}
-              onAppendMessage={(msg, nextSessionId) =>
-                setThreadsByKey((prev) => {
-                  const cur = prev[thread.key];
-                  if (!cur) return prev;
-                  return {
+          {matchingThreads.map((thread) => {
+            const threadSide = thread.diffSide ?? "right";
+            const fileForThread = streamFiles.find((f) => f.path === thread.anchor.file_path);
+            const selectedLinesText = extractSelectedLinesText(
+              fileForThread,
+              thread.anchor,
+              threadSide,
+            );
+            return (
+              <InlineReviewCard
+                key={thread.key}
+                anchor={thread.anchor}
+                sourceLabel={thread.sourceLabel}
+                provider={provider}
+                modelId={modelId}
+                availableModelIds={activeAvailableModelIds}
+                effort={effort}
+                messages={thread.messages}
+                sessionId={thread.sessionId}
+                repoPath={repo?.path ?? null}
+                target={diffTarget}
+                fixInstruction={thread.fixInstruction}
+                collapsed={thread.collapsed}
+                initialDraft={thread.draftText}
+                autoFocusInput={thread.autoFocusInput}
+                diffSide={threadSide}
+                selectedLinesText={selectedLinesText}
+                activePrNumber={activeCompletionPr?.number ?? null}
+                availablePrs={ghItems}
+                onDraftChange={(draft) =>
+                  setThreadsByKey((prev) => updateInlineThreadDraft(prev, thread.key, draft))
+                }
+                onCollapse={() =>
+                  setThreadsByKey((prev) => ({
                     ...prev,
-                    [thread.key]: {
-                      ...cur,
-                      sessionId: nextSessionId ?? cur.sessionId,
-                      messages: [...cur.messages, msg],
-                    },
-                  };
-                })
-              }
-              onFixApplied={() => {
-                setControlledDiffSelection(undefined);
-                setDiffTarget({ kind: "working_tree" });
-                setDiffRefreshKey((k) => k + 1);
-              }}
-            />
-          ))}
+                    [thread.key]: prev[thread.key]
+                      ? { ...prev[thread.key], collapsed: true, autoFocusInput: false }
+                      : prev[thread.key],
+                  }))
+                }
+                onExpand={() => setThreadsByKey((prev) => expandInlineThread(prev, thread.key))}
+                onClose={() => setThreadsByKey((prev) => closeInlineThread(prev, thread.key))}
+                onChangeProvider={handleChangeProvider}
+                onAppendMessage={(msg, nextSessionId) =>
+                  setThreadsByKey((prev) => {
+                    const cur = prev[thread.key];
+                    if (!cur) return prev;
+                    return {
+                      ...prev,
+                      [thread.key]: {
+                        ...cur,
+                        sessionId: nextSessionId ?? cur.sessionId,
+                        messages: [...cur.messages, msg],
+                      },
+                    };
+                  })
+                }
+                onFixApplied={() => {
+                  setControlledDiffSelection(undefined);
+                  setDiffTarget({ kind: "working_tree" });
+                  setDiffRefreshKey((k) => k + 1);
+                }}
+              />
+            );
+          })}
         </div>
       );
     },
-    [threadsByKey, provider, modelId, effort, repo?.path, diffTarget, handleChangeProvider],
+    [
+      threadsByKey,
+      streamFiles,
+      provider,
+      modelId,
+      activeAvailableModelIds,
+      effort,
+      repo?.path,
+      diffTarget,
+      activeCompletionPr?.number,
+      ghItems,
+      handleChangeProvider,
+    ],
   );
 
   const tourBarNode = useMemo(() => {
@@ -1587,12 +1640,16 @@ export function App() {
             jumpSignal={jumpSignal}
             onChangeBlockStatus={setBlockStatus}
             selectedAnchor={selectedAnchor}
-            onSelectAnchor={setSelectedAnchor}
+            selectedSide={selectedSide}
+            onSelectAnchor={handleSelectAnchor}
             scrollToAnchorSignal={scrollToAnchorSignal}
             onStreamFilesChange={setStreamFiles}
             onActiveFileChange={setActiveFilePath}
             renderInlineSlot={renderInlineSlot}
             refreshKey={diffRefreshKey}
+            provider={provider}
+            modelId={modelId}
+            availableModelIds={activeAvailableModelIds}
             onStartInlineThread={handleStartInlineThread}
             workingTreeStatus={workingTreeStatus}
             onStageFile={handleStageFile}
@@ -1640,6 +1697,9 @@ export function App() {
         onClose={() => setPrCompletionOpen(false)}
         repoPath={repo?.path ?? null}
         prItem={activeCompletionPr}
+        provider={provider}
+        modelId={modelId}
+        availableModelIds={activeAvailableModelIds}
         activeThreads={activeReviewThreadsForQuote}
         linkedWorktreePath={linkedWorktreePath}
         onRequestWorktreeCleanup={(headRef) => {

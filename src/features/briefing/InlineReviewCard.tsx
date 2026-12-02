@@ -30,6 +30,7 @@ import {
   type VoiceReviewReply,
   type VoiceReviewRequest,
 } from "../../generated/bindings";
+import { mergeDictatedText, VoiceDictateButton } from "../voice/VoiceDictateButton";
 import {
   buildFixInstruction,
   buildGhInlineCommentBody,
@@ -61,6 +62,7 @@ export interface InlineReviewCardProps {
   sourceLabel: string;
   provider: AiProviderKind;
   modelId?: string;
+  availableModelIds?: readonly string[];
   effort: EffortLevel;
   messages: InlineReviewMessage[];
   sessionId?: string | null;
@@ -99,6 +101,7 @@ export function InlineReviewCard({
   sourceLabel,
   provider,
   modelId,
+  availableModelIds = [],
   effort,
   messages,
   sessionId = null,
@@ -743,6 +746,18 @@ export function InlineReviewCard({
               aria-label="追加の質問を入力"
               className="min-w-0 flex-1 rounded-md border border-[var(--gb-border)] bg-[var(--gb-bg)] px-2.5 py-1 text-xs text-[var(--gb-fg)] placeholder:text-[var(--gb-muted)] outline-none focus:border-[var(--gb-primary)]"
             />
+            <VoiceDictateButton
+              kind="ai_question"
+              repoPath={repoPath}
+              provider={provider}
+              modelId={modelId}
+              availableModelIds={availableModelIds}
+              filePath={anchor.file_path}
+              anchor={anchor}
+              disabled={asking || sendingFix}
+              label="音声"
+              onApplyText={(text) => updateDraft(mergeDictatedText(followUpInput, text, true))}
+            />
             <button
               type="submit"
               disabled={asking || !followUpInput.trim()}
@@ -843,6 +858,27 @@ export function InlineReviewCard({
           )}
 
           {/* GitHub Comment Textarea */}
+          <div className="flex flex-wrap items-center justify-between gap-1.5">
+            <span className="text-[11px] font-medium text-[var(--gb-muted)]">
+              GitHub レビューコメント
+            </span>
+            <VoiceDictateButton
+              kind="code_comment"
+              repoPath={repoPath}
+              provider={provider}
+              modelId={modelId}
+              availableModelIds={availableModelIds}
+              filePath={anchor.file_path}
+              anchor={anchor}
+              disabled={postingGh}
+              label="音声でコメント"
+              onApplyText={(text) =>
+                updateGhState({
+                  ghComment: mergeDictatedText(ghComment, text, false),
+                })
+              }
+            />
+          </div>
           <textarea
             ref={ghTextareaRef}
             rows={3}
