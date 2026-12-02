@@ -31,6 +31,9 @@ export const commands = {
 	stashSave: (repoPath: string, message: string | null, includeUntracked: boolean, options?: InvokeOptions) => __TAURI_INVOKE<WorkingTreeStatus_Serialize>("stash_save", { repoPath, message, includeUntracked }, options),
 	stashApply: (repoPath: string, stashIndex: number, pop: boolean, options?: InvokeOptions) => __TAURI_INVOKE<WorkingTreeStatus_Serialize>("stash_apply", { repoPath, stashIndex, pop }, options),
 	stashDrop: (repoPath: string, stashIndex: number, options?: InvokeOptions) => __TAURI_INVOKE<RepoSummary_Serialize>("stash_drop", { repoPath, stashIndex }, options),
+	listWorktrees: (repoPath: string, options?: InvokeOptions) => __TAURI_INVOKE<WorktreeStatusEntry_Serialize[]>("list_worktrees", { repoPath }, options),
+	removeWorktree: (repoPath: string, worktreePath: string, force: boolean, deleteBranch: boolean, options?: InvokeOptions) => __TAURI_INVOKE<CleanupWorktreesResult>("remove_worktree", { repoPath, worktreePath, force, deleteBranch }, options),
+	cleanupWorktrees: (request: CleanupWorktreesRequest, options?: InvokeOptions) => __TAURI_INVOKE<CleanupWorktreesResult>("cleanup_worktrees", { request }, options),
 	/**  Phase 1 (Worker B): compute full-module, zero-hidden-line Split/Unified diffs with minimap markers. */
 	getModuleDiff: (request: DiffRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<ModuleDiffStream_Serialize>("get_module_diff", { request }, options),
 	/**  Phase 2 (Worker E): detect installed CLIs (`agy`, `claude`, `codex`), subscription auth readiness, and available models. */
@@ -41,18 +44,29 @@ export const commands = {
 	resolvePrDiffTarget: (repoPath: string, prNumber: number, options?: InvokeOptions) => __TAURI_INVOKE<DiffTarget>("resolve_pr_diff_target", { repoPath, prNumber }, options),
 	/**  Phase 2 (Worker F): gather Issue/PR context and generate a structured reviewer briefing. */
 	generateBriefing: (request: BriefingRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<ReviewBriefing_Serialize>("generate_briefing", { request }, options),
+	generatePrOverview: (request: PrOverviewRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<PrOverviewBriefing_Serialize>("generate_pr_overview", { request }, options),
+	generateCommitWalkthrough: (request: CommitWalkthroughRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<CommitWalkthroughBriefing_Serialize>("generate_commit_walkthrough", { request }, options),
+	generateFileWalkthrough: (request: FileWalkthroughRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<FileWalkthroughBriefing_Serialize>("generate_file_walkthrough", { request }, options),
 	/**  Phase 2 (Worker F): answer an anchored review question or turn spoken feedback into an actionable fix plan. */
 	askReviewQuestion: (request: VoiceReviewRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<VoiceReviewReply_Serialize>("ask_review_question", { request }, options),
 	/**  Phase 2 (Worker F): forward a review note/fix instruction to the selected CLI agent to edit the working tree. */
 	sendFixToAgent: (request: SendFixRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<SendFixResult_Serialize>("send_fix_to_agent", { request }, options),
-	/**  Phase 2 (Worker F): inspect local Whisper model availability in app data directory. */
+	submitPrReview: (request: SubmitPrReviewRequest, options?: InvokeOptions) => __TAURI_INVOKE<PrActionResult_Serialize>("submit_pr_review", { request }, options),
+	mergePullRequest: (request: MergePrRequest, options?: InvokeOptions) => __TAURI_INVOKE<PrActionResult_Serialize>("merge_pull_request", { request }, options),
+	closePullRequest: (request: ClosePrRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<PrActionResult_Serialize>("close_pull_request", { request }, options),
+	postPrInlineComment: (request: PostPrInlineCommentRequest, options?: InvokeOptions) => __TAURI_INVOKE<PostPrInlineCommentResult_Serialize>("post_pr_inline_comment", { request }, options),
+	refineVoiceDraft: (request: RefineVoiceDraftRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<RefineVoiceDraftResult>("refine_voice_draft", { request }, options),
+	/**  Inspect local voice recognition model availability in app data directory. */
 	getVoiceModelStatus: (options?: InvokeOptions) => __TAURI_INVOKE<VoiceModelStatus_Serialize>("get_voice_model_status", undefined, options),
-	/**  Phase 2 (Worker F): download the quantized Whisper model on demand with progress events. */
+	/**  Download the quantized voice recognition model on demand with progress events. */
 	prepareVoiceModel: (options?: InvokeOptions) => __TAURI_INVOKE<VoiceModelStatus_Serialize>("prepare_voice_model", undefined, options),
 	/**  Phase 2 (Worker F): transcribe recorded PCM/WAV audio file locally with optional code-symbol hint prompt. */
 	transcribeAudio: (audioPath: string, initialPrompt: string | null, options?: InvokeOptions) => __TAURI_INVOKE<TranscriptionResult_Serialize>("transcribe_audio", { audioPath, initialPrompt }, options),
 	/**  Phase 2 (Worker F): transcribe base64-encoded WAV audio captured in WebView locally. */
 	transcribeAudioBase64: (wavBase64: string, initialPrompt: string | null, options?: InvokeOptions) => __TAURI_INVOKE<TranscriptionResult_Serialize>("transcribe_audio_base64", { wavBase64, initialPrompt }, options),
+	startVoiceRecording: (options?: InvokeOptions) => __TAURI_INVOKE<VoiceRecordingStartResult_Serialize>("start_voice_recording", undefined, options),
+	stopAndTranscribeVoice: (recordingId: string, initialPrompt: string | null, options?: InvokeOptions) => __TAURI_INVOKE<TranscriptionResult_Serialize>("stop_and_transcribe_voice", { recordingId, initialPrompt }, options),
+	cancelVoiceRecording: (recordingId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("cancel_voice_recording", { recordingId }, options),
 };
 
 /* Types */
@@ -65,6 +79,10 @@ export type AiProviderKind =
 "codex";
 
 export type AppError = { code: "repo_not_found"; message: string } | { code: "git_error"; message: string } | { code: "invalid_revision"; message: string } | { code: "provider_unavailable"; message: string } | { code: "not_implemented"; message: string } | { code: "io_error"; message: string };
+
+export type BriefingGenerationMode = "on_demand" | "eager_all";
+
+export type BriefingGranularity = "by_file" | "by_commit" | "by_pull_request";
 
 export type BriefingHighlight = BriefingHighlight_Serialize | BriefingHighlight_Deserialize;
 
@@ -98,6 +116,20 @@ export type BriefingRequest_Serialize = {
 	provider: AiProviderKind,
 	model_id: string,
 	effort: EffortLevel,
+};
+
+export type BriefingScenario = "pr_review" | "catch_up_range" | "release_notes";
+
+export type BriefingScopeOptions = {
+	include_pr_overview: boolean,
+	include_file_guide: boolean,
+	include_hunk_walkthrough: boolean,
+};
+
+export type CallPathStep = {
+	label: string,
+	kind: string,
+	is_current: boolean,
 };
 
 export type ChangedFileSummary = ChangedFileSummary_Serialize | ChangedFileSummary_Deserialize;
@@ -140,6 +172,22 @@ export type ChangedModuleSummary_Serialize = {
 	deletions: number,
 };
 
+export type CleanupWorktreesRequest = {
+	repo_path: string,
+	worktree_paths: string[],
+	prune_only: boolean,
+	force: boolean,
+	delete_branches: boolean,
+};
+
+export type CleanupWorktreesResult = {
+	removed_paths: string[],
+	pruned_count: number,
+	deleted_branches: string[],
+	skipped: string[],
+	summary: string,
+};
+
 export type CloneRequest = CloneRequest_Serialize | CloneRequest_Deserialize;
 
 export type CloneRequest_Deserialize = {
@@ -152,6 +200,22 @@ export type CloneRequest_Serialize = {
 	url: string,
 	destination_dir: string,
 	folder_name: string | null,
+};
+
+export type ClosePrRequest = ClosePrRequest_Serialize | ClosePrRequest_Deserialize;
+
+export type ClosePrRequest_Deserialize = {
+	repo_path: string,
+	pr_number: number,
+	comment?: string | null,
+	delete_branch: boolean,
+};
+
+export type ClosePrRequest_Serialize = {
+	repo_path: string,
+	pr_number: number,
+	comment: string | null,
+	delete_branch: boolean,
 };
 
 export type CodeAnchor = {
@@ -208,6 +272,74 @@ export type CommitNode_Serialize = {
 	changed_files_count: number,
 };
 
+export type CommitWalkthroughBriefing = CommitWalkthroughBriefing_Serialize | CommitWalkthroughBriefing_Deserialize;
+
+export type CommitWalkthroughBriefing_Deserialize = {
+	commit_oid: string,
+	short_oid: string,
+	message_subject: string,
+	why_this_commit: string,
+	what_changed: string,
+	file_order: RecommendedFileStep[],
+	context_takeaway: string,
+	provider: AiProviderKind,
+	model_id: string,
+	effort: EffortLevel,
+	session_id?: string | null,
+};
+
+export type CommitWalkthroughBriefing_Serialize = {
+	commit_oid: string,
+	short_oid: string,
+	message_subject: string,
+	why_this_commit: string,
+	what_changed: string,
+	file_order: RecommendedFileStep[],
+	context_takeaway: string,
+	provider: AiProviderKind,
+	model_id: string,
+	effort: EffortLevel,
+	session_id: string | null,
+};
+
+export type CommitWalkthroughRequest = CommitWalkthroughRequest_Serialize | CommitWalkthroughRequest_Deserialize;
+
+export type CommitWalkthroughRequest_Deserialize = {
+	repo_path: string,
+	target: DiffTarget,
+	commit_oid: string,
+	unit_target?: DiffTarget | null,
+	unit_label?: string | null,
+	pr_number?: number | null,
+	issue_number?: number | null,
+	include_file_guide: boolean,
+	include_hunk_walkthrough: boolean,
+	pr_goal_context: string,
+	reviewed_commits: string[],
+	session_id?: string | null,
+	provider: AiProviderKind,
+	model_id: string,
+	effort: EffortLevel,
+};
+
+export type CommitWalkthroughRequest_Serialize = {
+	repo_path: string,
+	target: DiffTarget,
+	commit_oid: string,
+	unit_target: DiffTarget | null,
+	unit_label: string | null,
+	pr_number: number | null,
+	issue_number: number | null,
+	include_file_guide: boolean,
+	include_hunk_walkthrough: boolean,
+	pr_goal_context: string,
+	reviewed_commits: string[],
+	session_id: string | null,
+	provider: AiProviderKind,
+	model_id: string,
+	effort: EffortLevel,
+};
+
 export type DiffRequest = DiffRequest_Serialize | DiffRequest_Deserialize;
 
 export type DiffRequest_Deserialize = {
@@ -233,6 +365,71 @@ export type DiffTarget = { kind: "commit"; oid: string } | { kind: "range"; base
 export type EffortLevel = "low" | "medium" | "high" | "xhigh" | "max";
 
 export type FileChangeStatus = "added" | "modified" | "deleted" | "renamed";
+
+export type FileStepPriority = "must_review" | "related" | "skip_recommended";
+
+export type FileWalkthroughBriefing = FileWalkthroughBriefing_Serialize | FileWalkthroughBriefing_Deserialize;
+
+export type FileWalkthroughBriefing_Deserialize = {
+	file_path: string,
+	file_role: string,
+	call_path: CallPathStep[],
+	hunks: HunkWalkthroughGuide[],
+	context_takeaway: string,
+	session_id?: string | null,
+	provider: AiProviderKind,
+	model_id: string,
+	effort: EffortLevel,
+};
+
+export type FileWalkthroughBriefing_Serialize = {
+	file_path: string,
+	file_role: string,
+	call_path: CallPathStep[],
+	hunks: HunkWalkthroughGuide[],
+	context_takeaway: string,
+	session_id: string | null,
+	provider: AiProviderKind,
+	model_id: string,
+	effort: EffortLevel,
+};
+
+export type FileWalkthroughContextSummary = {
+	file_path: string,
+	summary: string,
+};
+
+export type FileWalkthroughRequest = FileWalkthroughRequest_Serialize | FileWalkthroughRequest_Deserialize;
+
+export type FileWalkthroughRequest_Deserialize = {
+	repo_path: string,
+	target: DiffTarget,
+	file_path: string,
+	issue_number?: number | null,
+	pr_number?: number | null,
+	include_hunk_walkthrough: boolean,
+	pr_goal_context: string,
+	reviewed_contexts: FileWalkthroughContextSummary[],
+	session_id?: string | null,
+	provider: AiProviderKind,
+	model_id: string,
+	effort: EffortLevel,
+};
+
+export type FileWalkthroughRequest_Serialize = {
+	repo_path: string,
+	target: DiffTarget,
+	file_path: string,
+	issue_number: number | null,
+	pr_number: number | null,
+	include_hunk_walkthrough: boolean,
+	pr_goal_context: string,
+	reviewed_contexts: FileWalkthroughContextSummary[],
+	session_id: string | null,
+	provider: AiProviderKind,
+	model_id: string,
+	effort: EffortLevel,
+};
 
 export type FullFileDiff = FullFileDiff_Serialize | FullFileDiff_Deserialize;
 
@@ -290,6 +487,8 @@ export type GhContextItem_Serialize = {
 	state: string,
 };
 
+export type GhDiffSide = "left" | "right";
+
 export type GhItemKind = "pull_request" | "issue";
 
 export type GitSyncResult = {
@@ -313,6 +512,24 @@ export type GraphSnapshot_Serialize = {
 	refs: RefItem_Serialize[],
 	commits: CommitNode_Serialize[],
 	has_more: boolean,
+};
+
+export type HunkWalkthroughGuide = {
+	index: number,
+	title: string,
+	anchor: CodeAnchor,
+	role: string,
+	before_behavior: string,
+	business_reason: string,
+};
+
+export type MergePrMethod = "merge" | "squash" | "rebase";
+
+export type MergePrRequest = {
+	repo_path: string,
+	pr_number: number,
+	method: MergePrMethod,
+	delete_branch: boolean,
 };
 
 export type MinimapMarker = {
@@ -349,6 +566,140 @@ export type ModuleDiffStream_Serialize = {
 	total_deletions: number,
 	minimap: MinimapMarker[],
 };
+
+export type OverviewChangeCategory = "new_feature" | "bug_fix" | "improvement" | "breaking_or_note";
+
+export type OverviewHighlightItem = OverviewHighlightItem_Serialize | OverviewHighlightItem_Deserialize;
+
+export type OverviewHighlightItem_Deserialize = {
+	category: OverviewChangeCategory,
+	title: string,
+	detail: string,
+	related_ref?: string | null,
+};
+
+export type OverviewHighlightItem_Serialize = {
+	category: OverviewChangeCategory,
+	title: string,
+	detail: string,
+	related_ref: string | null,
+};
+
+export type PostPrInlineCommentRequest = {
+	repo_path: string,
+	pr_number: number,
+	file_path: string,
+	start_line: number,
+	end_line: number,
+	side: GhDiffSide,
+	body: string,
+};
+
+export type PostPrInlineCommentResult = PostPrInlineCommentResult_Serialize | PostPrInlineCommentResult_Deserialize;
+
+export type PostPrInlineCommentResult_Deserialize = {
+	comment_id?: string | null,
+	pr_number: number,
+	url?: string | null,
+	summary: string,
+};
+
+export type PostPrInlineCommentResult_Serialize = {
+	comment_id: string | null,
+	pr_number: number,
+	url: string | null,
+	summary: string,
+};
+
+export type PrActionResult = PrActionResult_Serialize | PrActionResult_Deserialize;
+
+export type PrActionResult_Deserialize = {
+	action: string,
+	pr_number: number,
+	summary: string,
+	head_ref?: string | null,
+	url?: string | null,
+};
+
+export type PrActionResult_Serialize = {
+	action: string,
+	pr_number: number,
+	summary: string,
+	head_ref: string | null,
+	url: string | null,
+};
+
+export type PrOverviewBriefing = PrOverviewBriefing_Serialize | PrOverviewBriefing_Deserialize;
+
+export type PrOverviewBriefing_Deserialize = {
+	title: string,
+	source_label: string,
+	scope_badge: string,
+	who_and_problem: string,
+	overall_approach: string,
+	granularity: BriefingGranularity,
+	scenario: BriefingScenario,
+	granularity_note?: string | null,
+	highlights: OverviewHighlightItem_Deserialize[],
+	file_order: RecommendedFileStep[],
+	commit_order: RecommendedCommitStep_Deserialize[],
+	provider: AiProviderKind,
+	model_id: string,
+	effort: EffortLevel,
+	session_id?: string | null,
+};
+
+export type PrOverviewBriefing_Serialize = {
+	title: string,
+	source_label: string,
+	scope_badge: string,
+	who_and_problem: string,
+	overall_approach: string,
+	granularity: BriefingGranularity,
+	scenario: BriefingScenario,
+	granularity_note: string | null,
+	highlights: OverviewHighlightItem_Serialize[],
+	file_order: RecommendedFileStep[],
+	commit_order: RecommendedCommitStep_Serialize[],
+	provider: AiProviderKind,
+	model_id: string,
+	effort: EffortLevel,
+	session_id: string | null,
+};
+
+export type PrOverviewRequest = PrOverviewRequest_Serialize | PrOverviewRequest_Deserialize;
+
+export type PrOverviewRequest_Deserialize = {
+	repo_path: string,
+	target: DiffTarget,
+	issue_number?: number | null,
+	pr_number?: number | null,
+	scope: BriefingScopeOptions,
+	mode: BriefingGenerationMode,
+	granularity: BriefingGranularity,
+	scenario: BriefingScenario,
+	range_label?: string | null,
+	provider: AiProviderKind,
+	model_id: string,
+	effort: EffortLevel,
+};
+
+export type PrOverviewRequest_Serialize = {
+	repo_path: string,
+	target: DiffTarget,
+	issue_number: number | null,
+	pr_number: number | null,
+	scope: BriefingScopeOptions,
+	mode: BriefingGenerationMode,
+	granularity: BriefingGranularity,
+	scenario: BriefingScenario,
+	range_label: string | null,
+	provider: AiProviderKind,
+	model_id: string,
+	effort: EffortLevel,
+};
+
+export type PrReviewVerdict = "approve" | "request_changes" | "comment";
 
 export type ProviderAuthStatus = "ready" | "login_required" | "cli_not_found";
 
@@ -390,6 +741,48 @@ export type RangeDetail_Serialize = {
 	changed_files_count: number,
 };
 
+export type RecommendedCommitStep = RecommendedCommitStep_Serialize | RecommendedCommitStep_Deserialize;
+
+export type RecommendedCommitStep_Deserialize = {
+	step_index: number,
+	oid: string,
+	short_oid: string,
+	message_subject: string,
+	priority: FileStepPriority,
+	reason: string,
+	default_skip: boolean,
+	changed_files_count: number,
+	additions: number,
+	deletions: number,
+	pr_number?: number | null,
+	unit_target?: DiffTarget | null,
+};
+
+export type RecommendedCommitStep_Serialize = {
+	step_index: number,
+	oid: string,
+	short_oid: string,
+	message_subject: string,
+	priority: FileStepPriority,
+	reason: string,
+	default_skip: boolean,
+	changed_files_count: number,
+	additions: number,
+	deletions: number,
+	pr_number: number | null,
+	unit_target: DiffTarget | null,
+};
+
+export type RecommendedFileStep = {
+	step_index: number,
+	file_path: string,
+	priority: FileStepPriority,
+	reason: string,
+	default_skip: boolean,
+	additions: number,
+	deletions: number,
+};
+
 export type RefItem = RefItem_Serialize | RefItem_Deserialize;
 
 export type RefItem_Deserialize = {
@@ -411,6 +804,36 @@ export type RefItem_Serialize = {
 };
 
 export type RefKind = "local_branch" | "remote_branch" | "tag" | "stash" | "worktree";
+
+export type RefineVoiceDraftRequest = RefineVoiceDraftRequest_Serialize | RefineVoiceDraftRequest_Deserialize;
+
+export type RefineVoiceDraftRequest_Deserialize = {
+	repo_path: string,
+	raw_text: string,
+	kind: VoiceDraftKind,
+	file_path?: string | null,
+	anchor?: CodeAnchor | null,
+	provider: AiProviderKind,
+	model_id: string,
+	available_model_ids: string[],
+};
+
+export type RefineVoiceDraftRequest_Serialize = {
+	repo_path: string,
+	raw_text: string,
+	kind: VoiceDraftKind,
+	file_path: string | null,
+	anchor: CodeAnchor | null,
+	provider: AiProviderKind,
+	model_id: string,
+	available_model_ids: string[],
+};
+
+export type RefineVoiceDraftResult = {
+	refined_text: string,
+	used_model_id: string,
+	used_effort: EffortLevel,
+};
 
 export type RepoSummary = RepoSummary_Serialize | RepoSummary_Deserialize;
 
@@ -516,6 +939,13 @@ export type SplitDiffRow_Serialize = {
 	right_tokens: TokenSpan[],
 };
 
+export type SubmitPrReviewRequest = {
+	repo_path: string,
+	pr_number: number,
+	verdict: PrReviewVerdict,
+	body: string,
+};
+
 export type TokenSpan = {
 	text: string,
 	changed: boolean,
@@ -534,6 +964,8 @@ export type TranscriptionResult_Serialize = {
 	language: string | null,
 	duration_ms: number,
 };
+
+export type VoiceDraftKind = "code_comment" | "pr_reply" | "ai_question" | "commit_message";
 
 export type VoiceModelState = "ready" | "downloading" | "not_downloaded" | "error";
 
@@ -557,6 +989,22 @@ export type VoiceModelStatus_Serialize = {
 	total_bytes: number,
 	progress_pct: number,
 	message: string | null,
+};
+
+export type VoiceRecordingStartResult = VoiceRecordingStartResult_Serialize | VoiceRecordingStartResult_Deserialize;
+
+export type VoiceRecordingStartResult_Deserialize = {
+	recording_id: string,
+	device_name?: string | null,
+	sample_rate: number,
+	channels: number,
+};
+
+export type VoiceRecordingStartResult_Serialize = {
+	recording_id: string,
+	device_name: string | null,
+	sample_rate: number,
+	channels: number,
 };
 
 export type VoiceReviewReply = VoiceReviewReply_Serialize | VoiceReviewReply_Deserialize;
@@ -595,6 +1043,12 @@ export type VoiceReviewRequest_Serialize = {
 	provider: AiProviderKind,
 	model_id: string,
 	effort: EffortLevel,
+};
+
+export type VoiceWaveformPayload = {
+	recording_id: string,
+	bars: number[],
+	elapsed_ms: number,
 };
 
 export type WorkingTreeFile = WorkingTreeFile_Serialize | WorkingTreeFile_Deserialize;
@@ -643,4 +1097,32 @@ export type WorkingTreeStatus_Serialize = {
 	files: WorkingTreeFile_Serialize[],
 	staged_count: number,
 	unstaged_count: number,
+};
+
+export type WorktreeStatusEntry = WorktreeStatusEntry_Serialize | WorktreeStatusEntry_Deserialize;
+
+export type WorktreeStatusEntry_Deserialize = {
+	path: string,
+	name: string,
+	branch?: string | null,
+	head_oid: string,
+	is_main: boolean,
+	is_current: boolean,
+	is_dirty: boolean,
+	is_prunable: boolean,
+	is_merged: boolean,
+	can_delete: boolean,
+};
+
+export type WorktreeStatusEntry_Serialize = {
+	path: string,
+	name: string,
+	branch: string | null,
+	head_oid: string,
+	is_main: boolean,
+	is_current: boolean,
+	is_dirty: boolean,
+	is_prunable: boolean,
+	is_merged: boolean,
+	can_delete: boolean,
 };

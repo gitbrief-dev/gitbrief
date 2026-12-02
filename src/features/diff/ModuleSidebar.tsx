@@ -1,4 +1,5 @@
 import {
+  Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -7,25 +8,42 @@ import {
   FolderOpen,
   Layers,
   Search,
+  SkipForward,
   X,
 } from "lucide-react";
 import { useMemo, useState } from "react";
 import type { FullFileDiff } from "../../generated/bindings";
-import { buildModuleTree, getFileStatusMeta, type ModuleTreeNode } from "./diffModel";
+import {
+  buildModuleTree,
+  getFileStatusMeta,
+  type ModuleSelection,
+  type ModuleTreeNode,
+} from "./diffModel";
 
-export type ModuleSelection =
-  | { kind: "all" }
-  | { kind: "module"; modulePath: string }
-  | { kind: "file"; filePath: string };
+export type { ModuleSelection };
 
-interface ModuleSidebarProps {
+export type TourStepPriority = "must_review" | "related" | "skip_recommended";
+
+export interface ModuleTourStepMeta {
+  stepIndex: number;
+  skipped?: boolean;
+  reviewed?: boolean;
+  priority?: TourStepPriority;
+}
+
+export interface ModuleSidebarProps {
   files: readonly FullFileDiff[];
-  selection: ModuleSelection;
+  selection?: ModuleSelection;
   activeFilePath: string | null;
   sidebarOpen: boolean;
   onToggleSidebar: () => void;
-  onSelect: (selection: ModuleSelection) => void;
+  onSelect?: (selection: ModuleSelection) => void;
+  controlledSelection?: ModuleSelection;
+  onSelectionChange?: (next: ModuleSelection) => void;
+  tourStepsByPath?: Record<string, ModuleTourStepMeta>;
 }
+
+const DEFAULT_SELECTION: ModuleSelection = { kind: "all" };
 
 /**
  * Collapsible left `MODULES` sidebar matching the fullscreen Diff specification.
@@ -37,9 +55,18 @@ export function ModuleSidebar({
   sidebarOpen,
   onToggleSidebar,
   onSelect,
+  controlledSelection,
+  onSelectionChange,
+  tourStepsByPath,
 }: ModuleSidebarProps) {
   const [searchQuery, setSearchQuery] = useState("");
   const [collapsedModules, setCollapsedModules] = useState<ReadonlySet<string>>(() => new Set());
+  const effectiveSelection = controlledSelection ?? selection ?? DEFAULT_SELECTION;
+
+  const handleSelect = (next: ModuleSelection) => {
+    onSelectionChange?.(next);
+    onSelect?.(next);
+  };
 
   const filteredFiles = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -126,9 +153,9 @@ export function ModuleSidebar({
       <div className="border-b border-[var(--gb-border)] p-1.5">
         <button
           type="button"
-          onClick={() => onSelect({ kind: "all" })}
+          onClick={() => handleSelect({ kind: "all" })}
           className={`flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs font-medium transition-colors ${
-            selection.kind === "all"
+            effectiveSelection.kind === "all"
               ? "bg-[var(--gb-primary)]/20 text-[var(--gb-fg)] ring-1 ring-[var(--gb-primary)]/50"
               : "text-[var(--gb-muted)] hover:bg-[var(--gb-elevated)] hover:text-[var(--gb-fg)]"
           }`}
@@ -151,10 +178,11 @@ export function ModuleSidebar({
                 key={mod.modulePath}
                 node={mod}
                 collapsed={collapsedModules.has(mod.modulePath)}
-                selection={selection}
+                selection={effectiveSelection}
                 activeFilePath={activeFilePath}
+                tourStepsByPath={tourStepsByPath}
                 onToggleCollapse={() => toggleModuleCollapse(mod.modulePath)}
-                onSelect={onSelect}
+                onSelect={handleSelect}
               />
             ))}
           </div>
@@ -169,8 +197,66 @@ interface ModuleBranchProps {
   collapsed: boolean;
   selection: ModuleSelection;
   activeFilePath: string | null;
+  tourStepsByPath?: Record<string, ModuleTourStepMeta>;
   onToggleCollapse: () => void;
   onSelect: (selection: ModuleSelection) => void;
+}
+
+function getTourStepBadgeClass(priority?: TourStepPriority): string {
+  switch (priority) {
+    case "must_review":
+      return "border-cyan-400/60 bg-cyan-500/20 text-cyan-200";
+    case "skip_recommended":
+      return "border-[var(--gb-border)] bg-[var(--gb-elevated)] text-[var(--gb-muted)]";
+    default:
+      return "border-[var(--gb-primary)]/60 bg-[var(--gb-primary)]/20 text-sky-200";
+  }
+}
+
+function renderTourStepIndicator(tourStep: ModuleTourStepMeta | undefined) {
+  if (!tourStep) return null;
+
+  if (tourStep.skipped) {
+    return (
+      <span
+        data-testid="tour-step-skipped"
+        title={`Step ${tourStep.stepIndex} · スキップ`}
+        className="inline-flex shrink-0 items-center gap-0.5 rounded border border-[var(--gb-border)] bg-[var(--gb-bg)] px-1 py-0.5 text-[9.5px] font-medium leading-none text-[var(--gb-muted)]"
+      >
+        <SkipForward className="h-2.5 w-2.5" />
+        <span>スキップ</span>
+      </span>
+    );
+  }
+
+  if (tourStep.reviewed) {
+    return (
+      <span
+        data-testid="tour-step-reviewed"
+        title={`Step ${tourStep.stepIndex} · 確認済み`}
+        className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full border border-emerald-500/50 bg-emerald-500/15 text-emerald-400"
+      >
+        <Check className="h-2.5 w-2.5" aria-hidden="true" />
+        <span className="sr-only">確認済み</span>
+      </span>
+    );
+  }
+
+  if (tourStep.stepIndex > 0) {
+    return (
+      <span
+        data-testid="tour-step-badge"
+        title={`Step ${tourStep.stepIndex}`}
+        className={`inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full border px-1 font-mono text-[10px] font-semibold leading-none tabular-nums ${getTourStepBadgeClass(
+          tourStep.priority,
+        )}`}
+      >
+        {tourStep.stepIndex}
+      </span>
+    );
+  }
+
+  return null;
 }
 
 function ModuleBranch({
@@ -178,6 +264,7 @@ function ModuleBranch({
   collapsed,
   selection,
   activeFilePath,
+  tourStepsByPath,
   onToggleCollapse,
   onSelect,
 }: ModuleBranchProps) {
@@ -227,6 +314,7 @@ function ModuleBranch({
               (selection.kind === "file" && selection.filePath === file.path) ||
               (selection.kind === "all" && activeFilePath === file.path);
             const isPinnedFile = selection.kind === "file" && selection.filePath === file.path;
+            const tourStep = tourStepsByPath?.[file.path];
 
             return (
               <button
@@ -239,7 +327,7 @@ function ModuleBranch({
                     : isSelected
                       ? "bg-[var(--gb-elevated)] text-[var(--gb-fg)]"
                       : "text-[var(--gb-muted)] hover:bg-[var(--gb-elevated)]/70 hover:text-[var(--gb-fg)]"
-                }`}
+                } ${tourStep?.skipped ? "opacity-60" : ""}`}
                 title={file.old_path ? `${file.old_path} → ${file.path}` : file.path}
               >
                 <span
@@ -251,6 +339,7 @@ function ModuleBranch({
                 <span className="min-w-0 flex-1 truncate font-mono text-[11px]">
                   {file.file_name}
                 </span>
+                {renderTourStepIndicator(tourStep)}
                 <span className="shrink-0 font-mono text-[10px] tabular-nums">
                   <span className="text-emerald-400">+{file.additions}</span>{" "}
                   <span className="text-red-400">-{file.deletions}</span>

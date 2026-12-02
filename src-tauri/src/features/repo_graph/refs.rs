@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use git2::{BranchType, Oid, ReferenceType, Repository};
 
 use crate::contracts::{AppError, RefItem, RefKind};
+use crate::features::repo_graph::worktree::{dir_basename, parse_git_worktree_porcelain};
 
 /// Collected repository references and root commit OIDs for DAG traversal.
 pub(crate) struct CollectedRefs {
@@ -344,15 +344,23 @@ fn collect_worktrees(
     // Supplement with `git worktree list --porcelain` only when linked worktrees exist
     // (or the repository itself is a linked worktree), avoiding subprocess spawn on normal repos.
     if !worktrees.is_empty() || repo.is_worktree() {
-        for entry in parse_git_worktree_porcelain(&canonical_root) {
-            let wt_path = entry
-                .path
-                .canonicalize()
-                .unwrap_or_else(|_| entry.path.clone());
-            worktrees.entry(wt_path.clone()).or_insert_with(|| {
-                let fallback = wt_path.to_string_lossy().into_owned();
-                (dir_basename(&wt_path, &fallback), entry.head_oid)
-            });
+        if let Ok(entries) = parse_git_worktree_porcelain(&canonical_root) {
+            for entry in entries {
+                if entry.is_bare || entry.is_prunable || !entry.path.exists() {
+                    continue;
+                }
+                let Some(head_oid) = entry.head_oid else {
+                    continue;
+                };
+                let wt_path = entry
+                    .path
+                    .canonicalize()
+                    .unwrap_or_else(|_| entry.path.clone());
+                worktrees.entry(wt_path.clone()).or_insert_with(|| {
+                    let fallback = wt_path.to_string_lossy().into_owned();
+                    (dir_basename(&wt_path, &fallback), head_oid)
+                });
+            }
         }
     }
 
@@ -378,64 +386,6 @@ fn collect_worktrees(
 
     tracing::Span::current().record("worktree_count", count);
     Ok(count)
-}
-
-struct PorcelainWorktree {
-    path: PathBuf,
-    head_oid: Oid,
-}
-
-fn parse_git_worktree_porcelain(repo_root: &Path) -> Vec<PorcelainWorktree> {
-    let Ok(output) = Command::new("git")
-        .args(["worktree", "list", "--porcelain"])
-        .current_dir(repo_root)
-        .output()
-    else {
-        return Vec::new();
-    };
-    if !output.status.success() {
-        return Vec::new();
-    }
-
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mut result = Vec::new();
-    let mut current_path: Option<PathBuf> = None;
-    let mut current_oid: Option<Oid> = None;
-    let mut skip_entry = false;
-
-    for line in text.lines().chain(std::iter::once("")) {
-        let line = line.trim();
-        if line.is_empty() {
-            if !skip_entry {
-                if let (Some(path), Some(head_oid)) = (current_path.take(), current_oid.take()) {
-                    if path.exists() {
-                        result.push(PorcelainWorktree { path, head_oid });
-                    }
-                }
-            }
-            current_path = None;
-            current_oid = None;
-            skip_entry = false;
-            continue;
-        }
-
-        if let Some(rest) = line.strip_prefix("worktree ") {
-            current_path = Some(PathBuf::from(rest));
-        } else if let Some(rest) = line.strip_prefix("HEAD ") {
-            current_oid = Oid::from_str(rest).ok();
-        } else if line == "bare" || line.starts_with("prunable") {
-            skip_entry = true;
-        }
-    }
-
-    result
-}
-
-fn dir_basename(path: &Path, fallback: &str) -> String {
-    path.file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| fallback.to_string())
 }
 
 fn ref_kind_rank(kind: RefKind) -> u8 {

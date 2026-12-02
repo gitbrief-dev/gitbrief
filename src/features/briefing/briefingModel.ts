@@ -1,19 +1,43 @@
 import {
   type AiProviderKind,
+  type BriefingGenerationMode,
+  type BriefingGranularity,
   type BriefingHighlight_Serialize,
   type BriefingRequest,
+  type BriefingScenario,
+  type BriefingScopeOptions,
+  type ClosePrRequest,
   type CodeAnchor,
+  type CommitWalkthroughBriefing,
+  type CommitWalkthroughRequest,
   commands,
   type DiffTarget,
   type EffortLevel,
+  type FileStepPriority,
+  type FileWalkthroughBriefing,
+  type FileWalkthroughContextSummary,
+  type FileWalkthroughRequest,
   type GhContextItem,
+  type GhDiffSide,
+  type MergePrMethod,
+  type MergePrRequest,
   type ModelOption,
+  type OverviewChangeCategory,
+  type PostPrInlineCommentRequest,
+  type PostPrInlineCommentResult,
+  type PrActionResult,
+  type PrOverviewBriefing,
+  type PrOverviewRequest,
   type ProviderAuthStatus,
   type ProviderStatus,
+  type PrReviewVerdict,
+  type RecommendedCommitStep,
+  type RecommendedFileStep,
   type ReviewBriefing,
   type ReviewBriefing_Serialize,
   type SendFixRequest,
   type SendFixResult,
+  type SubmitPrReviewRequest,
   type VoiceReviewReply,
   type VoiceReviewRequest,
 } from "../../generated/bindings";
@@ -370,4 +394,1220 @@ export async function invokeAskReviewQuestion(
 
 export async function invokeSendFixToAgent(request: SendFixRequest): Promise<SendFixResult> {
   return commands.sendFixToAgent(request);
+}
+
+export const DEFAULT_BRIEFING_SCOPE: BriefingScopeOptions = {
+  include_pr_overview: true,
+  include_file_guide: true,
+  include_hunk_walkthrough: true,
+};
+
+export const DEFAULT_BRIEFING_MODE: BriefingGenerationMode = "on_demand";
+
+export const DEFAULT_BRIEFING_GRANULARITY: BriefingGranularity = "by_file";
+
+export const DEFAULT_BRIEFING_SCENARIO: BriefingScenario = "pr_review";
+
+export const BRIEFING_SCENARIO_LABELS: Record<BriefingScenario, string> = {
+  pr_review: "通常レビュー",
+  catch_up_range: "範囲キャッチアップ",
+  release_notes: "リリース差分要約",
+};
+
+export interface OverviewChangeCategoryMeta {
+  label: string;
+  badgeClass: string;
+}
+
+export const OVERVIEW_CHANGE_CATEGORY_META: Record<
+  OverviewChangeCategory,
+  OverviewChangeCategoryMeta
+> = {
+  new_feature: {
+    label: "新機能",
+    badgeClass: "border-emerald-500/45 bg-emerald-500/15 text-emerald-300",
+  },
+  bug_fix: {
+    label: "不具合修正",
+    badgeClass: "border-amber-500/45 bg-amber-500/15 text-amber-200",
+  },
+  improvement: {
+    label: "改善",
+    badgeClass: "border-sky-500/45 bg-sky-500/15 text-sky-300",
+  },
+  breaking_or_note: {
+    label: "注意点・影響",
+    badgeClass: "border-red-500/45 bg-red-500/15 text-red-200",
+  },
+};
+
+export function isUnitGranularity(granularity: BriefingGranularity): boolean {
+  return granularity === "by_commit" || granularity === "by_pull_request";
+}
+
+export function canUseUnitGranularity(
+  target: DiffTarget,
+  selectedItem: GhContextItem | null,
+  granularity?: BriefingGranularity,
+): boolean {
+  if (granularity === "by_file") {
+    return true;
+  }
+  return selectedItem?.kind === "pull_request" || target.kind !== "working_tree";
+}
+
+export function canUseByCommitGranularity(
+  target: DiffTarget,
+  selectedItem: GhContextItem | null,
+): boolean {
+  return canUseUnitGranularity(target, selectedItem, "by_commit");
+}
+
+export function formatTourUnitTitle(step: RecommendedCommitStep): string {
+  return step.pr_number ? `PR #${step.pr_number}` : step.short_oid;
+}
+
+export interface FileStepPriorityMeta {
+  label: string;
+  badgeClass: string;
+}
+
+export const FILE_STEP_PRIORITY_META: Record<FileStepPriority, FileStepPriorityMeta> = {
+  must_review: {
+    label: "要確認",
+    badgeClass: "border-emerald-500/45 bg-emerald-500/15 text-emerald-300",
+  },
+  related: {
+    label: "関連",
+    badgeClass: "border-sky-500/45 bg-sky-500/15 text-sky-300",
+  },
+  skip_recommended: {
+    label: "定型・スキップ推奨",
+    badgeClass: "border-[var(--gb-border)] bg-[var(--gb-elevated)] text-[var(--gb-muted)]",
+  },
+};
+
+export const PR_REVIEW_VERDICT_LABELS: Record<PrReviewVerdict, string> = {
+  approve: "Approve",
+  request_changes: "Request Changes",
+  comment: "Comment",
+};
+
+export const MERGE_PR_METHOD_LABELS: Record<MergePrMethod, string> = {
+  merge: "Merge commit",
+  squash: "Squash",
+  rebase: "Rebase",
+};
+
+export type SelectedGhKey = "none" | `${"pull_request" | "issue"}:${number}`;
+
+export function ghItemToKey(item: GhContextItem): SelectedGhKey {
+  return `${item.kind}:${item.number}`;
+}
+
+export function findGhItemByKey(
+  items: readonly GhContextItem[],
+  key: string,
+): GhContextItem | null {
+  if (key === "none") return null;
+  return items.find((item) => ghItemToKey(item) === key) ?? null;
+}
+
+export function hasAnyBriefingScope(scope: BriefingScopeOptions): boolean {
+  return scope.include_pr_overview || scope.include_file_guide || scope.include_hunk_walkthrough;
+}
+
+export function canDiscardEmptyInlineDraft(
+  messages: readonly InlineReviewMessage[],
+  draft: string,
+): boolean {
+  return messages.length === 0 && draft.trim().length === 0;
+}
+
+export function formatShortStepFileName(filePath: string): string {
+  const parts = filePath.split("/").filter(Boolean);
+  if (parts.length <= 2) return filePath;
+  return `${parts[parts.length - 2]}/${parts[parts.length - 1]}`;
+}
+
+export interface WalkthroughFileEntry {
+  step: RecommendedFileStep;
+  skipped: boolean;
+  reviewed: boolean;
+  loading: boolean;
+  error: string | null;
+  walkthrough: FileWalkthroughBriefing | null;
+}
+
+export interface CommitTourEntry {
+  step: RecommendedCommitStep;
+  skipped: boolean;
+  reviewed: boolean;
+  loading: boolean;
+  error: string | null;
+  walkthrough: CommitWalkthroughBriefing | null;
+  filesByPath: Record<string, WalkthroughFileEntry>;
+  fileOrderPaths: string[];
+}
+
+export interface ReviewedCommitContextSummary {
+  short_oid: string;
+  message_subject: string;
+  context_takeaway: string;
+}
+
+export type ActiveTourStep =
+  | { kind: "overview" }
+  | { kind: "commit_overview"; commitOid: string }
+  | { kind: "file"; filePath: string; commitOid?: string | null; activeHunkIndex: number };
+
+export interface BriefingTourState {
+  isOpen: boolean;
+  scope: BriefingScopeOptions;
+  mode: BriefingGenerationMode;
+  granularity: BriefingGranularity;
+  selectedGhItem: GhContextItem | null;
+  overview: PrOverviewBriefing | null;
+  overviewLoading: boolean;
+  overviewError: string | null;
+  overviewReviewed: boolean;
+  activeStep: ActiveTourStep;
+  filesByPath: Record<string, WalkthroughFileEntry>;
+  fileOrderPaths: string[];
+  commitOrderOids: string[];
+  commitsByOid: Record<string, CommitTourEntry>;
+}
+
+export interface TourTrailStep {
+  id: string;
+  kind: "overview" | "commit_overview" | "file";
+  stepNumber: number;
+  title: string;
+  filePath?: string;
+  commitOid?: string;
+  prNumber?: number | null;
+  unitTarget?: DiffTarget | null;
+  isCurrent: boolean;
+  reviewed: boolean;
+  skipped: boolean;
+  generated: boolean;
+  activeHunkIndex?: number;
+  totalHunks?: number;
+}
+
+export interface ModuleSidebarStepMeta {
+  stepIndex: number;
+  skipped: boolean;
+  reviewed: boolean;
+  priority: FileStepPriority;
+}
+
+export interface ActiveReviewThreadSummary {
+  anchor: CodeAnchor;
+  question: string;
+  answer?: string;
+}
+
+function buildFileEntriesFromOrder(fileOrder: readonly RecommendedFileStep[]): {
+  filesByPath: Record<string, WalkthroughFileEntry>;
+  fileOrderPaths: string[];
+} {
+  const filesByPath: Record<string, WalkthroughFileEntry> = {};
+  const fileOrderPaths: string[] = [];
+
+  for (const step of fileOrder) {
+    if (!filesByPath[step.file_path]) {
+      fileOrderPaths.push(step.file_path);
+    }
+    filesByPath[step.file_path] = {
+      step,
+      skipped: step.default_skip,
+      reviewed: false,
+      loading: false,
+      error: null,
+      walkthrough: null,
+    };
+  }
+
+  return { filesByPath, fileOrderPaths };
+}
+
+function buildActiveFileStep(
+  filePath: string,
+  activeHunkIndex: number,
+  commitOid?: string | null,
+): ActiveTourStep {
+  return commitOid
+    ? { kind: "file", filePath, commitOid, activeHunkIndex }
+    : { kind: "file", filePath, activeHunkIndex };
+}
+
+function findFirstActiveFilePathInMap(
+  fileOrderPaths: readonly string[],
+  filesByPath: Record<string, WalkthroughFileEntry>,
+): string | null {
+  return (
+    fileOrderPaths.find((path) => {
+      const entry = filesByPath[path];
+      return entry && !entry.skipped;
+    }) ?? null
+  );
+}
+
+function findLastActiveFilePathInMap(
+  fileOrderPaths: readonly string[],
+  filesByPath: Record<string, WalkthroughFileEntry>,
+): string | null {
+  for (let i = fileOrderPaths.length - 1; i >= 0; i -= 1) {
+    const path = fileOrderPaths[i];
+    const entry = filesByPath[path];
+    if (entry && !entry.skipped) {
+      return path;
+    }
+  }
+  return null;
+}
+
+function findAdjacentActiveFilePathInMap(
+  fileOrderPaths: readonly string[],
+  filesByPath: Record<string, WalkthroughFileEntry>,
+  currentFilePath: string,
+  direction: "prev" | "next",
+): string | null {
+  const currentIdx = fileOrderPaths.indexOf(currentFilePath);
+  if (currentIdx === -1) return null;
+  const delta = direction === "next" ? 1 : -1;
+  for (let i = currentIdx + delta; i >= 0 && i < fileOrderPaths.length; i += delta) {
+    const candidatePath = fileOrderPaths[i];
+    const entry = filesByPath[candidatePath];
+    if (entry && !entry.skipped) {
+      return candidatePath;
+    }
+  }
+  return null;
+}
+
+function findAdjacentActiveCommitOid(
+  state: BriefingTourState,
+  currentCommitOid: string,
+  direction: "prev" | "next",
+): string | null {
+  const currentIdx = state.commitOrderOids.indexOf(currentCommitOid);
+  if (currentIdx === -1) return null;
+  const delta = direction === "next" ? 1 : -1;
+  for (let i = currentIdx + delta; i >= 0 && i < state.commitOrderOids.length; i += delta) {
+    const candidateOid = state.commitOrderOids[i];
+    const entry = state.commitsByOid[candidateOid];
+    if (entry && !entry.skipped) {
+      return candidateOid;
+    }
+  }
+  return null;
+}
+
+function resolveScopedCommitOid(
+  state: BriefingTourState,
+  explicitCommitOid?: string | null,
+): string | null {
+  if (explicitCommitOid !== undefined) {
+    return explicitCommitOid;
+  }
+  if (!isUnitGranularity(state.granularity)) {
+    return null;
+  }
+  if (state.activeStep.kind === "commit_overview") {
+    return state.activeStep.commitOid;
+  }
+  if (state.activeStep.kind === "file") {
+    return state.activeStep.commitOid ?? null;
+  }
+  return null;
+}
+
+function updateScopedFileEntry(
+  state: BriefingTourState,
+  filePath: string,
+  commitOid: string | null | undefined,
+  updater: (entry: WalkthroughFileEntry) => WalkthroughFileEntry,
+): BriefingTourState {
+  const targetCommitOid = resolveScopedCommitOid(state, commitOid);
+  if (targetCommitOid) {
+    const commitEntry = state.commitsByOid[targetCommitOid];
+    const existing = commitEntry?.filesByPath[filePath];
+    if (!commitEntry || !existing) return state;
+    return {
+      ...state,
+      commitsByOid: {
+        ...state.commitsByOid,
+        [targetCommitOid]: {
+          ...commitEntry,
+          filesByPath: {
+            ...commitEntry.filesByPath,
+            [filePath]: updater(existing),
+          },
+        },
+      },
+    };
+  }
+  const existing = state.filesByPath[filePath];
+  if (!existing) return state;
+  return {
+    ...state,
+    filesByPath: {
+      ...state.filesByPath,
+      [filePath]: updater(existing),
+    },
+  };
+}
+
+function markCommitReviewed(state: BriefingTourState, commitOid: string): BriefingTourState {
+  const commitEntry = state.commitsByOid[commitOid];
+  if (!commitEntry || commitEntry.reviewed) return state;
+  return {
+    ...state,
+    commitsByOid: {
+      ...state.commitsByOid,
+      [commitOid]: {
+        ...commitEntry,
+        reviewed: true,
+      },
+    },
+  };
+}
+
+export function createInitialTourState(params: {
+  overview: PrOverviewBriefing;
+  scope?: BriefingScopeOptions;
+  mode?: BriefingGenerationMode;
+  granularity?: BriefingGranularity;
+  selectedGhItem?: GhContextItem | null;
+  isOpen?: boolean;
+}): BriefingTourState {
+  const scope = params.scope ?? DEFAULT_BRIEFING_SCOPE;
+  const mode = params.mode ?? DEFAULT_BRIEFING_MODE;
+  const granularity =
+    params.granularity ?? params.overview.granularity ?? DEFAULT_BRIEFING_GRANULARITY;
+  const { filesByPath, fileOrderPaths } = buildFileEntriesFromOrder(params.overview.file_order);
+
+  const commitsByOid: Record<string, CommitTourEntry> = {};
+  const commitOrderOids: string[] = [];
+  for (const step of params.overview.commit_order ?? []) {
+    if (!commitsByOid[step.oid]) {
+      commitOrderOids.push(step.oid);
+    }
+    commitsByOid[step.oid] = {
+      step,
+      skipped: step.default_skip,
+      reviewed: false,
+      loading: false,
+      error: null,
+      walkthrough: null,
+      filesByPath: {},
+      fileOrderPaths: [],
+    };
+  }
+
+  let activeStep: ActiveTourStep;
+  if (isUnitGranularity(granularity)) {
+    const firstActiveCommit =
+      commitOrderOids.find((oid) => !commitsByOid[oid]?.skipped) ?? commitOrderOids[0] ?? null;
+    activeStep =
+      scope.include_pr_overview || !firstActiveCommit
+        ? { kind: "overview" }
+        : { kind: "commit_overview", commitOid: firstActiveCommit };
+  } else {
+    const firstActive =
+      fileOrderPaths.find((path) => !filesByPath[path]?.skipped) ?? fileOrderPaths[0] ?? null;
+    activeStep =
+      scope.include_pr_overview || !firstActive
+        ? { kind: "overview" }
+        : { kind: "file", filePath: firstActive, activeHunkIndex: 1 };
+  }
+
+  return {
+    isOpen: params.isOpen ?? true,
+    scope,
+    mode,
+    granularity,
+    selectedGhItem: params.selectedGhItem ?? null,
+    overview: params.overview,
+    overviewLoading: false,
+    overviewError: null,
+    overviewReviewed: false,
+    activeStep,
+    filesByPath,
+    fileOrderPaths,
+    commitOrderOids,
+    commitsByOid,
+  };
+}
+
+export function findFirstActiveCommitOid(state: BriefingTourState): string | null {
+  return (
+    state.commitOrderOids.find((oid) => {
+      const entry = state.commitsByOid[oid];
+      return entry && !entry.skipped;
+    }) ?? null
+  );
+}
+
+export function findFirstActiveFilePath(
+  state: BriefingTourState,
+  commitOid?: string | null,
+): string | null {
+  const targetCommitOid = resolveScopedCommitOid(state, commitOid);
+  if (targetCommitOid) {
+    const commitEntry = state.commitsByOid[targetCommitOid];
+    if (!commitEntry) return null;
+    return findFirstActiveFilePathInMap(commitEntry.fileOrderPaths, commitEntry.filesByPath);
+  }
+  return findFirstActiveFilePathInMap(state.fileOrderPaths, state.filesByPath);
+}
+
+export function buildTourTrailSteps(state: BriefingTourState): TourTrailStep[] {
+  const steps: TourTrailStep[] = [];
+  let nextStepNumber = 1;
+
+  if (state.scope.include_pr_overview) {
+    steps.push({
+      id: "overview",
+      kind: "overview",
+      stepNumber: nextStepNumber,
+      title: "PR全体",
+      isCurrent: state.activeStep.kind === "overview",
+      reviewed: state.overviewReviewed,
+      skipped: false,
+      generated: Boolean(state.overview),
+    });
+    nextStepNumber += 1;
+  }
+
+  if (isUnitGranularity(state.granularity)) {
+    for (const commitOid of state.commitOrderOids) {
+      const commitEntry = state.commitsByOid[commitOid];
+      if (!commitEntry) continue;
+      steps.push({
+        id: `commit:${commitOid}`,
+        kind: "commit_overview",
+        stepNumber: nextStepNumber,
+        title: formatTourUnitTitle(commitEntry.step),
+        commitOid,
+        ...(commitEntry.step.pr_number != null ? { prNumber: commitEntry.step.pr_number } : {}),
+        ...(commitEntry.step.unit_target ? { unitTarget: commitEntry.step.unit_target } : {}),
+        isCurrent:
+          state.activeStep.kind === "commit_overview" && state.activeStep.commitOid === commitOid,
+        reviewed: commitEntry.reviewed,
+        skipped: commitEntry.skipped,
+        generated: Boolean(commitEntry.walkthrough),
+      });
+      nextStepNumber += 1;
+
+      for (const filePath of commitEntry.fileOrderPaths) {
+        const fileEntry = commitEntry.filesByPath[filePath];
+        if (!fileEntry) continue;
+        const isCurrent =
+          state.activeStep.kind === "file" &&
+          state.activeStep.filePath === filePath &&
+          state.activeStep.commitOid === commitOid;
+        const totalHunks = fileEntry.walkthrough?.hunks.length ?? 0;
+        steps.push({
+          id: `commit:${commitOid}:file:${filePath}`,
+          kind: "file",
+          stepNumber: nextStepNumber,
+          title: formatShortStepFileName(filePath),
+          filePath,
+          commitOid,
+          isCurrent,
+          reviewed: fileEntry.reviewed,
+          skipped: commitEntry.skipped || fileEntry.skipped,
+          generated: Boolean(fileEntry.walkthrough),
+          activeHunkIndex:
+            isCurrent && state.activeStep.kind === "file"
+              ? state.activeStep.activeHunkIndex
+              : undefined,
+          totalHunks: totalHunks > 0 ? totalHunks : undefined,
+        });
+        nextStepNumber += 1;
+      }
+    }
+    return steps;
+  }
+
+  for (const filePath of state.fileOrderPaths) {
+    const entry = state.filesByPath[filePath];
+    if (!entry) continue;
+    const isCurrent = state.activeStep.kind === "file" && state.activeStep.filePath === filePath;
+    const totalHunks = entry.walkthrough?.hunks.length ?? 0;
+    steps.push({
+      id: filePath,
+      kind: "file",
+      stepNumber: nextStepNumber,
+      title: formatShortStepFileName(filePath),
+      filePath,
+      isCurrent,
+      reviewed: entry.reviewed,
+      skipped: entry.skipped,
+      generated: Boolean(entry.walkthrough),
+      activeHunkIndex:
+        isCurrent && state.activeStep.kind === "file"
+          ? state.activeStep.activeHunkIndex
+          : undefined,
+      totalHunks: totalHunks > 0 ? totalHunks : undefined,
+    });
+    nextStepNumber += 1;
+  }
+
+  return steps;
+}
+
+export function toggleTourCommitSkip(
+  state: BriefingTourState,
+  commitOid: string,
+): BriefingTourState {
+  const existing = state.commitsByOid[commitOid];
+  if (!existing) return state;
+  return {
+    ...state,
+    commitsByOid: {
+      ...state.commitsByOid,
+      [commitOid]: {
+        ...existing,
+        skipped: !existing.skipped,
+      },
+    },
+  };
+}
+
+export function setCommitWalkthroughLoading(
+  state: BriefingTourState,
+  commitOid: string,
+  loading: boolean,
+  error: string | null = null,
+): BriefingTourState {
+  const existing = state.commitsByOid[commitOid];
+  if (!existing) return state;
+  return {
+    ...state,
+    commitsByOid: {
+      ...state.commitsByOid,
+      [commitOid]: {
+        ...existing,
+        loading,
+        error,
+      },
+    },
+  };
+}
+
+export function applyCommitWalkthroughResult(
+  state: BriefingTourState,
+  commitOid: string,
+  walkthrough: CommitWalkthroughBriefing,
+): BriefingTourState {
+  const existing = state.commitsByOid[commitOid];
+  if (!existing) return state;
+  const { filesByPath, fileOrderPaths } = buildFileEntriesFromOrder(walkthrough.file_order);
+  return {
+    ...state,
+    commitsByOid: {
+      ...state.commitsByOid,
+      [commitOid]: {
+        ...existing,
+        loading: false,
+        error: null,
+        walkthrough,
+        filesByPath,
+        fileOrderPaths,
+      },
+    },
+  };
+}
+
+export function toggleTourFileSkip(
+  state: BriefingTourState,
+  filePath: string,
+  commitOid?: string | null,
+): BriefingTourState {
+  return updateScopedFileEntry(state, filePath, commitOid, (existing) => ({
+    ...existing,
+    skipped: !existing.skipped,
+  }));
+}
+
+export function selectTourStep(
+  state: BriefingTourState,
+  target:
+    | { kind: "overview" }
+    | { kind: "commit_overview"; commitOid: string }
+    | { kind: "file"; filePath: string; commitOid?: string | null; hunkIndex?: number },
+): BriefingTourState {
+  if (target.kind === "overview") {
+    if (!state.scope.include_pr_overview) return state;
+    return {
+      ...state,
+      activeStep: { kind: "overview" },
+    };
+  }
+
+  if (target.kind === "commit_overview") {
+    if (!state.commitsByOid[target.commitOid]) return state;
+    return {
+      ...state,
+      activeStep: { kind: "commit_overview", commitOid: target.commitOid },
+    };
+  }
+
+  let resolvedCommitOid: string | null = null;
+  let entry: WalkthroughFileEntry | undefined;
+
+  if (target.commitOid) {
+    resolvedCommitOid = target.commitOid;
+    entry = state.commitsByOid[target.commitOid]?.filesByPath[target.filePath];
+  } else if (target.commitOid === undefined && isUnitGranularity(state.granularity)) {
+    const activeCommitOid =
+      state.activeStep.kind === "commit_overview"
+        ? state.activeStep.commitOid
+        : state.activeStep.kind === "file"
+          ? (state.activeStep.commitOid ?? null)
+          : null;
+    if (activeCommitOid && state.commitsByOid[activeCommitOid]?.filesByPath[target.filePath]) {
+      resolvedCommitOid = activeCommitOid;
+      entry = state.commitsByOid[activeCommitOid].filesByPath[target.filePath];
+    } else {
+      for (const oid of state.commitOrderOids) {
+        const candidate = state.commitsByOid[oid]?.filesByPath[target.filePath];
+        if (candidate) {
+          resolvedCommitOid = oid;
+          entry = candidate;
+          break;
+        }
+      }
+    }
+  } else {
+    entry = state.filesByPath[target.filePath];
+  }
+
+  if (!entry) return state;
+  const firstHunkIndex = entry.walkthrough?.hunks[0]?.index ?? 1;
+  return {
+    ...state,
+    activeStep: buildActiveFileStep(
+      target.filePath,
+      target.hunkIndex ?? firstHunkIndex,
+      resolvedCommitOid,
+    ),
+  };
+}
+
+export function markCurrentTourStepReviewed(state: BriefingTourState): BriefingTourState {
+  if (state.activeStep.kind === "overview") {
+    return {
+      ...state,
+      overviewReviewed: true,
+    };
+  }
+  if (state.activeStep.kind === "commit_overview") {
+    return markCommitReviewed(state, state.activeStep.commitOid);
+  }
+  const { filePath, commitOid } = state.activeStep;
+  return updateScopedFileEntry(state, filePath, commitOid ?? null, (entry) => ({
+    ...entry,
+    reviewed: true,
+  }));
+}
+
+export function navigateTourStep(
+  state: BriefingTourState,
+  direction: "prev" | "next",
+): BriefingTourState {
+  if (state.activeStep.kind === "overview") {
+    if (direction === "prev") return state;
+    if (isUnitGranularity(state.granularity)) {
+      const firstCommitOid = findFirstActiveCommitOid(state);
+      return firstCommitOid
+        ? selectTourStep(state, { kind: "commit_overview", commitOid: firstCommitOid })
+        : state;
+    }
+    const firstFile = findFirstActiveFilePath(state);
+    if (!firstFile) return state;
+    return selectTourStep(state, { kind: "file", filePath: firstFile });
+  }
+
+  if (state.activeStep.kind === "commit_overview") {
+    const { commitOid } = state.activeStep;
+    const commitEntry = state.commitsByOid[commitOid];
+    if (direction === "next") {
+      const firstFile = commitEntry
+        ? findFirstActiveFilePathInMap(commitEntry.fileOrderPaths, commitEntry.filesByPath)
+        : null;
+      if (firstFile) {
+        return selectTourStep(state, { kind: "file", filePath: firstFile, commitOid });
+      }
+      const nextCommitOid = findAdjacentActiveCommitOid(state, commitOid, "next");
+      return nextCommitOid
+        ? selectTourStep(state, { kind: "commit_overview", commitOid: nextCommitOid })
+        : state;
+    }
+
+    const prevCommitOid = findAdjacentActiveCommitOid(state, commitOid, "prev");
+    if (prevCommitOid) {
+      const prevCommit = state.commitsByOid[prevCommitOid];
+      const lastFile = prevCommit
+        ? findLastActiveFilePathInMap(prevCommit.fileOrderPaths, prevCommit.filesByPath)
+        : null;
+      return lastFile
+        ? selectTourStep(state, { kind: "file", filePath: lastFile, commitOid: prevCommitOid })
+        : selectTourStep(state, { kind: "commit_overview", commitOid: prevCommitOid });
+    }
+    if (state.scope.include_pr_overview) {
+      return selectTourStep(state, { kind: "overview" });
+    }
+    return state;
+  }
+
+  if (state.activeStep.commitOid) {
+    const { commitOid, filePath } = state.activeStep;
+    const commitEntry = state.commitsByOid[commitOid];
+    if (!commitEntry) return state;
+    const adjacentFile = findAdjacentActiveFilePathInMap(
+      commitEntry.fileOrderPaths,
+      commitEntry.filesByPath,
+      filePath,
+      direction,
+    );
+    if (adjacentFile) {
+      return selectTourStep(state, { kind: "file", filePath: adjacentFile, commitOid });
+    }
+    if (direction === "prev") {
+      return selectTourStep(state, { kind: "commit_overview", commitOid });
+    }
+    const nextCommitOid = findAdjacentActiveCommitOid(state, commitOid, "next");
+    return nextCommitOid
+      ? selectTourStep(state, { kind: "commit_overview", commitOid: nextCommitOid })
+      : state;
+  }
+
+  const adjacentFile = findAdjacentActiveFilePathInMap(
+    state.fileOrderPaths,
+    state.filesByPath,
+    state.activeStep.filePath,
+    direction,
+  );
+  if (adjacentFile) {
+    return selectTourStep(state, { kind: "file", filePath: adjacentFile });
+  }
+  if (direction === "prev" && state.scope.include_pr_overview) {
+    return selectTourStep(state, { kind: "overview" });
+  }
+  return state;
+}
+
+function advanceAfterCommitFileAction(
+  state: BriefingTourState,
+  commitOid: string,
+  currentFilePath: string,
+): BriefingTourState {
+  const commitEntry = state.commitsByOid[commitOid];
+  if (!commitEntry) return state;
+  const nextFile = findAdjacentActiveFilePathInMap(
+    commitEntry.fileOrderPaths,
+    commitEntry.filesByPath,
+    currentFilePath,
+    "next",
+  );
+  if (nextFile) {
+    return selectTourStep(state, { kind: "file", filePath: nextFile, commitOid });
+  }
+  const reviewedCommitState = markCommitReviewed(state, commitOid);
+  const nextCommitOid = findAdjacentActiveCommitOid(reviewedCommitState, commitOid, "next");
+  return nextCommitOid
+    ? selectTourStep(reviewedCommitState, { kind: "commit_overview", commitOid: nextCommitOid })
+    : reviewedCommitState;
+}
+
+export function skipCurrentTourCommitAndAdvance(
+  state: BriefingTourState,
+  targetCommitOid?: string,
+): BriefingTourState {
+  const commitOid =
+    targetCommitOid ??
+    (state.activeStep.kind === "commit_overview"
+      ? state.activeStep.commitOid
+      : state.activeStep.kind === "file"
+        ? (state.activeStep.commitOid ?? null)
+        : null);
+  if (!commitOid) return state;
+  const commitEntry = state.commitsByOid[commitOid];
+  if (!commitEntry) return state;
+
+  const updated: BriefingTourState = {
+    ...state,
+    commitsByOid: {
+      ...state.commitsByOid,
+      [commitOid]: {
+        ...commitEntry,
+        skipped: true,
+      },
+    },
+  };
+
+  const isActiveCommit =
+    (updated.activeStep.kind === "commit_overview" && updated.activeStep.commitOid === commitOid) ||
+    (updated.activeStep.kind === "file" && updated.activeStep.commitOid === commitOid);
+  if (!isActiveCommit) {
+    return updated;
+  }
+
+  const nextCommitOid = findAdjacentActiveCommitOid(updated, commitOid, "next");
+  return nextCommitOid
+    ? selectTourStep(updated, { kind: "commit_overview", commitOid: nextCommitOid })
+    : updated;
+}
+
+export function skipCurrentTourFileAndAdvance(state: BriefingTourState): BriefingTourState {
+  if (state.activeStep.kind !== "file") return state;
+  const { filePath, commitOid } = state.activeStep;
+  const updated = updateScopedFileEntry(state, filePath, commitOid ?? null, (entry) => ({
+    ...entry,
+    skipped: true,
+  }));
+  if (updated === state) return state;
+
+  if (commitOid) {
+    return advanceAfterCommitFileAction(updated, commitOid, filePath);
+  }
+
+  const nextFile = findAdjacentActiveFilePathInMap(
+    updated.fileOrderPaths,
+    updated.filesByPath,
+    filePath,
+    "next",
+  );
+  return nextFile ? selectTourStep(updated, { kind: "file", filePath: nextFile }) : updated;
+}
+
+export function confirmCurrentHunkAndAdvance(state: BriefingTourState): BriefingTourState {
+  if (state.activeStep.kind === "overview") {
+    const reviewed = markCurrentTourStepReviewed(state);
+    return navigateTourStep(reviewed, "next");
+  }
+
+  if (state.activeStep.kind === "commit_overview") {
+    const commitEntry = state.commitsByOid[state.activeStep.commitOid];
+    const firstActiveFile = commitEntry
+      ? findFirstActiveFilePathInMap(commitEntry.fileOrderPaths, commitEntry.filesByPath)
+      : null;
+    if (firstActiveFile) {
+      return navigateTourStep(state, "next");
+    }
+    const reviewed = markCurrentTourStepReviewed(state);
+    return navigateTourStep(reviewed, "next");
+  }
+
+  const { filePath, commitOid, activeHunkIndex } = state.activeStep;
+  const entry = commitOid
+    ? state.commitsByOid[commitOid]?.filesByPath[filePath]
+    : state.filesByPath[filePath];
+  const hunks = entry?.walkthrough?.hunks ?? [];
+  if (hunks.length > 0) {
+    const pos = hunks.findIndex((h) => h.index === activeHunkIndex);
+    if (pos >= 0 && pos + 1 < hunks.length) {
+      return {
+        ...state,
+        activeStep: buildActiveFileStep(filePath, hunks[pos + 1].index, commitOid),
+      };
+    }
+  }
+
+  const reviewed = markCurrentTourStepReviewed(state);
+  if (commitOid) {
+    return advanceAfterCommitFileAction(reviewed, commitOid, filePath);
+  }
+  return navigateTourStep(reviewed, "next");
+}
+
+export function setFileWalkthroughLoading(
+  state: BriefingTourState,
+  filePath: string,
+  loading: boolean,
+  error: string | null = null,
+  commitOid?: string | null,
+): BriefingTourState {
+  return updateScopedFileEntry(state, filePath, commitOid, (entry) => ({
+    ...entry,
+    loading,
+    error,
+  }));
+}
+
+export function applyFileWalkthroughResult(
+  state: BriefingTourState,
+  filePath: string,
+  walkthrough: FileWalkthroughBriefing,
+  commitOid?: string | null,
+): BriefingTourState {
+  const targetCommitOid = resolveScopedCommitOid(state, commitOid);
+  const updated = updateScopedFileEntry(state, filePath, targetCommitOid, (entry) => ({
+    ...entry,
+    loading: false,
+    error: null,
+    walkthrough,
+  }));
+  if (updated === state) return state;
+
+  const firstHunkIndex = walkthrough.hunks[0]?.index ?? 1;
+  const isCurrentFile =
+    updated.activeStep.kind === "file" &&
+    updated.activeStep.filePath === filePath &&
+    (updated.activeStep.commitOid ?? null) === (targetCommitOid ?? null);
+
+  if (!isCurrentFile) {
+    return updated;
+  }
+
+  return {
+    ...updated,
+    activeStep: buildActiveFileStep(filePath, firstHunkIndex, targetCommitOid),
+  };
+}
+
+export function buildPrGoalContext(overview: PrOverviewBriefing | null): string {
+  if (!overview) return "";
+  return [overview.title, overview.who_and_problem, overview.overall_approach]
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .join("\n");
+}
+
+export function buildReviewedCommitsContext(
+  state: BriefingTourState,
+  excludeCommitOid?: string,
+): ReviewedCommitContextSummary[] {
+  const summaries: ReviewedCommitContextSummary[] = [];
+  for (const oid of state.commitOrderOids) {
+    if (excludeCommitOid && oid === excludeCommitOid) continue;
+    const entry = state.commitsByOid[oid];
+    if (!entry || entry.skipped || !entry.reviewed) continue;
+    const takeaway = entry.walkthrough?.context_takeaway.trim() || entry.step.reason.trim();
+    summaries.push({
+      short_oid: entry.step.short_oid,
+      message_subject: entry.step.message_subject,
+      context_takeaway: takeaway,
+    });
+  }
+  return summaries;
+}
+
+export function formatReviewedCommitsForRequest(
+  state: BriefingTourState,
+  excludeCommitOid?: string,
+): string[] {
+  return buildReviewedCommitsContext(state, excludeCommitOid).map((item) =>
+    item.context_takeaway
+      ? `${item.short_oid} (${item.message_subject}): ${item.context_takeaway}`
+      : `${item.short_oid} (${item.message_subject})`,
+  );
+}
+
+export function buildReviewedContexts(
+  state: BriefingTourState,
+  excludeFilePath?: string,
+  commitOid?: string | null,
+): FileWalkthroughContextSummary[] {
+  const targetCommitOid = resolveScopedCommitOid(state, commitOid);
+  const commitEntry = targetCommitOid ? state.commitsByOid[targetCommitOid] : null;
+  const fileOrderPaths = commitEntry ? commitEntry.fileOrderPaths : state.fileOrderPaths;
+  const filesByPath = commitEntry ? commitEntry.filesByPath : state.filesByPath;
+
+  const summaries: FileWalkthroughContextSummary[] = [];
+  for (const filePath of fileOrderPaths) {
+    if (excludeFilePath && filePath === excludeFilePath) continue;
+    const entry = filesByPath[filePath];
+    const takeaway = entry?.walkthrough?.context_takeaway.trim();
+    if (takeaway) {
+      summaries.push({ file_path: filePath, summary: takeaway });
+    }
+  }
+  return summaries;
+}
+
+export function buildTourStepsByPath(
+  state: BriefingTourState,
+): Record<string, ModuleSidebarStepMeta> {
+  const targetCommitOid =
+    state.activeStep.kind === "commit_overview"
+      ? state.activeStep.commitOid
+      : state.activeStep.kind === "file"
+        ? (state.activeStep.commitOid ?? null)
+        : null;
+  const commitEntry = targetCommitOid ? state.commitsByOid[targetCommitOid] : null;
+  const filesByPath = commitEntry ? commitEntry.filesByPath : state.filesByPath;
+  const fileOrderPaths = commitEntry ? commitEntry.fileOrderPaths : state.fileOrderPaths;
+
+  const map: Record<string, ModuleSidebarStepMeta> = {};
+  for (const filePath of fileOrderPaths) {
+    const entry = filesByPath[filePath];
+    if (!entry) continue;
+    map[filePath] = {
+      stepIndex: entry.step.step_index,
+      skipped: entry.skipped,
+      reviewed: entry.reviewed,
+      priority: entry.step.priority,
+    };
+  }
+  return map;
+}
+
+export function formatReviewThreadQuote(thread: ActiveReviewThreadSummary): string {
+  const chip = formatCodeAnchorChip(thread.anchor);
+  const lines = [`> **${chip}**`, `> Q: ${thread.question.trim()}`];
+  if (thread.answer?.trim()) {
+    lines.push(`> A: ${thread.answer.trim()}`);
+  }
+  return lines.join("\n");
+}
+
+export function buildLgtmReviewRequest(repoPath: string, prNumber: number): SubmitPrReviewRequest {
+  return {
+    repo_path: repoPath,
+    pr_number: prNumber,
+    verdict: "approve",
+    body: "LGTM",
+  };
+}
+
+export function isPrClosedOrMergedResult(result: PrActionResult | null | undefined): boolean {
+  if (!result) return false;
+  const normalized = result.action.trim().toLowerCase();
+  return (
+    normalized === "merge" ||
+    normalized === "merged" ||
+    normalized === "close" ||
+    normalized === "closed"
+  );
+}
+
+export async function invokeGeneratePrOverview(
+  request: PrOverviewRequest,
+): Promise<PrOverviewBriefing> {
+  return commands.generatePrOverview(request);
+}
+
+export async function invokeGenerateCommitWalkthrough(
+  request: CommitWalkthroughRequest,
+): Promise<CommitWalkthroughBriefing> {
+  return commands.generateCommitWalkthrough(request);
+}
+
+export async function invokeGenerateFileWalkthrough(
+  request: FileWalkthroughRequest,
+): Promise<FileWalkthroughBriefing> {
+  return commands.generateFileWalkthrough(request);
+}
+
+export async function invokeSubmitPrReview(
+  request: SubmitPrReviewRequest,
+): Promise<PrActionResult> {
+  return commands.submitPrReview(request);
+}
+
+export async function invokeMergePullRequest(request: MergePrRequest): Promise<PrActionResult> {
+  return commands.mergePullRequest(request);
+}
+
+export async function invokeClosePullRequest(request: ClosePrRequest): Promise<PrActionResult> {
+  return commands.closePullRequest(request);
+}
+
+export type InlineReviewCardMode = "ai" | "github";
+
+export function filterOpenPullRequests(
+  items: readonly GhContextItem[] | undefined,
+): GhContextItem[] {
+  if (!items || items.length === 0) return [];
+  return items.filter(
+    (item) => item.kind === "pull_request" && item.state.trim().toUpperCase() === "OPEN",
+  );
+}
+
+export function isSuggestionSupportedOnSide(side: GhDiffSide): boolean {
+  return side === "right";
+}
+
+export function formatDiffSideLabel(side: GhDiffSide): string {
+  return side === "right" ? "RIGHT（追加/現在側）" : "LEFT（削除側）";
+}
+
+export function formatGhSuggestionBlock(code: string): string {
+  const normalized = code.replace(/\r\n/g, "\n").replace(/\n$/, "");
+  const fence = normalized.includes("```") ? "````" : "```";
+  return normalized.length > 0
+    ? `${fence}suggestion\n${normalized}\n${fence}`
+    : `${fence}suggestion\n${fence}`;
+}
+
+export function buildGhInlineCommentBody(params: {
+  comment: string;
+  suggestionEnabled: boolean;
+  suggestionCode: string;
+  side: GhDiffSide;
+}): string {
+  const trimmedComment = params.comment.trim();
+  if (!params.suggestionEnabled || !isSuggestionSupportedOnSide(params.side)) {
+    return trimmedComment;
+  }
+  if (/```+suggestion\b/.test(trimmedComment)) {
+    return trimmedComment;
+  }
+  const suggestionBlock = formatGhSuggestionBlock(params.suggestionCode);
+  return trimmedComment ? `${trimmedComment}\n\n${suggestionBlock}` : suggestionBlock;
+}
+
+export function hasInlineCardDraftContent(params: {
+  aiDraft: string;
+  ghComment: string;
+  ghSuggestionEnabled: boolean;
+}): boolean {
+  return (
+    params.aiDraft.trim().length > 0 ||
+    params.ghComment.trim().length > 0 ||
+    params.ghSuggestionEnabled
+  );
+}
+
+export function resolveInlineDraftTextForParent(params: {
+  aiDraft: string;
+  ghComment: string;
+  ghSuggestionEnabled: boolean;
+  ghSuggestionCode: string;
+}): string {
+  if (params.aiDraft.trim().length > 0) return params.aiDraft;
+  if (params.ghComment.trim().length > 0) return params.ghComment;
+  if (params.ghSuggestionEnabled) {
+    return params.ghSuggestionCode.trim().length > 0 ? params.ghSuggestionCode : "suggestion";
+  }
+  return "";
+}
+
+export function buildPreviewPostPrInlineCommentResult(
+  request: PostPrInlineCommentRequest,
+  prUrl?: string | null,
+): PostPrInlineCommentResult {
+  const anchorLabel = formatCodeAnchorLines({
+    file_path: request.file_path,
+    start_line: request.start_line,
+    end_line: request.end_line,
+  });
+  return {
+    comment_id: null,
+    pr_number: request.pr_number,
+    url: isSafeExternalUrl(prUrl) ? prUrl : null,
+    summary: `[Preview] PR #${request.pr_number} (${request.file_path} ${anchorLabel} · ${request.side.toUpperCase()}) への GitHub インラインコメントをプレビュー送信しました。`,
+  };
+}
+
+export async function invokePostPrInlineComment(
+  request: PostPrInlineCommentRequest,
+): Promise<PostPrInlineCommentResult> {
+  return commands.postPrInlineComment(request);
 }

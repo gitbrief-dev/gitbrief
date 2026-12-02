@@ -74,14 +74,42 @@ impl AiProvider for AgyProvider {
 
     #[tracing::instrument(skip_all, fields(provider = "agy"))]
     fn check_status(&self) -> Result<ProviderStatus, AppError> {
+        let parent_span = tracing::Span::current();
         let version_args = vec!["--version".to_string()];
-        let version_out = match self.runner.run(&CliInvocation {
-            provider: AiProviderKind::Agy,
-            command_kind: "version",
-            binary: "agy",
-            args: &version_args,
-            current_dir: None,
-        }) {
+        let models_args = vec!["models".to_string()];
+
+        let (version_res, models_res) = std::thread::scope(|scope| {
+            let version_span = parent_span.clone();
+            let version_args_ref = &version_args;
+            let version_handle = scope.spawn(move || {
+                let _entered = version_span.enter();
+                self.runner.run(&CliInvocation {
+                    provider: AiProviderKind::Agy,
+                    command_kind: "version",
+                    binary: "agy",
+                    args: version_args_ref,
+                    current_dir: None,
+                })
+            });
+
+            let models_res = self.runner.run(&CliInvocation {
+                provider: AiProviderKind::Agy,
+                command_kind: "models",
+                binary: "agy",
+                args: &models_args,
+                current_dir: None,
+            });
+
+            let version_res = version_handle.join().unwrap_or_else(|_| {
+                Err(CliRunError::Io(
+                    "agy version check thread panicked".to_string(),
+                ))
+            });
+
+            (version_res, models_res)
+        });
+
+        let version_out = match version_res {
             Ok(out) => out,
             Err(CliRunError::NotFound) => {
                 return Ok(ProviderStatus {
@@ -97,14 +125,7 @@ impl AiProvider for AgyProvider {
 
         let cli_version = parse_version_line(&version_out.stdout);
 
-        let models_args = vec!["models".to_string()];
-        let models_out = match self.runner.run(&CliInvocation {
-            provider: AiProviderKind::Agy,
-            command_kind: "models",
-            binary: "agy",
-            args: &models_args,
-            current_dir: None,
-        }) {
+        let models_out = match models_res {
             Ok(out) => out,
             Err(CliRunError::NotFound) => {
                 return Ok(ProviderStatus {

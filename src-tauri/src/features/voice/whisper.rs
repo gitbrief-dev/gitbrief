@@ -84,22 +84,22 @@ fn run_whisper_inference(
 ) -> Result<TranscriptionResult, AppError> {
     if !model_path.is_file() {
         return Err(AppError::IoError(format!(
-            "Whisper model file does not exist: {}",
+            "音声認識モデルファイルが存在しません: {}",
             model_path.display()
         )));
     }
     if samples_16k_mono.is_empty() {
         return Err(AppError::IoError(
-            "Cannot transcribe empty PCM audio buffer".into(),
+            "空の音声バッファは文字起こしできません".into(),
         ));
     }
 
     WHISPER_LOGGING_ONCE.call_once(install_logging_hooks);
 
     let cache = WHISPER_CONTEXT_CACHE.get_or_init(|| Mutex::new(None));
-    let mut guard = cache
-        .lock()
-        .map_err(|_| AppError::IoError("Whisper context cache lock was poisoned".into()))?;
+    let mut guard = cache.lock().map_err(|_| {
+        AppError::IoError("音声認識コンテキストのキャッシュロックが破損しました".into())
+    })?;
 
     let needs_reload = guard
         .as_ref()
@@ -109,7 +109,7 @@ fn run_whisper_inference(
         let ctx = WhisperContext::new_with_params(model_path, WhisperContextParameters::default())
             .map_err(|err| {
                 AppError::IoError(format!(
-                    "Failed to load Whisper model {}: {err}",
+                    "音声認識モデルの読み込みに失敗しました {}: {err}",
                     model_path.display()
                 ))
             })?;
@@ -121,11 +121,11 @@ fn run_whisper_inference(
 
     let ctx = &guard
         .as_ref()
-        .expect("cached WhisperContext must exist after load")
+        .expect("cached voice recognition context must exist after load")
         .ctx;
 
     let mut state = ctx.create_state().map_err(|err| {
-        AppError::IoError(format!("Failed to create Whisper inference state: {err}"))
+        AppError::IoError(format!("音声認識の推論状態の初期化に失敗しました: {err}"))
     })?;
 
     let sanitized_prompt = sanitize_initial_prompt(initial_prompt);
@@ -134,7 +134,7 @@ fn run_whisper_inference(
     let started = Instant::now();
     state
         .full(params, samples_16k_mono)
-        .map_err(|err| AppError::IoError(format!("Whisper inference failed: {err}")))?;
+        .map_err(|err| AppError::IoError(format!("音声認識の推論に失敗しました: {err}")))?;
     let inference_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
 
     let mut segment_count = 0usize;

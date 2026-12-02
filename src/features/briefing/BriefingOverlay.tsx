@@ -30,11 +30,13 @@ import {
   formatGhBranchSummary,
   formatGhItemOptionLabel,
   formatTargetBadge,
+  ghItemToKey,
   isOverlayDismissKey,
   isSafeExternalUrl,
   isTauriRuntime,
   NO_REPO_BRIEFING_NOTICE,
   PROVIDER_SHORT_NAMES,
+  type SelectedGhKey,
 } from "./briefingModel";
 
 export interface BriefingOverlayProps {
@@ -53,12 +55,6 @@ export interface BriefingOverlayProps {
   selectedGhItem?: GhContextItem | null;
   onSelectGhItem?: (item: GhContextItem | null) => void;
   onOpenPrDiff?: (item: GhContextItem) => void;
-}
-
-type SelectedGhKey = "none" | `${"pull_request" | "issue"}:${number}`;
-
-function ghItemToKey(item: GhContextItem): SelectedGhKey {
-  return `${item.kind}:${item.number}`;
 }
 
 /**

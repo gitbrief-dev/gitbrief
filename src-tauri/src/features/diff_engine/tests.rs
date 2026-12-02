@@ -8,7 +8,7 @@ use crate::contracts::{
     AppError, DiffRequest, DiffRowKind, DiffTarget, FileChangeStatus, MinimapMarkerKind, TokenSpan,
 };
 
-use super::get_module_diff;
+use super::get_module_diff_sync;
 
 struct TempRepo {
     dir: PathBuf,
@@ -101,7 +101,7 @@ fn initial_commit_shows_full_added_file_without_hidden_lines() {
     temp.stage_all();
     let init_oid = temp.commit("chore: initial commit");
 
-    let stream = get_module_diff(DiffRequest {
+    let stream = get_module_diff_sync(DiffRequest {
         repo_path: temp.path_str(),
         target: DiffTarget::Commit { oid: init_oid },
         module_filter: None,
@@ -163,7 +163,7 @@ fn compute(value: i32) -> i32 {
     temp.stage_all();
     let second_oid = temp.commit("update calc");
 
-    let stream = get_module_diff(DiffRequest {
+    let stream = get_module_diff_sync(DiffRequest {
         repo_path: temp.path_str(),
         target: DiffTarget::Commit { oid: second_oid },
         module_filter: None,
@@ -267,7 +267,7 @@ pub fn stable_helper(a: u32, b: u32) -> u32 {
     temp.stage_all();
     let head_oid = temp.commit("rename delete modify");
 
-    let stream = get_module_diff(DiffRequest {
+    let stream = get_module_diff_sync(DiffRequest {
         repo_path: temp.path_str(),
         target: DiffTarget::Range {
             base_oid: base_oid.clone(),
@@ -342,7 +342,7 @@ pub fn stable_helper(a: u32, b: u32) -> u32 {
     }
 
     // Also test module_filter and file_filter
-    let mod_filtered = get_module_diff(DiffRequest {
+    let mod_filtered = get_module_diff_sync(DiffRequest {
         repo_path: temp.path_str(),
         target: DiffTarget::Range {
             base_oid: base_oid.clone(),
@@ -356,7 +356,7 @@ pub fn stable_helper(a: u32, b: u32) -> u32 {
     assert_eq!(mod_filtered.files.len(), 1);
     assert_eq!(mod_filtered.files[0].path, "src/beta/new_helper.rs");
 
-    let file_filtered = get_module_diff(DiffRequest {
+    let file_filtered = get_module_diff_sync(DiffRequest {
         repo_path: temp.path_str(),
         target: DiffTarget::Range { base_oid, head_oid },
         module_filter: None,
@@ -379,7 +379,7 @@ fn ignore_whitespace_treats_indentation_changes_as_context() {
     temp.stage_all();
     let head = temp.commit("reindent");
 
-    let exact = get_module_diff(DiffRequest {
+    let exact = get_module_diff_sync(DiffRequest {
         repo_path: temp.path_str(),
         target: DiffTarget::Commit { oid: head.clone() },
         module_filter: None,
@@ -391,7 +391,7 @@ fn ignore_whitespace_treats_indentation_changes_as_context() {
     assert_eq!(exact.total_deletions, 1);
     assert_eq!(exact.files[0].rows[1].kind, DiffRowKind::Modify);
 
-    let ignored = get_module_diff(DiffRequest {
+    let ignored = get_module_diff_sync(DiffRequest {
         repo_path: temp.path_str(),
         target: DiffTarget::Commit { oid: head },
         module_filter: None,
@@ -419,7 +419,7 @@ fn working_tree_diff_handles_unborn_and_dirty_states() {
 
     // Unborn repository with an untracked file
     temp.write_file("notes.txt", b"draft 1\ndraft 2\n");
-    let unborn_stream = get_module_diff(DiffRequest {
+    let unborn_stream = get_module_diff_sync(DiffRequest {
         repo_path: temp.path_str(),
         target: DiffTarget::WorkingTree,
         module_filter: None,
@@ -443,7 +443,7 @@ fn working_tree_diff_handles_unborn_and_dirty_states() {
     temp.write_file("src/untracked.rs", b"pub fn untracked() {}\n");
     temp.remove_file("notes.txt");
 
-    let dirty_stream = get_module_diff(DiffRequest {
+    let dirty_stream = get_module_diff_sync(DiffRequest {
         repo_path: temp.path_str(),
         target: DiffTarget::WorkingTree,
         module_filter: None,
@@ -477,7 +477,7 @@ fn binary_files_return_is_binary_true_with_empty_rows() {
     temp.stage_all();
     let oid = temp.commit("add binary and text");
 
-    let stream = get_module_diff(DiffRequest {
+    let stream = get_module_diff_sync(DiffRequest {
         repo_path: temp.path_str(),
         target: DiffTarget::Commit { oid },
         module_filter: None,
@@ -507,7 +507,7 @@ fn binary_files_return_is_binary_true_with_empty_rows() {
 
 #[test]
 fn handles_invalid_repo_and_invalid_revisions() {
-    let missing = get_module_diff(DiffRequest {
+    let missing = get_module_diff_sync(DiffRequest {
         repo_path: "/nonexistent/gitbrief/repo/path".to_string(),
         target: DiffTarget::WorkingTree,
         module_filter: None,
@@ -521,7 +521,7 @@ fn handles_invalid_repo_and_invalid_revisions() {
     temp.stage_all();
     temp.commit("init");
 
-    let bad_commit = get_module_diff(DiffRequest {
+    let bad_commit = get_module_diff_sync(DiffRequest {
         repo_path: temp.path_str(),
         target: DiffTarget::Commit {
             oid: "does-not-exist".to_string(),
@@ -532,7 +532,7 @@ fn handles_invalid_repo_and_invalid_revisions() {
     });
     assert!(matches!(bad_commit, Err(AppError::InvalidRevision(_))));
 
-    let bad_range = get_module_diff(DiffRequest {
+    let bad_range = get_module_diff_sync(DiffRequest {
         repo_path: temp.path_str(),
         target: DiffTarget::Range {
             base_oid: "HEAD".to_string(),
@@ -572,7 +572,7 @@ fn large_file_over_12k_lines_completes_quickly_with_zero_hidden_lines() {
     let head = temp.commit("update 12k");
 
     let start = Instant::now();
-    let stream = get_module_diff(DiffRequest {
+    let stream = get_module_diff_sync(DiffRequest {
         repo_path: temp.path_str(),
         target: DiffTarget::Commit { oid: head },
         module_filter: Some("src/diff".to_string()),
@@ -629,7 +629,7 @@ line 5
     temp.stage_all();
     temp.commit("shrink replace block");
 
-    let stream = get_module_diff(DiffRequest {
+    let stream = get_module_diff_sync(DiffRequest {
         repo_path: temp.path_str(),
         target: DiffTarget::Range {
             base_oid: "base-branch".to_string(),
@@ -660,7 +660,7 @@ fn clean_working_tree_returns_empty_stream() {
     temp.stage_all();
     temp.commit("clean");
 
-    let stream = get_module_diff(DiffRequest {
+    let stream = get_module_diff_sync(DiffRequest {
         repo_path: temp.path_str(),
         target: DiffTarget::WorkingTree,
         module_filter: None,
@@ -685,7 +685,7 @@ fn working_tree_diff_includes_mixed_staged_unstaged_and_untracked_without_hidden
     temp.stage_all();
     temp.write_file("unborn_untracked.rs", b"pub fn untracked_init() {}\n");
 
-    let unborn = get_module_diff(DiffRequest {
+    let unborn = get_module_diff_sync(DiffRequest {
         repo_path: temp.path_str(),
         target: DiffTarget::WorkingTree,
         module_filter: None,
@@ -756,7 +756,7 @@ fn working_tree_diff_includes_mixed_staged_unstaged_and_untracked_without_hidden
     temp.write_file("nested/new_mod/deep_untracked.rs", b"deep 1\ndeep 2\n");
     temp.write_file("ignored.log", b"should not appear\n");
 
-    let stream = get_module_diff(DiffRequest {
+    let stream = get_module_diff_sync(DiffRequest {
         repo_path: temp.path_str(),
         target: DiffTarget::WorkingTree,
         module_filter: None,
@@ -884,4 +884,63 @@ fn working_tree_diff_includes_mixed_staged_unstaged_and_untracked_without_hidden
     assert_eq!(deep_untracked.rows.len(), 2);
     assert_eq!(deep_untracked.rows[0].right_line_no, Some(1));
     assert_eq!(deep_untracked.rows[1].right_line_no, Some(2));
+}
+
+#[test]
+fn filters_handle_literal_bracket_paths_module_prefix_and_working_tree() {
+    let mut temp = TempRepo::new("filter-pathspec");
+    temp.write_file("app/jobs/[id]/page.tsx", b"export const v = 1;\n");
+    temp.write_file("app/jobs_extra/other.tsx", b"export const x = 1;\n");
+    temp.write_file("app/jobs/list.tsx", b"export const l = 1;\n");
+    temp.write_file("app/jobs/nested/sub.tsx", b"export const s = 1;\n");
+    temp.stage_all();
+    temp.commit("base");
+
+    temp.write_file("app/jobs/[id]/page.tsx", b"export const v = 2;\n");
+    temp.write_file("app/jobs_extra/other.tsx", b"export const x = 2;\n");
+    temp.write_file("app/jobs/list.tsx", b"export const l = 2;\n");
+    temp.write_file("app/jobs/nested/sub.tsx", b"export const s = 2;\n");
+    temp.stage_all();
+    let commit_oid = temp.commit("update bracket and module files");
+
+    // 1. file_filter with bracket characters `[id]` must match literally without glob misinterpretation.
+    let single_file = get_module_diff_sync(DiffRequest {
+        repo_path: temp.path_str(),
+        target: DiffTarget::Commit {
+            oid: commit_oid.clone(),
+        },
+        module_filter: None,
+        file_filter: Some("app/jobs/[id]/page.tsx".to_string()),
+        ignore_whitespace: false,
+    })
+    .expect("bracket file filter");
+    assert_eq!(single_file.files.len(), 1);
+    assert_eq!(single_file.files[0].path, "app/jobs/[id]/page.tsx");
+    assert_eq!(single_file.files[0].additions, 1);
+
+    // 2. module_filter must include direct module files only (not sibling prefix `app/jobs_extra` or deeper `app/jobs/nested`).
+    let module_only = get_module_diff_sync(DiffRequest {
+        repo_path: temp.path_str(),
+        target: DiffTarget::Commit { oid: commit_oid },
+        module_filter: Some("app/jobs".to_string()),
+        file_filter: None,
+        ignore_whitespace: false,
+    })
+    .expect("module filter");
+    assert_eq!(module_only.files.len(), 1);
+    assert_eq!(module_only.files[0].path, "app/jobs/list.tsx");
+
+    // 3. WorkingTree with untracked file + file_filter
+    temp.write_file("app/jobs/[id]/draft.tsx", b"export const d = 1;\n");
+    let wt_single = get_module_diff_sync(DiffRequest {
+        repo_path: temp.path_str(),
+        target: DiffTarget::WorkingTree,
+        module_filter: None,
+        file_filter: Some("app/jobs/[id]/draft.tsx".to_string()),
+        ignore_whitespace: false,
+    })
+    .expect("working tree untracked file filter");
+    assert_eq!(wt_single.files.len(), 1);
+    assert_eq!(wt_single.files[0].status, FileChangeStatus::Added);
+    assert_eq!(wt_single.files[0].path, "app/jobs/[id]/draft.tsx");
 }

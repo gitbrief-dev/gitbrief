@@ -1,21 +1,31 @@
 import { describe, expect, it } from "vitest";
 import type { CommitNode, RefItem } from "../../generated/bindings";
 import {
+  buildGraphRangeBriefingContext,
   buildHorizontalBezierPath,
   buildHorizontalGraphLayout,
   buildVerticalBezierPath,
   buildVerticalGraphLayout,
   computeHorizontalVisibleRange,
+  countPrHintsInRange,
   filterCommits,
   formatRelativeTime,
   getCommitDisplayRefs,
   getLaneColor,
   groupRefsByKind,
+  HORIZONTAL_INLINE_BADGE_MIN_GAP_X,
+  HORIZONTAL_MIN_DATE_TICK_GAP_X,
+  HORIZONTAL_REF_BADGE_MIN_GAP_X,
   hasStackedRefPills,
   LANE_COLORS,
+  normalizeCommitRange,
   orderCommitsChronologically,
   parseStashIndex,
   resolveCompareBaseTarget,
+  resolvePreviousTagRange,
+  selectVisibleHorizontalInlineBadgeOids,
+  selectVisibleHorizontalTopRefBadgeOids,
+  sliceVerticalRowRefs,
 } from "./graphLayout";
 import { PREVIEW_GRAPH_SNAPSHOT } from "./mockData";
 import {
@@ -25,6 +35,13 @@ import {
   recordRecentRepo,
   removeRecentRepo,
 } from "./recentRepos";
+import {
+  fallbackWorktreesFromRefs,
+  getInitialCleanupSelection,
+  getWorktreeDeleteGuardReason,
+  getWorktreeStatusBadges,
+  isWorktreeProtected,
+} from "./worktreeModel";
 
 function makeCommit(overrides: Partial<CommitNode> & { oid: string }): CommitNode {
   return {
@@ -353,6 +370,473 @@ describe("graphLayout pure geometry & helpers", () => {
       expect(afterDelete.map((r) => r.path)).toEqual(["/repos/a"]);
     } finally {
       (globalThis as { window?: unknown }).window = prevWindow;
+    }
+  });
+});
+
+describe("dense repo overlap guards & worktreeModel", () => {
+  it("slices vertical ref pills to row budget with overflow refs and preserves remote-only refs", () => {
+    const makeRef = (name: string, kind: RefItem["kind"] = "local_branch"): RefItem => ({
+      name: `refs/heads/${name}`,
+      short_name: name,
+      kind,
+      target_oid: "aaa1111",
+      is_head: false,
+      lane_hint: 0,
+    });
+
+    const fiveLocal = [
+      makeRef("main"),
+      makeRef("feat/one"),
+      makeRef("feat/two"),
+      makeRef("feat/three"),
+      makeRef("feat/four"),
+    ];
+    const stackedNonHead = sliceVerticalRowRefs(fiveLocal, false, true);
+    expect(stackedNonHead.visibleRefs.map((r) => r.short_name)).toEqual([
+      "main",
+      "feat/one",
+      "feat/two",
+    ]);
+    expect(stackedNonHead.overflowRefs.map((r) => r.short_name)).toEqual([
+      "feat/three",
+      "feat/four",
+    ]);
+
+    const stackedHead = sliceVerticalRowRefs(fiveLocal, true, true);
+    expect(stackedHead.visibleRefs).toHaveLength(2);
+    expect(stackedHead.overflowRefs).toHaveLength(3);
+
+    const remoteOnly = [
+      makeRef("origin/a", "remote_branch"),
+      makeRef("origin/b", "remote_branch"),
+      makeRef("origin/c", "remote_branch"),
+      makeRef("origin/d", "remote_branch"),
+    ];
+    const remoteSlice = sliceVerticalRowRefs(remoteOnly, false, true);
+    expect(remoteSlice.visibleRefs).toHaveLength(3);
+    expect(remoteSlice.overflowRefs).toHaveLength(1);
+  });
+
+  it("enforces horizontal dateTick minimum spacing and culls overlapping inline/top badges while keeping priority nodes", () => {
+    const commits: CommitNode[] = Array.from({ length: 8 }, (_, idx) => {
+      const rev = 7 - idx;
+      const oid = `dense_${String(rev).padStart(4, "0")}`;
+      const parentOid = rev > 0 ? `dense_${String(rev - 1).padStart(4, "0")}` : null;
+      const day = 10 + rev;
+      return makeCommit({
+        oid,
+        short_oid: oid.slice(0, 7),
+        committed_at: `2026-11-${String(day).padStart(2, "0")}T12:00:00Z`,
+        parent_oids: parentOid ? [parentOid] : [],
+        lane: 1,
+        refs: [
+          {
+            name: `refs/heads/branch-${rev}`,
+            short_name: `branch-${rev}-${"x".repeat(40)}`,
+            kind: "local_branch",
+            target_oid: oid,
+            is_head: rev === 7,
+            lane_hint: 1,
+          },
+          ...(rev % 2 === 0
+            ? [
+                {
+                  name: `refs/tags/v0.${rev}.0`,
+                  short_name: `v0.${rev}.0`,
+                  kind: "tag" as const,
+                  target_oid: oid,
+                  is_head: false,
+                  lane_hint: 1,
+                },
+              ]
+            : []),
+        ],
+      });
+    });
+
+    const layout = buildHorizontalGraphLayout(commits, []);
+    for (let i = 1; i < layout.dateTicks.length; i += 1) {
+      expect(layout.dateTicks[i].x - layout.dateTicks[i - 1].x).toBeGreaterThanOrEqual(
+        HORIZONTAL_MIN_DATE_TICK_GAP_X,
+      );
+    }
+
+    const selectedOid = "dense_0005"; // adjacent to HEAD (dense_0007) and dense_0006
+    const hoveredOid = "dense_0004";
+    const visibleInline = selectVisibleHorizontalInlineBadgeOids(
+      layout.nodes,
+      selectedOid,
+      hoveredOid,
+    );
+    expect(visibleInline.has(selectedOid)).toBe(true);
+    expect(visibleInline.has(hoveredOid)).toBe(true);
+
+    // Secondary (non-selected, non-hovered) badges on the same lane maintain >= 165px spacing
+    const secondaryNodes = layout.nodes.filter(
+      (n) =>
+        visibleInline.has(n.commit.oid) &&
+        n.commit.oid !== selectedOid &&
+        n.commit.oid !== hoveredOid,
+    );
+    for (let i = 1; i < secondaryNodes.length; i += 1) {
+      expect(Math.abs(secondaryNodes[i].x - secondaryNodes[i - 1].x)).toBeGreaterThanOrEqual(
+        HORIZONTAL_INLINE_BADGE_MIN_GAP_X,
+      );
+    }
+
+    const visibleTopRefs = selectVisibleHorizontalTopRefBadgeOids(
+      layout.nodes,
+      selectedOid,
+      hoveredOid,
+    );
+    expect(visibleTopRefs.has("dense_0007")).toBe(true); // HEAD always preserved
+    expect(visibleTopRefs.has(hoveredOid)).toBe(true);
+    const secondaryTopNodes = layout.nodes.filter(
+      (n) =>
+        visibleTopRefs.has(n.commit.oid) &&
+        !n.isHead &&
+        n.commit.oid !== selectedOid &&
+        n.commit.oid !== hoveredOid,
+    );
+    for (let i = 1; i < secondaryTopNodes.length; i += 1) {
+      expect(Math.abs(secondaryTopNodes[i].x - secondaryTopNodes[i - 1].x)).toBeGreaterThanOrEqual(
+        HORIZONTAL_REF_BADGE_MIN_GAP_X,
+      );
+    }
+  });
+
+  it("enforces Main/Current worktree guards, monochrome status badges, and initial cleanup selection", () => {
+    const entries = [
+      {
+        path: "/repos/gitbrief",
+        name: "gitbrief",
+        branch: "main",
+        head_oid: "aaa1111",
+        is_main: true,
+        is_current: true,
+        is_dirty: false,
+        is_prunable: false,
+        is_merged: false,
+        can_delete: false,
+      },
+      {
+        path: "/repos/worktrees/feat-merged",
+        name: "feat-merged",
+        branch: "feat/merged",
+        head_oid: "bbb2222",
+        is_main: false,
+        is_current: false,
+        is_dirty: false,
+        is_prunable: false,
+        is_merged: true,
+        can_delete: true,
+      },
+      {
+        path: "/repos/worktrees/feat-dirty",
+        name: "feat-dirty",
+        branch: "feat/dirty",
+        head_oid: "ccc3333",
+        is_main: false,
+        is_current: false,
+        is_dirty: true,
+        is_prunable: false,
+        is_merged: false,
+        can_delete: true,
+      },
+      {
+        path: "/repos/worktrees/stale-wt",
+        name: "stale-wt",
+        branch: "feat/stale",
+        head_oid: "ddd4444",
+        is_main: false,
+        is_current: false,
+        is_dirty: false,
+        is_prunable: true,
+        is_merged: false,
+        can_delete: true,
+      },
+    ];
+
+    expect(isWorktreeProtected(entries[0])).toBe(true);
+    expect(getWorktreeDeleteGuardReason(entries[0])).toContain("削除できません");
+    expect(isWorktreeProtected(entries[1])).toBe(false);
+    expect(getWorktreeDeleteGuardReason(entries[1])).toBeNull();
+
+    expect(getWorktreeStatusBadges(entries[0]).map((b) => b.label)).toEqual(["Main", "現在"]);
+    expect(getWorktreeStatusBadges(entries[1]).map((b) => b.label)).toEqual(["Merged"]);
+    expect(getWorktreeStatusBadges(entries[2]).map((b) => b.label)).toEqual(["Dirty"]);
+    expect(getWorktreeStatusBadges(entries[3]).map((b) => b.label)).toEqual(["Prunable"]);
+
+    // Default initial cleanup selection chooses merged/prunable, never protected or dirty
+    expect(getInitialCleanupSelection(entries)).toEqual([
+      "/repos/worktrees/feat-merged",
+      "/repos/worktrees/stale-wt",
+    ]);
+
+    // When invoked from PR completion prompt with headRef, prefers matching branch
+    expect(getInitialCleanupSelection(entries, "refs/heads/feat/dirty")).toEqual([
+      "/repos/worktrees/feat-dirty",
+    ]);
+    // Never selects protected main branch even if passed as headRef
+    expect(getInitialCleanupSelection(entries, "main")).toEqual([
+      "/repos/worktrees/feat-merged",
+      "/repos/worktrees/stale-wt",
+    ]);
+
+    const fallback = fallbackWorktreesFromRefs(PREVIEW_GRAPH_SNAPSHOT.refs);
+    expect(fallback).toHaveLength(2);
+    expect(fallback[0].is_main).toBe(true);
+    expect(fallback[0].can_delete).toBe(false);
+    expect(fallback[1].can_delete).toBe(true);
+  });
+});
+
+describe("range selection, previous-tag release notes, and PR hint counting", () => {
+  it("normalizes forward and reverse commit click orders identically and collects commits in range", () => {
+    const { commits, refs } = PREVIEW_GRAPH_SNAPSHOT;
+    const headOid = commits[0].oid; // d4f8a12 (feat/full-module-diff)
+    const olderAncestorOid = commits[5].oid; // e5c78a9
+
+    const forward = normalizeCommitRange(commits, refs, olderAncestorOid, headOid);
+    const reverse = normalizeCommitRange(commits, refs, headOid, olderAncestorOid);
+
+    expect(forward).not.toBeNull();
+    expect(reverse).toEqual(forward);
+    expect(forward).toMatchObject({
+      baseOid: olderAncestorOid,
+      headOid,
+      baseLabel: "e5c78a9",
+      headLabel: "feat/full-module-diff",
+      scenario: "catch_up_range",
+      commitCount: 2,
+    });
+    expect(forward?.commitOidsInRange).toEqual([commits[0].oid, commits[3].oid]);
+
+    // Same OID or unknown OID returns null
+    expect(normalizeCommitRange(commits, refs, headOid, headOid)).toBeNull();
+    expect(normalizeCommitRange(commits, refs, headOid, "missing_oid")).toBeNull();
+
+    // Cross-merge range v0.1.0 .. v0.2.0 stops cleanly at v0.1.0's ancestors without leaking 92e7b11
+    const v010Oid = commits[4].oid; // f6b90d2
+    const v020Oid = commits[1].oid; // 9ab56c7
+    const releaseLike = normalizeCommitRange(commits, refs, v020Oid, v010Oid);
+    expect(releaseLike?.baseOid).toBe(v010Oid);
+    expect(releaseLike?.headOid).toBe(v020Oid);
+    expect(releaseLike?.baseLabel).toBe("v0.1.0");
+    expect(releaseLike?.headLabel).toBe("v0.2.0");
+    expect(releaseLike?.commitOidsInRange).toEqual([commits[1].oid, commits[6].oid]);
+  });
+
+  it("resolves previous tag range across multiple tags, parallel branches, and initial tags", () => {
+    const { commits, refs } = PREVIEW_GRAPH_SNAPSHOT;
+
+    // Preview snapshot: v0.2.0 -> v0.1.0 (by short name, full name, and commit OID)
+    const v020Range = resolvePreviousTagRange(commits, refs, "v0.2.0");
+    expect(v020Range).toMatchObject({
+      baseOid: commits[4].oid,
+      headOid: commits[1].oid,
+      baseLabel: "v0.1.0",
+      headLabel: "v0.2.0",
+      scenario: "release_notes",
+      previousTagName: "v0.1.0",
+      targetTagName: "v0.2.0",
+      commitCount: 2,
+    });
+    expect(resolvePreviousTagRange(commits, refs, "refs/tags/v0.2.0")).toEqual(v020Range);
+    expect(resolvePreviousTagRange(commits, refs, commits[1].oid)).toEqual(v020Range);
+
+    // First release tag (v0.1.0) compares from oldest ancestor commit
+    const firstTagRange = resolvePreviousTagRange(commits, refs, "v0.1.0");
+    expect(firstTagRange).toMatchObject({
+      baseOid: commits[10].oid,
+      headOid: commits[4].oid,
+      baseLabel: "71a04c8",
+      headLabel: "v0.1.0",
+      scenario: "release_notes",
+      previousTagName: null,
+      targetTagName: "v0.1.0",
+      commitCount: 3,
+    });
+
+    // Multi-tag chain picks the newest reachable ancestor tag (v0.1.5 over v0.1.0)
+    const linearCommits: CommitNode[] = [
+      makeCommit({
+        oid: "c4",
+        committed_at: "2026-12-04T10:00:00Z",
+        parent_oids: ["c3"],
+        refs: [
+          {
+            name: "refs/tags/v0.3.0",
+            short_name: "v0.3.0",
+            kind: "tag",
+            target_oid: "c4",
+            is_head: false,
+            lane_hint: 0,
+          },
+        ],
+      }),
+      makeCommit({ oid: "c3", committed_at: "2026-12-03T10:00:00Z", parent_oids: ["c2"] }),
+      makeCommit({
+        oid: "c2",
+        committed_at: "2026-12-02T10:00:00Z",
+        parent_oids: ["c1"],
+        refs: [
+          {
+            name: "refs/tags/v0.1.5",
+            short_name: "v0.1.5",
+            kind: "tag",
+            target_oid: "c2",
+            is_head: false,
+            lane_hint: 0,
+          },
+        ],
+      }),
+      makeCommit({
+        oid: "c1",
+        committed_at: "2026-12-01T10:00:00Z",
+        parent_oids: [],
+        refs: [
+          {
+            name: "refs/tags/v0.1.0",
+            short_name: "v0.1.0",
+            kind: "tag",
+            target_oid: "c1",
+            is_head: false,
+            lane_hint: 0,
+          },
+        ],
+      }),
+    ];
+    const linearRefs = linearCommits.flatMap((c) => c.refs);
+    const v030Range = resolvePreviousTagRange(linearCommits, linearRefs, "v0.3.0");
+    expect(v030Range).toMatchObject({
+      baseOid: "c2",
+      headOid: "c4",
+      baseLabel: "v0.1.5",
+      headLabel: "v0.3.0",
+      previousTagName: "v0.1.5",
+      targetTagName: "v0.3.0",
+      commitOidsInRange: ["c4", "c3"],
+      commitCount: 2,
+    });
+
+    // Non-ancestor parallel tag fallback chooses closest older tag later in array
+    const parallelCommits: CommitNode[] = [
+      makeCommit({
+        oid: "rel2",
+        committed_at: "2026-12-05T10:00:00Z",
+        parent_oids: [],
+        refs: [
+          {
+            name: "refs/tags/v2.0.0",
+            short_name: "v2.0.0",
+            kind: "tag",
+            target_oid: "rel2",
+            is_head: false,
+            lane_hint: 0,
+          },
+        ],
+      }),
+      makeCommit({
+        oid: "rel1_5",
+        committed_at: "2026-12-03T10:00:00Z",
+        parent_oids: [],
+        refs: [
+          {
+            name: "refs/tags/v1.5.0",
+            short_name: "v1.5.0",
+            kind: "tag",
+            target_oid: "rel1_5",
+            is_head: false,
+            lane_hint: 1,
+          },
+        ],
+      }),
+      makeCommit({
+        oid: "rel1_0",
+        committed_at: "2026-12-01T10:00:00Z",
+        parent_oids: [],
+        refs: [
+          {
+            name: "refs/tags/v1.0.0",
+            short_name: "v1.0.0",
+            kind: "tag",
+            target_oid: "rel1_0",
+            is_head: false,
+            lane_hint: 0,
+          },
+        ],
+      }),
+    ];
+    const parallelRange = resolvePreviousTagRange(
+      parallelCommits,
+      parallelCommits.flatMap((c) => c.refs),
+      "v2.0.0",
+    );
+    expect(parallelRange?.baseLabel).toBe("v1.5.0");
+    expect(parallelRange?.headLabel).toBe("v2.0.0");
+
+    // Non-tag OID returns null
+    expect(resolvePreviousTagRange(commits, refs, commits[0].oid)).toBeNull();
+  });
+
+  it("counts PR hints from merge commits and (#num) subjects and derives briefing context", () => {
+    const sampleCommits: CommitNode[] = [
+      makeCommit({
+        oid: "m1",
+        message_subject: "Merge pull request #41 from kkm-horikawa/core",
+        parent_oids: ["p1", "p2"],
+      }),
+      makeCommit({
+        oid: "s1",
+        message_subject: "feat(graph): range selector (#52)",
+        parent_oids: ["m1"],
+      }),
+      makeCommit({
+        oid: "d1",
+        message_subject: "chore: tidy comments",
+        parent_oids: ["s1"],
+      }),
+      makeCommit({
+        oid: "outside",
+        message_subject: "feat: other PR (#99)",
+        parent_oids: ["x1", "x2"],
+      }),
+    ];
+
+    expect(countPrHintsInRange(sampleCommits, ["m1", "s1", "d1"])).toBe(2);
+    expect(countPrHintsInRange(sampleCommits, ["d1"])).toBe(0);
+
+    const v020Range = resolvePreviousTagRange(
+      PREVIEW_GRAPH_SNAPSHOT.commits,
+      PREVIEW_GRAPH_SNAPSHOT.refs,
+      "v0.2.0",
+    );
+    expect(v020Range).not.toBeNull();
+    if (v020Range) {
+      expect(buildGraphRangeBriefingContext(PREVIEW_GRAPH_SNAPSHOT.commits, v020Range)).toEqual({
+        scenario: "release_notes",
+        rangeLabel: "v0.1.0 .. v0.2.0",
+        detectedPrCount: 1,
+        preferGranularity: "by_pull_request",
+      });
+    }
+
+    const directRange = normalizeCommitRange(
+      PREVIEW_GRAPH_SNAPSHOT.commits,
+      PREVIEW_GRAPH_SNAPSHOT.refs,
+      PREVIEW_GRAPH_SNAPSHOT.commits[5].oid,
+      PREVIEW_GRAPH_SNAPSHOT.commits[0].oid,
+    );
+    expect(directRange).not.toBeNull();
+    if (directRange) {
+      expect(buildGraphRangeBriefingContext(PREVIEW_GRAPH_SNAPSHOT.commits, directRange)).toEqual({
+        scenario: "catch_up_range",
+        rangeLabel: "e5c78a9 .. feat/full-module-diff",
+        detectedPrCount: 0,
+        preferGranularity: "by_commit",
+      });
     }
   });
 });

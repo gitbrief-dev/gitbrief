@@ -138,3 +138,35 @@ pub struct GitSyncResult {
     pub ahead: u32,
     pub behind: u32,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct WorktreeStatusEntry {
+    pub path: String,
+    pub name: String,
+    pub branch: Option<String>,
+    pub head_oid: String,
+    pub is_main: bool,
+    pub is_current: bool,
+    pub is_dirty: bool,
+    pub is_prunable: bool,
+    pub is_merged: bool,
+    pub can_delete: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct CleanupWorktreesRequest {
+    pub repo_path: String,
+    pub worktree_paths: Vec<String>,
+    pub prune_only: bool,
+    pub force: bool,
+    pub delete_branches: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct CleanupWorktreesResult {
+    pub removed_paths: Vec<String>,
+    pub pruned_count: u32,
+    pub deleted_branches: Vec<String>,
+    pub skipped: Vec<String>,
+    pub summary: String,
+}

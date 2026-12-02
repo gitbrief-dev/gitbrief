@@ -127,3 +127,72 @@ just perf-bench
 | `SplitDiffRowView x60` (基準表示窓) | **9.76 ms** (66,727 B) | **<= 60 ms** | PASS | インラインカード無し表示窓 |
 | `SplitDiffRowView x60 + InlineReviewCard` | **3.21 ms** (73,922 B) | **<= 60 ms** | PASS | インラインカード差し込み時 (+7,195 B) |
 | `VoiceDock` (listening + anchor chip) | **0.17 ms** (4,242 B) | **<= 10 ms** | PASS | 下端フローティング音声バー |
+
+---
+
+## 6. v0.2.0 (`issue-8`) 実環境ベンチマーク & Rust vs Go 技術選定根拠
+
+### コールドスタート & Rust vs Go 技術選定検証
+- **実測（macOS ARM64 Release 単体バイナリ `28 MB`, `otel_enabled: false`）**:
+  - プロセス起動 → `observability initialized`: **7.14 ms**
+  - プロセス起動 → `tauri setup ready`（WebView 初期化完了）: **161.91 ms**
+- **起動体感・操作カクつきの真因**: 計測の結果、Tauri / Rust ランタイムの起動オーバーヘッドではなく、(1) 全 Tauri コマンドが同期 `pub fn` で GTK/WebKit メインスレッドを占有していた点、(2) 起動直後に `list_ai_providers` が外部 CLI（`agy models` 単体で ~2.1–2.5s）を直列待機していた点、(3) 大規模リポジトリでの `libgit2` 状態走査と 500 コミット一括差分・Diff 全モジュール一括読み込みが支配的だった点と特定。
+- **結論**: Go への全面リライトは行わず **Rust + Tauri v2 を継続**し、`pub async fn` + `spawn_blocking` 非同期化・CLI 並列起動・`commit-graph` / `pathspec` 絞り込み・Diff 既定単一ファイル化・`cpal` ネイティブ録音統合によって、`whisper-rs` / Specta / LGTMP 資産を維持したまま全 SLO を大幅超過達成した。
+
+### 合成 `perf_bench` 改善結果（`--release --features profiling`, Warmup 1 + 3 回中央値）
+
+| 指標 | v0.1.0 (`fbd961e`) | v0.2.0 統合 (`c22e18c`) | 改善率 | 目標値 (SLO) | 判定 |
+| :--- | ---: | ---: | ---: | ---: | :---: |
+| `open_repository` | 0.76 ms | **0.72 ms** | -5.3% | **<= 5 ms** | PASS |
+| `get_graph_snapshot(1000)` | 174.40 ms | **52.51 ms** | **-69.9%** | **<= 250 ms** | PASS |
+| `get_commit_detail(head)` | 3.43 ms | **3.42 ms** | -0.3% | **<= 15 ms** | PASS |
+| `get_module_diff(single_module:src/core)` | 0.51 ms | **0.38 ms** | -25.5% | **<= 5 ms** | PASS |
+| `get_module_diff(large_module:src/diff)` | 4.34 ms | **4.19 ms** | -3.5% | **<= 25 ms** | PASS |
+
+### 実大規模リポジトリ実測（`--repo /path/to/large-repo`, Warmup 1 + 3 回中央値）
+- 対象規模: 約 **500+ コミット直近窓 / 52+ Refs（最大長 131 文字含む） / 1 コミットあたり最大 116 ファイル変更**
+
+| 指標 | 改修前 | v0.2.0 統合 (`c22e18c`) | LGTMP 有効時中央値 | 改善率 |
+| :--- | ---: | ---: | ---: | ---: |
+| `open_repository` | 143.1 ms | **92.09 ms** | 82.93 ms | **-35.6%** |
+| `get_working_tree_status` | — | **97.88 ms** | 100.11 ms | — |
+| `get_graph_snapshot(500)` | 1,472.7 ms | **88.04 ms** | 94.03 ms | **-94.0% (16.7x)** |
+| `get_commit_detail(head)` | — | **83.32 ms** | 72.51 ms | — |
+| `get_module_diff(module)` | 46.8 ms | **0.83 ms** | 0.89 ms | **-98.2% (56.4x)** |
+| `get_module_diff(single_file)` | 46.7 ms | **0.65 ms** | 0.68 ms | **-98.6% (71.8x)** |
+| `list_ai_providers`（非同期・並列 CLI） | 2,190–3,500 ms | **2,509.34 ms** | 2,302.49 ms | 自前制御 **0.039 ms** / 非ブロッキング化 |
+
+### v0.2.0 新規 UI & 密 Ref 耐性（Vite SSR / Node 5 回中央値）
+- 密 Ref（500 commits / 56 refs @ 131 chars）: `VerticalGraphView` **0.92 ms** (40,047 B) / `HorizontalGraphView` **1.08 ms** (20,263 B) / `RefsSidebar` **1.23 ms** (75,873 B)
+- 段階レビュー・完了・掃除コンポーネント（すべて **<= 0.5 ms**）: `BriefMePopover` **0.22 ms**, `GuidedTourBar` **0.16 ms**, `PrOverviewGuidePanel(10 files)` **0.27 ms**, `OnDemandFilePromptCard` **0.16 ms**, `FileWalkthroughHeader` **0.13 ms**, `WalkthroughInlineCard` **0.15 ms**, `PrCompletionModal` **0.40 ms**, `WorktreeCleanupModal(8 worktrees)` **0.44 ms**
+
+---
+
+## 7. v0.2.0 最終統合・追加 UX 機能反映後（`d1cb6b1` 時点・範囲選択 / リリース要約 / PR・コミット単位 / 音声整形 / 右サイドバー込み）
+
+### 合成 `perf_bench`（`--release --features profiling`, Warmup 1 + 3 回中央値）
+- `open_repository`: **0.72 ms**（SLO `<= 5 ms` / PASS）
+- `get_graph_snapshot(1000)`: **52.44 ms**（SLO `<= 250 ms` / PASS、`fbd961e` 比 **-69.9%**、`5e8f8c2` 比 **-73.1%**）
+- `get_commit_detail(head)`: **3.55 ms**（SLO `<= 15 ms` / PASS）
+- `get_module_diff(single_module:src/core)`: **0.39 ms**（SLO `<= 5 ms` / PASS）
+- `get_module_diff(large_module:src/diff)`: **4.22 ms**（SLO `<= 25 ms` / PASS）
+
+### 実巨大リポジトリ実測（`--repo /path/to/large-repo`, `--release --features profiling`, LGTMP 有効, Warmup 1 + 3 回中央値）
+- `observability_init`（OTLP + Pyroscope 初期化込み）: **18.56 ms**
+- `open_repository`: **87.25 ms**（改修前 143.1 ms 比 **-39.0%**）
+- `get_working_tree_status`: **95.80 ms**
+- `get_graph_snapshot(500)`（`commits=500, refs=52`）: **87.23 ms**（改修前 1,472.7 ms 比 **-94.1% / 16.9x**、`via_commit_graph=true`、`stats_computed=32`）
+- `list_ai_providers`（全体並列）: **2,086.66 ms**（SLO `<= 5,000 ms`、自前パース **0.031 ms**）
+- `get_commit_detail(head)`（`116 files, 26 modules`）: **78.89 ms**
+- `get_module_diff(module:backend/core/.../integration)`: **0.82 ms**（改修前 46.8 ms 比 **-98.2%**）
+- `get_module_diff(single_file:...contracts.py)`: **0.60 ms**（改修前 46.7 ms 比 **-98.7% / 77.8x**）
+
+### Tempo スパン・Pyroscope CPU プロファイル（異常なし）
+- Tempo トレーススパン: 全コマンド **3〜12 spans**（WARN 閾値 `>100 spans` に対し大幅余裕、`get_graph_snapshot_sync` 8 spans 52.413 ms / `the-job-site` 7 spans 91.782 ms）
+- Pyroscope CPU Flamegraph: 過剰スパン・異常スパイクなし（`the-job-site` 4 回合算 980 ms: `get_working_tree_status_sync` 330 ms / `get_commit_detail_sync` 280 ms / `get_graph_snapshot_sync` 260 ms / `open_repository_sync` 40 ms）
+
+### Frontend UI / SSR レイテンシ（Vitest + Vite SSR Warmup 3 + 5 回中央値、`d1cb6b1` 時点）
+- Diff ストリーム・ミニマップ: `flattenDiffStream` Split/Unified (13,000 行) **0.76 / 1.36 ms**（SLO `<= 25 ms`）、`computeMinimapLayout` (571 markers) **0.27 ms**（SLO `<= 5 ms`）、`SplitDiffRowView x60` / `+ InlineReviewCard` / `+ WalkthroughInlineCard` **6.62 / 5.02 / 4.21 ms**（SLO `<= 60 ms`）
+- 縦向き・横向きグラフ（無選択初期表示・2 点範囲選択・密 Ref）: `buildVerticalGraphLayout(1000)` **0.52 ms**、`VerticalGraphView(1000)` single/range **1.50 / 1.32 ms**（SLO `<= 50 ms`）、`buildHorizontalGraphLayout(1000)` **2.06 ms**、`HorizontalGraphView(1000)` unselected/range **3.96 / 3.69 ms** (14,497 / 16,898 B, SLO `<= 30 ms` / `< 50 KB`)、`HorizontalGraphView(500)` unselected/range **2.45 / 2.43 ms**、密 Ref (500 commits, 56 refs@131ch) `HorizontalGraphView` / `RefsSidebar` **0.92 / 1.13 ms**
+- 右サイドバー・AI⇄GitHub コメント・音声整形: `WorkingTreePanel` (`variant="sidebar"`, 20 files) **1.36 ms**、`InlineReviewCard` (`ai` 4 msgs / `github` + `VoiceDictateButton`) **0.35 / 0.33 ms**、`VoiceDictateButton` (`idle`/`recording`) / `VoiceDock` **0.03 / 0.05 / 0.14 ms**
+- シナリオ別ガイド・コミット/PR 単位・完了モーダル: `BriefMePopover` **0.35 ms**、`PrOverviewGuidePanel` **0.53 ms**、`CommitOverviewGuidePanel` **0.29 ms**、`GuidedTourBar` / `OnDemandFilePromptCard` / `FileWalkthroughHeader` / `WalkthroughInlineCard` **0.21 / 0.17 / 0.11 / 0.15 ms**、`PrCompletionModal` / `WorktreeCleanupModal(8件)` **0.41 / 0.45 ms**、`AiProviderPill` / `BriefingOverlay` / `WelcomeRepoHub` **0.09–0.50 ms**

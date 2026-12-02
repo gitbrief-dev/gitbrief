@@ -1,11 +1,16 @@
-import type {
-  AiProviderKind,
-  CodeAnchor,
-  EffortLevel,
-  VoiceModelStatus,
+import {
+  type AiProviderKind,
+  type CodeAnchor,
+  commands,
+  type EffortLevel,
+  type TranscriptionResult,
+  type VoiceModelState,
+  type VoiceModelStatus,
+  type VoiceRecordingStartResult,
 } from "../../generated/bindings";
 
 export const VOICE_PROGRESS_EVENT = "voice://model-download-progress";
+export const VOICE_WAVEFORM_EVENT = "voice://recording-waveform";
 export const WAVEFORM_BAR_COUNT = 16;
 export const WAVEFORM_BAR_SLOTS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] as const;
 
@@ -43,15 +48,27 @@ export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
+export function shouldUseNativeVoiceCapture(hasCustomTranscribeHandler: boolean): boolean {
+  return isTauriRuntime() && !hasCustomTranscribeHandler;
+}
+
+export function sanitizeVoiceUiText(text: string | null | undefined): string | null {
+  if (!text) return null;
+  const cleaned = text.replace(/\s*whisper\s*/gi, "音声認識").trim();
+  return cleaned || null;
+}
+
 export function formatVoiceError(err: unknown): string {
+  let raw: string;
   if (typeof err === "object" && err !== null && "code" in err && "message" in err) {
     const appErr = err as { code: string; message: string };
-    return `${appErr.code}: ${appErr.message}`;
+    raw = `${appErr.code}: ${appErr.message}`;
+  } else if (err instanceof Error) {
+    raw = err.message;
+  } else {
+    raw = String(err);
   }
-  if (err instanceof Error) {
-    return err.message;
-  }
-  return String(err);
+  return sanitizeVoiceUiText(raw) ?? raw;
 }
 
 export function formatVoiceAnchorChip(anchor: CodeAnchor): string {
@@ -73,8 +90,45 @@ export function formatVoiceProviderChip(
   return `${providerLabel} · ${effortLabel}`;
 }
 
+export function getVoiceModelStatusLabel(status: VoiceModelStatus): string {
+  const pct = clampProgressPct(status.progress_pct);
+  const labels: Record<VoiceModelState, string> = {
+    downloading: `音声認識準備中 ${pct}% (裏実行中)`,
+    not_downloaded: "音声認識を準備",
+    error: "音声認識を再取得",
+    ready: "音声認識 待機中",
+  };
+  return labels[status.state];
+}
+
+export function getVoiceModelTooltip(status: VoiceModelStatus): string {
+  const sanitized = sanitizeVoiceUiText(status.message);
+  if (sanitized) return sanitized;
+  return status.state === "error"
+    ? "音声認識データの取得を再試行します"
+    : "初回の音声認識データを準備します";
+}
+
 /**
- * Downsample FFT/byte frequency bins from `AnalyserNode` into normalized bar heights [0.12..1.0].
+ * Convert native backend `VoiceWaveformPayload.bars` (0..100) into normalized heights (0.14..1.0).
+ */
+export function normalizeNativeWaveformBars(
+  bars: readonly number[],
+  barCount = WAVEFORM_BAR_COUNT,
+): number[] {
+  if (barCount <= 0) return [];
+  const normalized: number[] = [];
+  for (let i = 0; i < barCount; i += 1) {
+    const raw = bars[i] ?? 0;
+    const clamped = Number.isFinite(raw) ? Math.max(0, Math.min(100, raw)) : 0;
+    const height = 0.14 + (clamped / 100) * 0.86;
+    normalized.push(Number(height.toFixed(3)));
+  }
+  return normalized;
+}
+
+/**
+ * Downsample FFT/byte frequency bins from `AnalyserNode` into normalized bar heights [0.14..1.0].
  */
 export function computeWaveformBars(
   frequencyBins: Uint8Array,
@@ -115,4 +169,19 @@ export function getNextPhaseOnToggleRecord(current: VoiceDockPhase): VoiceDockPh
   if (current === "recording") return "transcribing";
   if (current === "transcribing") return "transcribing";
   return "recording";
+}
+
+export async function invokeStartVoiceRecording(): Promise<VoiceRecordingStartResult> {
+  return commands.startVoiceRecording();
+}
+
+export async function invokeStopAndTranscribeVoice(
+  recordingId: string,
+  initialPrompt: string | null,
+): Promise<TranscriptionResult> {
+  return commands.stopAndTranscribeVoice(recordingId, initialPrompt);
+}
+
+export async function invokeCancelVoiceRecording(recordingId: string | null): Promise<void> {
+  await commands.cancelVoiceRecording(recordingId);
 }

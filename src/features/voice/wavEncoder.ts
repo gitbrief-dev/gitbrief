@@ -124,7 +124,7 @@ export function encodePcmToWavBase64(
 }
 
 /**
- * Build a concise initial_prompt hint for local Whisper containing the active file
+ * Build a concise initial_prompt hint for local speech recognition containing the active file
  * and visible symbol names so Japanese/English mixed technical speech is recognized accurately.
  */
 export function buildInitialPrompt(

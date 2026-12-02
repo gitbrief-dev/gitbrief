@@ -1,8 +1,23 @@
 import { describe, expect, it } from "vitest";
 import { isTauriRuntime } from "./App";
-import type { AiProviderKind, EffortLevel, ModuleDiffStream } from "./generated/bindings";
+import {
+  type AnchorThreadState,
+  closeInlineThread,
+  expandInlineThread,
+  resolveHunkMountLineNumbers,
+  toggleOrFocusInlineThread,
+  updateInlineThreadDraft,
+} from "./app/inlineThreadPolicy";
+import type {
+  AiProviderKind,
+  CodeAnchor,
+  EffortLevel,
+  HunkWalkthroughGuide,
+  ModuleDiffStream,
+  SplitDiffRow,
+} from "./generated/bindings";
 
-describe("GitBrief Phase 0 contracts & runtime checks", () => {
+describe("GitBrief v0.2.0 contracts, runtime & inline window policy", () => {
   it("detects non-Tauri test runtime safely", () => {
     expect(isTauriRuntime()).toBe(false);
   });
@@ -21,5 +36,84 @@ describe("GitBrief Phase 0 contracts & runtime checks", () => {
     expect(defaultProvider).toBe("agy");
     expect(defaultEffort).toBe("high");
     expect(emptyStream.files).toHaveLength(0);
+  });
+
+  it("enforces single-active inline window policy across lines and drafts", () => {
+    const a1: CodeAnchor = { file_path: "src/a.ts", start_line: 10, end_line: 10 };
+    const a2: CodeAnchor = { file_path: "src/a.ts", start_line: 25, end_line: 25 };
+
+    // Opening line 1 creates an open draft thread.
+    let threads: Record<string, AnchorThreadState> = toggleOrFocusInlineThread({}, a1, "PR #8");
+    expect(Object.keys(threads)).toEqual(["src/a.ts:10-10"]);
+
+    // Re-clicking empty line 1 discards it cleanly.
+    threads = toggleOrFocusInlineThread(threads, a1, "PR #8");
+    expect(Object.keys(threads)).toHaveLength(0);
+
+    // Clicking line 2 after leaving an empty draft on line 1 discards line 1.
+    threads = toggleOrFocusInlineThread({}, a1, "PR #8");
+    threads = toggleOrFocusInlineThread(threads, a2, "PR #8");
+    expect(Object.keys(threads)).toEqual(["src/a.ts:25-25"]);
+
+    // Non-empty conversation on line 2 auto-collapses when line 1 opens.
+    threads = updateInlineThreadDraft(threads, "src/a.ts:25-25", "質問の途中");
+    threads = toggleOrFocusInlineThread(threads, a1, "PR #8");
+    expect(threads["src/a.ts:25-25"]?.collapsed).toBe(true);
+    expect(threads["src/a.ts:10-10"]?.collapsed).toBe(false);
+
+    // Expanding line 2 discards empty line 1 and expands line 2.
+    threads = expandInlineThread(threads, "src/a.ts:25-25");
+    expect(threads["src/a.ts:10-10"]).toBeUndefined();
+    expect(threads["src/a.ts:25-25"]?.collapsed).toBe(false);
+
+    // Closing non-empty line 2 hides it while retaining its draft/history.
+    threads = closeInlineThread(threads, "src/a.ts:25-25");
+    expect(threads["src/a.ts:25-25"]?.closed).toBe(true);
+  });
+
+  it("maps hunk walkthrough cards onto exact or nearest rendered diff lines", () => {
+    const rows: SplitDiffRow[] = [
+      {
+        row_index: 0,
+        kind: "context",
+        left_line_no: 10,
+        right_line_no: 10,
+        left_text: "a",
+        right_text: "a",
+        left_tokens: [],
+        right_tokens: [],
+      },
+      {
+        row_index: 1,
+        kind: "insert",
+        left_line_no: null,
+        right_line_no: 14,
+        left_text: "",
+        right_text: "b",
+        left_tokens: [],
+        right_tokens: [],
+      },
+    ];
+    const hunks: HunkWalkthroughGuide[] = [
+      {
+        index: 1,
+        title: "Hunk 1",
+        anchor: { file_path: "src/a.ts", start_line: 14, end_line: 14 },
+        role: "r",
+        before_behavior: "b",
+        business_reason: "y",
+      },
+      {
+        index: 2,
+        title: "Hunk 2 beyond EOF",
+        anchor: { file_path: "src/a.ts", start_line: 99, end_line: 120 },
+        role: "r2",
+        before_behavior: "b2",
+        business_reason: "y2",
+      },
+    ];
+
+    const mapped = resolveHunkMountLineNumbers(rows, hunks);
+    expect(mapped.get(14)?.map((h) => h.index)).toEqual([1, 2]);
   });
 });

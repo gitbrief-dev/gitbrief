@@ -23,13 +23,14 @@
 - 右端の変更ミニマップと変更ブロックジャンプ（`↑` / `↓`）、行内の単語単位ハイライトにより、長大なモジュールでも迷子にならない。
 
 ### 3. AI レビュー提出ブリーフィング & 音声対話
-- **1 ボタン説明（`Brief Me`）**: Issue / PR の文脈と対象差分から、レビュアー（自分）向けの説明（`Goal` / `Key Changes` / `What to Verify`）を構造化して提示する。
+- **1 ボタン段階レビュー案内（`Brief Me`）**: 設定ポップオーバーから案内範囲（PR全体・ファイル単位・変更箇所ごと）と省トークン生成方式（既定：`on_demand` 都度生成 / 任意：`eager_all` 一括生成）を選び、業務言語で「誰のどんな困りごとを解決するか」「全体アプローチ」「追うべきファイル順序」「ファイル責務・入口からの経路」「変更箇所ごとの業務上の理由」を段階的にガイドする。
+- **PR レビュー提出・完了 & Worktree 掃除**: アプリ内からワンクリック `LGTM (Approve)`、`Approve / Request Changes / Comment`（会話引用挿入つき）、`Merge`（Merge/Squash/Rebase + ブランチ削除）、`Close PR` を実行でき、完了直後の案内や左サイドバーから不要な Worktree を安全ガード付きで掃除できる。
 - **サブスク認証済み公式 CLI の切替**:
   - 既定プロバイダ: **`agy`（Antigravity CLI / Gemini）**
   - 切替プロバイダ: **`claude`（Claude Code CLI）**、**`codex`（Codex CLI）**
   - モデル選択（`agy models` による動的取得含む）およびエフォートレベル（`low` / `medium` / `high` / `xhigh` / `max`）を UI から切り替えられる。
-- **ローカル Whisper 音声認識**:
-  - `whisper.cpp` ベース（推奨モデル：`large-v3-turbo` 量子化版）をローカル組み込みし、オフライン・無料で日本語／英語混在の発話を文字起こしする。
+- **ローカル音声認識（Rust ネイティブ録音 `cpal` + ローカル推論）**:
+  - OS ネイティブ録音（CoreAudio / ALSA `cpal`）で 16kHz モノラル録音＆リアルタイム波形をストリーミングし、`whisper.cpp` ローカル推論（既定モデル：`large-v3-turbo` 量子化版）でオフライン文字起こしする（UI 表示上は「音声認識」で統一）。
   - 認識時に現在表示中のファイル名・関数名などを `initial_prompt` へ注入し、技術識別子の認識精度を高める。
   - `VoiceAdapter` 抽象化により将来の音声エンジン追加にも備える。
 
@@ -43,5 +44,6 @@
 
 - **Phase 0（完了）**: リポジトリ保護・テンプレート・要件/画面案/設計文書・`just`/`lefthook`/CI・Tauri v2 起動骨格・IPC 契約（`tauri-specta`）の確定
 - **Phase 1（完了）**: LGTMP 観測基盤＋コア Git クライアント完成（`git2` DAG・縦/横ツリー UI・`similar` 全行/単語 Diff・ミニマップ・フルスクリーン Diff UI・SLO 確定）
-- **Phase 2（完了）**: AI ブリーフィング & 音声レビュー完成（`agy`/`claude`/`codex` CLI アダプター・Issue/PR 連携・ローカル Whisper・インライン音声スレッド・`Send Fix to Agent`）
+- **Phase 2（完了）**: AI ブリーフィング & 音声レビュー完成（`agy`/`claude`/`codex` CLI アダプター・Issue/PR 連携・ローカル音声認識・インライン音声スレッド・`Send Fix to Agent`）
 - **Phase 3 / v0.1.0（完了）**: Welcome/Clone/Recent ハブ、ステージング・アンステージ・破棄・コミット/Amend・Checkout/Branch/Tag/Stash・Fetch/Pull/Push（ahead/behind）、PR 差分解決、Diff 行インラインコメント起動・折り返し・パスコピー、アプリアイコン・macOS マイク権限、Ubuntu 24.04 / 26.04 両対応 APT パッケージ配信（ダミー出力全廃）
+- **Phase 4 / v0.2.0（Issue #8・完了）**: 全 Tauri Command の非同期化 (`spawn_blocking`) による OS 応答停止ダイアログ根絶・Pull/gh 分離、Rust `cpal` ネイティブ録音＆波形配信と UI 上の特定エンジン名非露出、Diff 初期単一ファイル表示＋Working Tree 右サイドバー（既定閉じ）、コード範囲選択＆黄/緑/赤配色階層・インライン窓内の AI ⇄ GitHub PR コメント/Suggestion 即時切替・各種入力欄の軽量低エフォート音声整形入力、4 段階ガイド付き「指差し確認」レビュー（ファイル単位／PR 単位・スカッシュ自動フォールバック／コミット単位）＋横向きグラフ初期未選択化・2 点範囲選択・前回タグ自動比較による範囲キャッチアップ/リリース要約、PR レビュー/Merge/Close ＆ Worktree 安全掃除、実巨大リポジトリ（`the-job-site`）最適化

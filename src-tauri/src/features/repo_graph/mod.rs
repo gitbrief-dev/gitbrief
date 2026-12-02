@@ -6,6 +6,7 @@ mod refs;
 mod stash;
 mod stats;
 mod working_tree;
+mod worktree;
 
 #[cfg(test)]
 mod tests;
@@ -14,13 +15,17 @@ mod tests_git_ops;
 
 use std::path::{Path, PathBuf};
 
-use git2::{Repository, StatusOptions};
+use git2::{Repository, StatusOptions, StatusShow};
 
 use crate::contracts::{
-    AppError, CloneRequest, CommitDetail, CommitNode, GitSyncResult, GraphSnapshot, RangeDetail,
-    RepoSummary, WorkingTreeStatus,
+    AppError, CleanupWorktreesRequest, CleanupWorktreesResult, CloneRequest, CommitDetail,
+    CommitNode, GitSyncResult, GraphSnapshot, RangeDetail, RepoSummary, WorkingTreeStatus,
+    WorktreeStatusEntry,
 };
-use crate::features::repo_graph::dag::{assign_lanes, build_commit_node, walk_dag_commits};
+use crate::features::repo_graph::dag::{
+    assign_lanes, build_commit_node, has_commit_graph, walk_dag_commits,
+};
+use crate::features::repo_graph::git_cmd::{run_git, DEFAULT_GIT_LOCAL_TIMEOUT};
 use crate::features::repo_graph::refs::{bind_ref_lanes, collect_refs, collect_refs_for_oid};
 use crate::features::repo_graph::stats::{
     compute_tree_diff_summary, resolve_commit, resolve_range, CommitDeltaStats,
@@ -30,7 +35,12 @@ use crate::features::repo_graph::stats::{
 #[tauri::command]
 #[specta::specta]
 #[tracing::instrument(skip_all, fields(repo_path = %repo_path))]
-pub fn open_repository(repo_path: String) -> Result<RepoSummary, AppError> {
+pub async fn open_repository(repo_path: String) -> Result<RepoSummary, AppError> {
+    crate::run_blocking(move || open_repository_sync(repo_path)).await
+}
+
+#[tracing::instrument(skip_all, fields(repo_path = %repo_path))]
+pub fn open_repository_sync(repo_path: String) -> Result<RepoSummary, AppError> {
     let (repo, root) = discover_repository(&repo_path)?;
     build_repo_summary(&repo, &root)
 }
@@ -47,12 +57,52 @@ pub fn open_repository(repo_path: String) -> Result<RepoSummary, AppError> {
         has_more = tracing::field::Empty
     )
 )]
-pub fn get_graph_snapshot(repo_path: String, limit: u32) -> Result<GraphSnapshot, AppError> {
-    let (mut repo, root) = discover_repository(&repo_path)?;
-    let summary = build_repo_summary(&repo, &root)?;
+pub async fn get_graph_snapshot(repo_path: String, limit: u32) -> Result<GraphSnapshot, AppError> {
+    let snapshot = crate::run_blocking(move || get_graph_snapshot_sync(repo_path, limit)).await?;
+    let span = tracing::Span::current();
+    span.record("refs_count", snapshot.refs.len());
+    span.record("commits_count", snapshot.commits.len());
+    span.record("has_more", snapshot.has_more);
+    Ok(snapshot)
+}
 
-    let mut collected_refs = collect_refs(&mut repo, &root)?;
-    let (mut commits, has_more) = walk_dag_commits(&repo, &collected_refs.walk_roots, limit)?;
+#[tracing::instrument(
+    skip_all,
+    fields(
+        limit = limit,
+        refs_count = tracing::field::Empty,
+        commits_count = tracing::field::Empty,
+        has_more = tracing::field::Empty
+    )
+)]
+pub fn get_graph_snapshot_sync(repo_path: String, limit: u32) -> Result<GraphSnapshot, AppError> {
+    let (mut repo, root) = discover_repository(&repo_path)?;
+    let parallel_summary = is_large_index(&repo) || has_commit_graph(&repo);
+
+    let (summary, mut collected_refs, (mut commits, has_more)) = if parallel_summary {
+        std::thread::scope(|scope| {
+            let root_ref = &root;
+            let summary_handle = scope.spawn(move || -> Result<RepoSummary, AppError> {
+                let summary_repo = Repository::open(root_ref).map_err(|err| {
+                    AppError::RepoNotFound(format!("{}: {err}", root_ref.display()))
+                })?;
+                build_repo_summary(&summary_repo, root_ref)
+            });
+
+            let collected_refs = collect_refs(&mut repo, &root)?;
+            let walked = walk_dag_commits(&repo, &collected_refs.walk_roots, limit)?;
+            let summary = summary_handle
+                .join()
+                .map_err(|_| AppError::GitError("summary worker panicked".into()))??;
+            Ok::<_, AppError>((summary, collected_refs, walked))
+        })?
+    } else {
+        let summary = build_repo_summary(&repo, &root)?;
+        let collected_refs = collect_refs(&mut repo, &root)?;
+        let walked = walk_dag_commits(&repo, &collected_refs.walk_roots, limit)?;
+        (summary, collected_refs, walked)
+    };
+
     let oid_to_lane = assign_lanes(&mut commits);
     let mut refs_by_oid = bind_ref_lanes(&repo, &mut collected_refs.items, &oid_to_lane);
 
@@ -86,7 +136,23 @@ pub fn get_graph_snapshot(repo_path: String, limit: u32) -> Result<GraphSnapshot
         files_count = tracing::field::Empty
     )
 )]
-pub fn get_commit_detail(repo_path: String, oid: String) -> Result<CommitDetail, AppError> {
+pub async fn get_commit_detail(repo_path: String, oid: String) -> Result<CommitDetail, AppError> {
+    let detail = crate::run_blocking(move || get_commit_detail_sync(repo_path, oid)).await?;
+    let span = tracing::Span::current();
+    span.record("modules_count", detail.modules.len());
+    span.record("files_count", detail.commit.changed_files_count);
+    Ok(detail)
+}
+
+#[tracing::instrument(
+    skip_all,
+    fields(
+        oid = %oid,
+        modules_count = tracing::field::Empty,
+        files_count = tracing::field::Empty
+    )
+)]
+pub fn get_commit_detail_sync(repo_path: String, oid: String) -> Result<CommitDetail, AppError> {
     let (repo, _root) = discover_repository(&repo_path)?;
     let commit = resolve_commit(&repo, &oid)?;
 
@@ -139,7 +205,15 @@ pub fn get_commit_detail(repo_path: String, oid: String) -> Result<CommitDetail,
         files_count = tracing::field::Empty
     )
 )]
-pub fn get_range_detail(
+pub async fn get_range_detail(
+    repo_path: String,
+    base_oid: String,
+    head_oid: String,
+) -> Result<RangeDetail, AppError> {
+    crate::run_blocking(move || get_range_detail_sync(repo_path, base_oid, head_oid)).await
+}
+
+pub(crate) fn get_range_detail_sync(
     repo_path: String,
     base_oid: String,
     head_oid: String,
@@ -220,14 +294,47 @@ pub(crate) fn resolve_head_branch(repo: &Repository) -> Option<String> {
     }
 }
 
+const LARGE_INDEX_THRESHOLD: usize = 2_000;
+
+fn is_large_index(repo: &Repository) -> bool {
+    repo.index()
+        .map(|idx| idx.len() >= LARGE_INDEX_THRESHOLD)
+        .unwrap_or(false)
+}
+
 fn check_is_dirty(repo: &Repository) -> Result<bool, AppError> {
     if repo.is_bare() {
         return Ok(false);
     }
+
+    if is_large_index(repo) {
+        if let Some(workdir) = repo.workdir() {
+            if let Ok(out) = run_git(
+                Some(workdir),
+                &[
+                    "status",
+                    "--porcelain",
+                    "--untracked-files=normal",
+                    "--no-renames",
+                ],
+                DEFAULT_GIT_LOCAL_TIMEOUT,
+                "dirty-check",
+            ) {
+                return Ok(!out.stdout.trim().is_empty());
+            }
+        }
+    }
+
     let mut opts = StatusOptions::new();
-    opts.include_untracked(true)
+    opts.show(StatusShow::IndexAndWorkdir)
+        .include_untracked(true)
         .recurse_untracked_dirs(false)
-        .exclude_submodules(true);
+        .exclude_submodules(true)
+        .renames_head_to_index(false)
+        .renames_index_to_workdir(false)
+        .renames_from_rewrites(false)
+        .include_ignored(false)
+        .include_unmodified(false);
     let statuses = repo
         .statuses(Some(&mut opts))
         .map_err(|err| AppError::GitError(err.to_string()))?;
@@ -240,7 +347,11 @@ fn check_is_dirty(repo: &Repository) -> Result<bool, AppError> {
     skip_all,
     fields(action = "clone_repository", success = tracing::field::Empty)
 )]
-pub fn clone_repository(request: CloneRequest) -> Result<RepoSummary, AppError> {
+pub async fn clone_repository(request: CloneRequest) -> Result<RepoSummary, AppError> {
+    crate::run_blocking(move || clone_repository_sync(request)).await
+}
+
+pub(crate) fn clone_repository_sync(request: CloneRequest) -> Result<RepoSummary, AppError> {
     let res = clone::clone_repository_impl(request);
     tracing::Span::current().record("success", res.is_ok());
     res
@@ -258,7 +369,13 @@ pub fn clone_repository(request: CloneRequest) -> Result<RepoSummary, AppError> 
         success = tracing::field::Empty
     )
 )]
-pub fn get_working_tree_status(repo_path: String) -> Result<WorkingTreeStatus, AppError> {
+pub async fn get_working_tree_status(repo_path: String) -> Result<WorkingTreeStatus, AppError> {
+    crate::run_blocking(move || get_working_tree_status_sync(repo_path)).await
+}
+
+pub(crate) fn get_working_tree_status_sync(
+    repo_path: String,
+) -> Result<WorkingTreeStatus, AppError> {
     let res = working_tree::get_working_tree_status_impl(&repo_path);
     let span = tracing::Span::current();
     if let Ok(ref status) = res {
@@ -281,7 +398,14 @@ pub fn get_working_tree_status(repo_path: String) -> Result<WorkingTreeStatus, A
         success = tracing::field::Empty
     )
 )]
-pub fn stage_file(repo_path: String, path: String) -> Result<WorkingTreeStatus, AppError> {
+pub async fn stage_file(repo_path: String, path: String) -> Result<WorkingTreeStatus, AppError> {
+    crate::run_blocking(move || stage_file_sync(repo_path, path)).await
+}
+
+pub(crate) fn stage_file_sync(
+    repo_path: String,
+    path: String,
+) -> Result<WorkingTreeStatus, AppError> {
     let res = working_tree::stage_file_impl(&repo_path, &path);
     let span = tracing::Span::current();
     if let Ok(ref status) = res {
@@ -303,7 +427,14 @@ pub fn stage_file(repo_path: String, path: String) -> Result<WorkingTreeStatus, 
         success = tracing::field::Empty
     )
 )]
-pub fn unstage_file(repo_path: String, path: String) -> Result<WorkingTreeStatus, AppError> {
+pub async fn unstage_file(repo_path: String, path: String) -> Result<WorkingTreeStatus, AppError> {
+    crate::run_blocking(move || unstage_file_sync(repo_path, path)).await
+}
+
+pub(crate) fn unstage_file_sync(
+    repo_path: String,
+    path: String,
+) -> Result<WorkingTreeStatus, AppError> {
     let res = working_tree::unstage_file_impl(&repo_path, &path);
     let span = tracing::Span::current();
     if let Ok(ref status) = res {
@@ -325,7 +456,11 @@ pub fn unstage_file(repo_path: String, path: String) -> Result<WorkingTreeStatus
         success = tracing::field::Empty
     )
 )]
-pub fn stage_all(repo_path: String) -> Result<WorkingTreeStatus, AppError> {
+pub async fn stage_all(repo_path: String) -> Result<WorkingTreeStatus, AppError> {
+    crate::run_blocking(move || stage_all_sync(repo_path)).await
+}
+
+pub(crate) fn stage_all_sync(repo_path: String) -> Result<WorkingTreeStatus, AppError> {
     let res = working_tree::stage_all_impl(&repo_path);
     let span = tracing::Span::current();
     if let Ok(ref status) = res {
@@ -347,7 +482,11 @@ pub fn stage_all(repo_path: String) -> Result<WorkingTreeStatus, AppError> {
         success = tracing::field::Empty
     )
 )]
-pub fn unstage_all(repo_path: String) -> Result<WorkingTreeStatus, AppError> {
+pub async fn unstage_all(repo_path: String) -> Result<WorkingTreeStatus, AppError> {
+    crate::run_blocking(move || unstage_all_sync(repo_path)).await
+}
+
+pub(crate) fn unstage_all_sync(repo_path: String) -> Result<WorkingTreeStatus, AppError> {
     let res = working_tree::unstage_all_impl(&repo_path);
     let span = tracing::Span::current();
     if let Ok(ref status) = res {
@@ -369,7 +508,14 @@ pub fn unstage_all(repo_path: String) -> Result<WorkingTreeStatus, AppError> {
         success = tracing::field::Empty
     )
 )]
-pub fn discard_file_changes(
+pub async fn discard_file_changes(
+    repo_path: String,
+    path: String,
+) -> Result<WorkingTreeStatus, AppError> {
+    crate::run_blocking(move || discard_file_changes_sync(repo_path, path)).await
+}
+
+pub(crate) fn discard_file_changes_sync(
     repo_path: String,
     path: String,
 ) -> Result<WorkingTreeStatus, AppError> {
@@ -394,7 +540,15 @@ pub fn discard_file_changes(
         success = tracing::field::Empty
     )
 )]
-pub fn create_commit(
+pub async fn create_commit(
+    repo_path: String,
+    message: String,
+    amend: bool,
+) -> Result<CommitNode, AppError> {
+    crate::run_blocking(move || create_commit_sync(repo_path, message, amend)).await
+}
+
+pub(crate) fn create_commit_sync(
     repo_path: String,
     message: String,
     amend: bool,
@@ -414,7 +568,14 @@ pub fn create_commit(
     skip_all,
     fields(action = "checkout_ref", success = tracing::field::Empty)
 )]
-pub fn checkout_ref(repo_path: String, ref_name: String) -> Result<RepoSummary, AppError> {
+pub async fn checkout_ref(repo_path: String, ref_name: String) -> Result<RepoSummary, AppError> {
+    crate::run_blocking(move || checkout_ref_sync(repo_path, ref_name)).await
+}
+
+pub(crate) fn checkout_ref_sync(
+    repo_path: String,
+    ref_name: String,
+) -> Result<RepoSummary, AppError> {
     let res = branch_sync::checkout_ref_impl(&repo_path, &ref_name);
     tracing::Span::current().record("success", res.is_ok());
     res
@@ -430,7 +591,17 @@ pub fn checkout_ref(repo_path: String, ref_name: String) -> Result<RepoSummary, 
         success = tracing::field::Empty
     )
 )]
-pub fn create_branch(
+pub async fn create_branch(
+    repo_path: String,
+    branch_name: String,
+    start_point: Option<String>,
+    checkout: bool,
+) -> Result<RepoSummary, AppError> {
+    crate::run_blocking(move || create_branch_sync(repo_path, branch_name, start_point, checkout))
+        .await
+}
+
+pub(crate) fn create_branch_sync(
     repo_path: String,
     branch_name: String,
     start_point: Option<String>,
@@ -452,7 +623,15 @@ pub fn create_branch(
         success = tracing::field::Empty
     )
 )]
-pub fn delete_branch(
+pub async fn delete_branch(
+    repo_path: String,
+    branch_name: String,
+    force: bool,
+) -> Result<RepoSummary, AppError> {
+    crate::run_blocking(move || delete_branch_sync(repo_path, branch_name, force)).await
+}
+
+pub(crate) fn delete_branch_sync(
     repo_path: String,
     branch_name: String,
     force: bool,
@@ -472,7 +651,16 @@ pub fn delete_branch(
         success = tracing::field::Empty
     )
 )]
-pub fn create_tag(
+pub async fn create_tag(
+    repo_path: String,
+    tag_name: String,
+    target_oid: Option<String>,
+    message: Option<String>,
+) -> Result<RepoSummary, AppError> {
+    crate::run_blocking(move || create_tag_sync(repo_path, tag_name, target_oid, message)).await
+}
+
+pub(crate) fn create_tag_sync(
     repo_path: String,
     tag_name: String,
     target_oid: Option<String>,
@@ -499,7 +687,11 @@ pub fn create_tag(
         success = tracing::field::Empty
     )
 )]
-pub fn git_fetch(repo_path: String) -> Result<GitSyncResult, AppError> {
+pub async fn git_fetch(repo_path: String) -> Result<GitSyncResult, AppError> {
+    crate::run_blocking(move || git_fetch_sync(repo_path)).await
+}
+
+pub(crate) fn git_fetch_sync(repo_path: String) -> Result<GitSyncResult, AppError> {
     let res = branch_sync::git_fetch_impl(&repo_path);
     let span = tracing::Span::current();
     if let Ok(ref sync) = res {
@@ -521,7 +713,11 @@ pub fn git_fetch(repo_path: String) -> Result<GitSyncResult, AppError> {
         success = tracing::field::Empty
     )
 )]
-pub fn git_pull(repo_path: String) -> Result<GitSyncResult, AppError> {
+pub async fn git_pull(repo_path: String) -> Result<GitSyncResult, AppError> {
+    crate::run_blocking(move || git_pull_sync(repo_path)).await
+}
+
+pub(crate) fn git_pull_sync(repo_path: String) -> Result<GitSyncResult, AppError> {
     let res = branch_sync::git_pull_impl(&repo_path);
     let span = tracing::Span::current();
     if let Ok(ref sync) = res {
@@ -543,7 +739,11 @@ pub fn git_pull(repo_path: String) -> Result<GitSyncResult, AppError> {
         success = tracing::field::Empty
     )
 )]
-pub fn git_push(repo_path: String) -> Result<GitSyncResult, AppError> {
+pub async fn git_push(repo_path: String) -> Result<GitSyncResult, AppError> {
+    crate::run_blocking(move || git_push_sync(repo_path)).await
+}
+
+pub(crate) fn git_push_sync(repo_path: String) -> Result<GitSyncResult, AppError> {
     let res = branch_sync::git_push_impl(&repo_path);
     let span = tracing::Span::current();
     if let Ok(ref sync) = res {
@@ -564,7 +764,15 @@ pub fn git_push(repo_path: String) -> Result<GitSyncResult, AppError> {
         success = tracing::field::Empty
     )
 )]
-pub fn stash_save(
+pub async fn stash_save(
+    repo_path: String,
+    message: Option<String>,
+    include_untracked: bool,
+) -> Result<WorkingTreeStatus, AppError> {
+    crate::run_blocking(move || stash_save_sync(repo_path, message, include_untracked)).await
+}
+
+pub(crate) fn stash_save_sync(
     repo_path: String,
     message: Option<String>,
     include_untracked: bool,
@@ -585,7 +793,15 @@ pub fn stash_save(
         success = tracing::field::Empty
     )
 )]
-pub fn stash_apply(
+pub async fn stash_apply(
+    repo_path: String,
+    stash_index: u32,
+    pop: bool,
+) -> Result<WorkingTreeStatus, AppError> {
+    crate::run_blocking(move || stash_apply_sync(repo_path, stash_index, pop)).await
+}
+
+pub(crate) fn stash_apply_sync(
     repo_path: String,
     stash_index: u32,
     pop: bool,
@@ -605,8 +821,89 @@ pub fn stash_apply(
         success = tracing::field::Empty
     )
 )]
-pub fn stash_drop(repo_path: String, stash_index: u32) -> Result<RepoSummary, AppError> {
+pub async fn stash_drop(repo_path: String, stash_index: u32) -> Result<RepoSummary, AppError> {
+    crate::run_blocking(move || stash_drop_sync(repo_path, stash_index)).await
+}
+
+pub(crate) fn stash_drop_sync(
+    repo_path: String,
+    stash_index: u32,
+) -> Result<RepoSummary, AppError> {
     let res = stash::stash_drop_impl(&repo_path, stash_index);
+    tracing::Span::current().record("success", res.is_ok());
+    res
+}
+
+#[tauri::command]
+#[specta::specta]
+#[tracing::instrument(skip_all, fields(action = "list_worktrees", count = tracing::field::Empty))]
+pub async fn list_worktrees(repo_path: String) -> Result<Vec<WorktreeStatusEntry>, AppError> {
+    let entries = crate::run_blocking(move || list_worktrees_sync(repo_path)).await?;
+    tracing::Span::current().record("count", entries.len());
+    Ok(entries)
+}
+
+pub(crate) fn list_worktrees_sync(repo_path: String) -> Result<Vec<WorktreeStatusEntry>, AppError> {
+    worktree::list_worktrees_impl(&repo_path)
+}
+
+#[tauri::command]
+#[specta::specta]
+#[tracing::instrument(
+    skip_all,
+    fields(
+        action = "remove_worktree",
+        force = force,
+        delete_branch = delete_branch,
+        success = tracing::field::Empty
+    )
+)]
+pub async fn remove_worktree(
+    repo_path: String,
+    worktree_path: String,
+    force: bool,
+    delete_branch: bool,
+) -> Result<CleanupWorktreesResult, AppError> {
+    crate::run_blocking(move || {
+        remove_worktree_sync(repo_path, worktree_path, force, delete_branch)
+    })
+    .await
+}
+
+pub(crate) fn remove_worktree_sync(
+    repo_path: String,
+    worktree_path: String,
+    force: bool,
+    delete_branch: bool,
+) -> Result<CleanupWorktreesResult, AppError> {
+    let res = worktree::remove_worktree_impl(&repo_path, &worktree_path, force, delete_branch);
+    tracing::Span::current().record("success", res.is_ok());
+    res
+}
+
+#[tauri::command]
+#[specta::specta]
+#[tracing::instrument(
+    skip_all,
+    fields(
+        action = "cleanup_worktrees",
+        targets_count = request.worktree_paths.len(),
+        prune_only = request.prune_only,
+        force = request.force,
+        delete_branches = request.delete_branches,
+        success = tracing::field::Empty
+    )
+)]
+pub async fn cleanup_worktrees(
+    request: CleanupWorktreesRequest,
+) -> Result<CleanupWorktreesResult, AppError> {
+    crate::run_blocking(move || cleanup_worktrees_sync(request)).await
+}
+
+pub(crate) fn cleanup_worktrees_sync(
+    request: CleanupWorktreesRequest,
+) -> Result<CleanupWorktreesResult, AppError> {
+    let res = worktree::cleanup_worktrees_impl(request);
     tracing::Span::current().record("success", res.is_ok());
     res
 }

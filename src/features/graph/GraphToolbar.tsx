@@ -6,6 +6,7 @@ import {
   Crosshair,
   FileDiff,
   GitBranchPlus,
+  GitCompareArrows,
   Loader2,
   RefreshCw,
   Search,
@@ -28,6 +29,12 @@ export interface GraphToolbarProps {
   filteredCommitCount: number;
   hasHeadCommit: boolean;
   onJumpToHead: () => void;
+  rangePickerActive?: boolean;
+  rangeAnchorLabel?: string | null;
+  rangeAnchorIsHead?: boolean;
+  onToggleRangePicker?: () => void;
+  onSelectRangeToHead?: () => void;
+  onCancelRangePicker?: () => void;
   isDirty: boolean;
   stagedCount: number;
   unstagedCount: number;
@@ -69,6 +76,12 @@ export function GraphToolbar({
   filteredCommitCount,
   hasHeadCommit,
   onJumpToHead,
+  rangePickerActive = false,
+  rangeAnchorLabel = null,
+  rangeAnchorIsHead = false,
+  onToggleRangePicker,
+  onSelectRangeToHead,
+  onCancelRangePicker,
   isDirty,
   stagedCount,
   unstagedCount,
@@ -179,6 +192,24 @@ export function GraphToolbar({
             <Crosshair className="h-3.5 w-3.5 text-[var(--gb-teal)]" />
             <span>HEAD へジャンプ</span>
           </button>
+
+          {onToggleRangePicker && (
+            <button
+              type="button"
+              data-testid="graph-range-select-toggle"
+              aria-pressed={rangePickerActive}
+              onClick={onToggleRangePicker}
+              title="始点と終点をクリックして2点間の範囲を選択（Shift+クリックでも可）"
+              className={`flex shrink-0 items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
+                rangePickerActive
+                  ? "border-[var(--gb-teal)] bg-[var(--gb-teal)]/20 text-[var(--gb-teal)]"
+                  : "border-[var(--gb-border)] bg-[var(--gb-elevated)] text-[var(--gb-fg)] hover:border-[var(--gb-teal)]"
+              }`}
+            >
+              <GitCompareArrows className="h-3.5 w-3.5 text-[var(--gb-teal)]" />
+              <span>範囲選択</span>
+            </button>
+          )}
         </div>
 
         <div className="flex shrink-0 flex-wrap items-center gap-2">
@@ -334,6 +365,49 @@ export function GraphToolbar({
           </button>
         </div>
       </div>
+
+      {/* Range Picker Guide Bar */}
+      {rangePickerActive && (
+        <div
+          data-testid="graph-range-picker-guide"
+          className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--gb-teal)]/35 bg-[var(--gb-teal)]/10 px-3 py-1.5 text-xs"
+        >
+          <div className="flex flex-wrap items-center gap-2 text-[var(--gb-fg)]">
+            <GitCompareArrows className="h-3.5 w-3.5 shrink-0 text-[var(--gb-teal)]" />
+            {!rangeAnchorLabel ? (
+              <span>始点をクリックしてください（Shift+クリックで2点間の範囲選択も可）</span>
+            ) : (
+              <>
+                <span className="rounded border border-[var(--gb-teal)]/50 bg-[var(--gb-bg)] px-1.5 py-0.5 font-mono text-[11px] font-semibold text-[var(--gb-teal)]">
+                  FROM {rangeAnchorLabel}
+                </span>
+                <span>終点をクリック または HEAD まで選択</span>
+              </>
+            )}
+          </div>
+          <div className="flex items-center gap-1.5">
+            {rangeAnchorLabel && !rangeAnchorIsHead && hasHeadCommit && onSelectRangeToHead && (
+              <button
+                type="button"
+                data-testid="graph-range-picker-to-head-btn"
+                onClick={onSelectRangeToHead}
+                className="rounded border border-[var(--gb-teal)]/60 bg-[var(--gb-teal)]/20 px-2 py-0.5 text-[11px] font-semibold text-[var(--gb-teal)] hover:bg-[var(--gb-teal)]/30"
+              >
+                HEAD まで選択
+              </button>
+            )}
+            {onCancelRangePicker && (
+              <button
+                type="button"
+                onClick={onCancelRangePicker}
+                className="rounded border border-[var(--gb-border)] px-2 py-0.5 text-[11px] text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
+              >
+                キャンセル
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Inline Create Branch Form */}
       {activeInlineForm === "branch" && (

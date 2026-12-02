@@ -1,13 +1,16 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import {
+  type CleanupWorktreesResult,
   type CommitDetail_Serialize,
   commands,
   type DiffTarget,
   type WorkingTreeStatus_Serialize,
+  type WorktreeStatusEntry_Serialize,
 } from "../../generated/bindings";
 import {
   checkoutRef,
+  cleanupWorktrees,
   cloneRepository,
   createBranch,
   createTag,
@@ -22,22 +25,39 @@ import {
   gitPull,
   gitPush,
   isTauriRuntime,
+  listWorktrees,
   openRepository,
+  removeWorktree,
   resolvePrDiffTarget,
   stashApply,
   stashDrop,
   stashSave,
 } from "./api";
 import { CommitInspector } from "./CommitInspector";
-import { GraphScreen } from "./GraphScreen";
+import {
+  dispatchGraphMutationRefresh,
+  dispatchGraphRangeBriefMe,
+  GraphScreen,
+  resolveCommitClickTransition,
+  resolveInitialSelectedCommitOid,
+  resolveRangeToHeadTransition,
+  resolveSelectionAfterOrientationSwitch,
+} from "./GraphScreen";
+import { GraphToolbar } from "./GraphToolbar";
+import {
+  buildGraphRangeBriefingContext,
+  normalizeCommitRange,
+  resolvePreviousTagRange,
+} from "./graphLayout";
 import {
   buildPreviewCommitDetail,
   buildPreviewRangeDetail,
   PREVIEW_GRAPH_SNAPSHOT,
 } from "./mockData";
 import { RefsSidebar } from "./RefsSidebar";
-import type { PrIssueItem, RecentRepoEntry } from "./types";
+import type { GraphBriefingContext, PrIssueItem, RecentRepoEntry } from "./types";
 import { WelcomeRepoHub } from "./WelcomeRepoHub";
+import { WorktreeCleanupModal } from "./WorktreeCleanupModal";
 
 describe("GraphScreen & subcomponents", () => {
   it("renders WelcomeRepoHub when repo/snapshot is null and never leaks dummy commits", () => {
@@ -427,7 +447,7 @@ describe("GraphScreen & subcomponents", () => {
     expect(verticalHtml).toContain("Open Full Diff →");
     expect(verticalHtml).not.toContain("プレビューデータ表示中");
 
-    const horizontalHtml = renderToStaticMarkup(
+    const horizontalInitialHtml = renderToStaticMarkup(
       <GraphScreen
         repo={PREVIEW_GRAPH_SNAPSHOT.repo}
         orientation="horizontal"
@@ -439,12 +459,53 @@ describe("GraphScreen & subcomponents", () => {
       />,
     );
 
-    expect(horizontalHtml).toContain("BRANCH LANES");
-    expect(horizontalHtml).toContain("Nov 25");
-    expect(horizontalHtml).toContain("Dec 02");
-    expect(horizontalHtml).toContain("選択コミット詳細カード");
-    expect(horizontalHtml).toContain("Compare main..HEAD");
-    expect(horizontalHtml).toContain("Open Full Diff →");
+    expect(horizontalInitialHtml).toContain("BRANCH LANES");
+    expect(horizontalInitialHtml).toContain("Nov 25");
+    expect(horizontalInitialHtml).toContain("Dec 02");
+    expect(horizontalInitialHtml).toContain('data-testid="graph-range-select-toggle"');
+    expect(horizontalInitialHtml).toContain('data-testid="horizontal-graph-hint-bar"');
+    expect(horizontalInitialHtml).toContain(
+      "コミットをクリックで詳細 · Shift+クリックで2点間の範囲選択",
+    );
+    expect(horizontalInitialHtml).not.toContain("選択コミット詳細カード");
+    expect(horizontalInitialHtml).not.toContain("Compare main..HEAD");
+
+    const horizontalSelectedHeadHtml = renderToStaticMarkup(
+      <GraphScreen
+        repo={PREVIEW_GRAPH_SNAPSHOT.repo}
+        orientation="horizontal"
+        sidebarOpen={true}
+        onToggleSidebar={vi.fn()}
+        onOpenDiff={onOpenDiff}
+        snapshotOverride={PREVIEW_GRAPH_SNAPSHOT}
+        initialSelectedCommitOid={headCommit.oid}
+        detailOverride={detail}
+      />,
+    );
+
+    expect(horizontalSelectedHeadHtml).toContain("選択コミット詳細カード");
+    expect(horizontalSelectedHeadHtml).toContain("Compare main..HEAD");
+    expect(horizontalSelectedHeadHtml).toContain("Open Full Diff →");
+    expect(horizontalSelectedHeadHtml).toContain('aria-label="選択を解除"');
+    expect(horizontalSelectedHeadHtml).not.toContain('data-testid="select-to-head-range-btn"');
+
+    const olderCommit = PREVIEW_GRAPH_SNAPSHOT.commits[3];
+    const horizontalSelectedOlderHtml = renderToStaticMarkup(
+      <GraphScreen
+        repo={PREVIEW_GRAPH_SNAPSHOT.repo}
+        orientation="horizontal"
+        sidebarOpen={true}
+        onToggleSidebar={vi.fn()}
+        onOpenDiff={onOpenDiff}
+        snapshotOverride={PREVIEW_GRAPH_SNAPSHOT}
+        initialSelectedCommitOid={olderCommit.oid}
+        detailOverride={buildPreviewCommitDetail(olderCommit)}
+      />,
+    );
+
+    expect(horizontalSelectedOlderHtml).toContain("選択コミット詳細カード");
+    expect(horizontalSelectedOlderHtml).toContain('data-testid="select-to-head-range-btn"');
+    expect(horizontalSelectedOlderHtml).toContain("HEAD までを追う");
   });
 
   it("renders snapshotOverride with has_more button and omits preview banner", () => {
@@ -657,5 +718,601 @@ describe("GraphScreen & subcomponents", () => {
     expect(renderedButtons).toBeGreaterThan(5);
     expect(renderedButtons).toBeLessThan(35);
     expect(horizontalHtml.length).toBeLessThan(40_000);
+  });
+
+  it("truncates 131-char branch names, renders +N overflow in Vertical/Horizontal/RefsSidebar, and keeps PR refresh decoupled", () => {
+    const longBranch = `feat/${"very-long-segment-".repeat(7)}end`;
+    expect(longBranch.length).toBeGreaterThanOrEqual(131);
+
+    const crowdedCommits = Array.from({ length: 6 }, (_, idx) => {
+      const oid = `crowded_${String(idx).padStart(4, "0")}`;
+      const parentOid = idx < 5 ? `crowded_${String(idx + 1).padStart(4, "0")}` : null;
+      return {
+        oid,
+        short_oid: oid.slice(0, 7),
+        message_subject: `feat: dense commit ${idx} ${"details ".repeat(8)}`,
+        message_body: "",
+        author_name: "m-horikawa",
+        author_email: "m@example.com",
+        committed_at: `2026-12-0${Math.max(1, 6 - idx)}T10:00:00Z`,
+        parent_oids: parentOid ? [parentOid] : [],
+        lane: idx === 0 ? 0 : 1,
+        additions: 12,
+        deletions: 3,
+        changed_files_count: 2,
+        refs:
+          idx === 0
+            ? [
+                {
+                  name: `refs/heads/${longBranch}`,
+                  short_name: longBranch,
+                  kind: "local_branch" as const,
+                  target_oid: oid,
+                  is_head: true,
+                  lane_hint: 0,
+                },
+                {
+                  name: "refs/heads/release/v0.2.0",
+                  short_name: "release/v0.2.0",
+                  kind: "local_branch" as const,
+                  target_oid: oid,
+                  is_head: false,
+                  lane_hint: 0,
+                },
+                {
+                  name: "refs/heads/hotfix/a",
+                  short_name: "hotfix/a",
+                  kind: "local_branch" as const,
+                  target_oid: oid,
+                  is_head: false,
+                  lane_hint: 0,
+                },
+                {
+                  name: "refs/tags/v0.2.0-rc1",
+                  short_name: "v0.2.0-rc1",
+                  kind: "tag" as const,
+                  target_oid: oid,
+                  is_head: false,
+                  lane_hint: 0,
+                },
+              ]
+            : [
+                {
+                  name: `refs/heads/side-${idx}-${longBranch.slice(0, 40)}`,
+                  short_name: `side-${idx}-${longBranch.slice(0, 40)}`,
+                  kind: "local_branch" as const,
+                  target_oid: oid,
+                  is_head: false,
+                  lane_hint: 1,
+                },
+              ],
+      };
+    });
+
+    const verticalLongHtml = renderToStaticMarkup(
+      <GraphScreen
+        repo={PREVIEW_GRAPH_SNAPSHOT.repo}
+        orientation="vertical"
+        sidebarOpen={true}
+        onToggleSidebar={vi.fn()}
+        onOpenDiff={vi.fn()}
+        onRefreshPrIssues={vi.fn()}
+        prIssuesOverride={[
+          {
+            number: 101,
+            title: `Long PR ${longBranch}`,
+            branch: longBranch,
+            kind: "pull_request",
+            baseRef: "main",
+            url: "https://github.com/gitbrief-dev/gitbrief/pull/101",
+          },
+        ]}
+        snapshotOverride={{
+          repo: PREVIEW_GRAPH_SNAPSHOT.repo,
+          refs: crowdedCommits.flatMap((c) => c.refs),
+          commits: crowdedCommits,
+          has_more: false,
+        }}
+      />,
+    );
+
+    expect(verticalLongHtml).toContain("max-w-[155px]");
+    expect(verticalLongHtml).toContain("flex-nowrap");
+    expect(verticalLongHtml).toContain(`title="${longBranch}"`);
+    expect(verticalLongHtml).toContain('data-testid="ref-overflow-badge"');
+    expect(verticalLongHtml).toContain(">+2<");
+    expect(verticalLongHtml).toContain('aria-label="PR / Issue を再読込"');
+    expect(verticalLongHtml).toContain(`aria-label="チェックアウト side-1-`);
+    expect(verticalLongHtml).toContain('aria-label="#101 を GitHub で開く"');
+
+    const horizontalLongHtml = renderToStaticMarkup(
+      <GraphScreen
+        repo={PREVIEW_GRAPH_SNAPSHOT.repo}
+        orientation="horizontal"
+        sidebarOpen={false}
+        onToggleSidebar={vi.fn()}
+        onOpenDiff={vi.fn()}
+        snapshotOverride={{
+          repo: PREVIEW_GRAPH_SNAPSHOT.repo,
+          refs: crowdedCommits.flatMap((c) => c.refs),
+          commits: crowdedCommits,
+          has_more: false,
+        }}
+      />,
+    );
+
+    expect(horizontalLongHtml).toContain("max-w-[145px]");
+    expect(horizontalLongHtml).toContain("z-20");
+    expect(horizontalLongHtml).toContain(`title="${longBranch}"`);
+    // Adjacent secondary branch tip badges spaced by ~64-80px (< 165px) are culled
+    expect(horizontalLongHtml).not.toContain("crowded_0004");
+  });
+
+  it("renders WORKTREES badges, Main/Current delete guards, WorktreeCleanupModal, and wraps worktree IPC commands", async () => {
+    const worktrees: WorktreeStatusEntry_Serialize[] = [
+      {
+        path: "/repo/gitbrief",
+        name: "gitbrief",
+        branch: "main",
+        head_oid: "aaa1111",
+        is_main: true,
+        is_current: true,
+        is_dirty: false,
+        is_prunable: false,
+        is_merged: false,
+        can_delete: false,
+      },
+      {
+        path: "/repo/worktrees/merged-branch",
+        name: "merged-branch",
+        branch: "feat/merged-branch",
+        head_oid: "bbb2222",
+        is_main: false,
+        is_current: false,
+        is_dirty: false,
+        is_prunable: false,
+        is_merged: true,
+        can_delete: true,
+      },
+      {
+        path: "/repo/worktrees/dirty-branch",
+        name: "dirty-branch",
+        branch: "feat/dirty-branch",
+        head_oid: "ccc3333",
+        is_main: false,
+        is_current: false,
+        is_dirty: true,
+        is_prunable: false,
+        is_merged: false,
+        can_delete: true,
+      },
+      {
+        path: "/repo/worktrees/prunable-branch",
+        name: "prunable-branch",
+        branch: "feat/prunable",
+        head_oid: "ddd4444",
+        is_main: false,
+        is_current: false,
+        is_dirty: false,
+        is_prunable: true,
+        is_merged: false,
+        can_delete: true,
+      },
+    ];
+
+    const sidebarHtml = renderToStaticMarkup(
+      <RefsSidebar
+        sidebarOpen={true}
+        onToggleSidebar={vi.fn()}
+        refs={PREVIEW_GRAPH_SNAPSHOT.refs}
+        isDirty={false}
+        selectedCommitOid={null}
+        activeRefName={null}
+        commitLaneByOid={{}}
+        prIssues={[]}
+        collapsedSections={{
+          local: true,
+          remote: true,
+          pr_issues: true,
+          tags: true,
+          stashes: true,
+          worktrees: false,
+        }}
+        onToggleSection={vi.fn()}
+        onSelectRef={vi.fn()}
+        onOpenWorkingTreeDiff={vi.fn()}
+        worktrees={worktrees}
+        onRemoveWorktree={vi.fn()}
+        onOpenWorktreeCleanup={vi.fn()}
+      />,
+    );
+
+    expect(sidebarHtml).toContain("WORKTREES (4)");
+    expect(sidebarHtml).toContain('aria-label="Worktree 一括掃除 / Prune"');
+    expect(sidebarHtml).toContain(">Main<");
+    expect(sidebarHtml).toContain(">現在<");
+    expect(sidebarHtml).toContain(">Merged<");
+    expect(sidebarHtml).toContain(">Dirty<");
+    expect(sidebarHtml).toContain(">Prunable<");
+    expect(sidebarHtml).toContain(
+      'aria-label="削除不可: メインかつ現在開いているワークツリーのため削除できません"',
+    );
+    expect(sidebarHtml).toContain('aria-label="Worktree 削除 merged-branch"');
+    expect(sidebarHtml).toContain('aria-label="Worktree 削除 dirty-branch"');
+
+    const modalHtml = renderToStaticMarkup(
+      <WorktreeCleanupModal
+        isOpen={true}
+        onClose={vi.fn()}
+        repoPath="/repo/gitbrief"
+        worktrees={worktrees}
+        initialBranchFilter="feat/dirty-branch"
+      />,
+    );
+
+    expect(modalHtml).toContain('data-testid="worktree-cleanup-modal"');
+    expect(modalHtml).toContain("Worktree 一括掃除 / Prune");
+    expect(modalHtml).toContain("feat/dirty-branch");
+    expect(modalHtml).toContain("prune のみ実行");
+    expect(modalHtml).toContain("紐づくローカルブランチも同時に削除");
+    expect(modalHtml).toContain("未コミット変更 (Dirty) を含む 1 件も強制削除する");
+    expect(modalHtml).toContain('disabled="" aria-label="選択: gitbrief"');
+    expect(modalHtml).toContain('aria-label="個別削除: merged-branch"');
+    expect(`${sidebarHtml}${modalHtml}`).not.toMatch(/whisper/i);
+
+    const cleanupRes: CleanupWorktreesResult = {
+      removed_paths: ["/repo/worktrees/merged-branch"],
+      pruned_count: 1,
+      deleted_branches: ["feat/merged-branch"],
+      skipped: [],
+      summary: "1件のワークツリーを削除しました",
+    };
+    const listSpy = vi.spyOn(commands, "listWorktrees").mockResolvedValue(worktrees);
+    const removeSpy = vi.spyOn(commands, "removeWorktree").mockResolvedValue(cleanupRes);
+    const cleanupSpy = vi.spyOn(commands, "cleanupWorktrees").mockResolvedValue(cleanupRes);
+
+    await expect(listWorktrees("/repo/gitbrief")).resolves.toEqual(worktrees);
+    await expect(
+      removeWorktree("/repo/gitbrief", "/repo/worktrees/merged-branch", false, true),
+    ).resolves.toEqual(cleanupRes);
+    await expect(
+      cleanupWorktrees({
+        repo_path: "/repo/gitbrief",
+        worktree_paths: ["/repo/worktrees/merged-branch"],
+        prune_only: false,
+        force: false,
+        delete_branches: true,
+      }),
+    ).resolves.toEqual(cleanupRes);
+
+    expect(listSpy).toHaveBeenCalledWith("/repo/gitbrief");
+    expect(removeSpy).toHaveBeenCalledWith(
+      "/repo/gitbrief",
+      "/repo/worktrees/merged-branch",
+      false,
+      true,
+    );
+    expect(cleanupSpy).toHaveBeenCalledTimes(1);
+    vi.restoreAllMocks();
+  });
+
+  it("triggers graph/worktree reload without waiting on hanging gh PR refresh in dispatchGraphMutationRefresh", () => {
+    const clearCaches = vi.fn();
+    const bumpReloadNonce = vi.fn();
+    // Simulate a hanging background PR/gh fetch that never resolves
+    const neverResolvingMutation = vi.fn(() => new Promise<void>(() => {}));
+
+    dispatchGraphMutationRefresh({
+      summary: PREVIEW_GRAPH_SNAPSHOT.repo,
+      clearCaches,
+      bumpReloadNonce,
+      onRepoMutated: neverResolvingMutation,
+    });
+
+    expect(clearCaches).toHaveBeenCalledTimes(1);
+    expect(bumpReloadNonce).toHaveBeenCalledTimes(1);
+    expect(neverResolvingMutation).toHaveBeenCalledWith(PREVIEW_GRAPH_SNAPSHOT.repo);
+  });
+
+  it("renders range banner, FROM/TO badges, tag release comparison, CommitInspector range-to-head, and passes scenario context to onBriefMe", () => {
+    const { commits, refs, repo } = PREVIEW_GRAPH_SNAPSHOT;
+    const releaseRange = resolvePreviousTagRange(commits, refs, "v0.2.0");
+    expect(releaseRange).not.toBeNull();
+    if (!releaseRange) return;
+
+    const releaseRangeDetail = buildPreviewRangeDetail(releaseRange.baseOid, releaseRange.headOid);
+    const horizontalReleaseHtml = renderToStaticMarkup(
+      <GraphScreen
+        repo={repo}
+        orientation="horizontal"
+        sidebarOpen={true}
+        onToggleSidebar={vi.fn()}
+        onOpenDiff={vi.fn()}
+        onBriefMe={vi.fn()}
+        snapshotOverride={PREVIEW_GRAPH_SNAPSHOT}
+        initialRangeSelection={releaseRange}
+        rangeDetailOverride={releaseRangeDetail}
+      />,
+    );
+
+    expect(horizontalReleaseHtml).toContain('data-testid="graph-range-banner"');
+    expect(horizontalReleaseHtml).toContain("リリース変更点");
+    expect(horizontalReleaseHtml).toContain("リリース差分: v0.1.0 .. v0.2.0");
+    expect(horizontalReleaseHtml).toContain("2 commits");
+    expect(horizontalReleaseHtml).toContain("1 PRs");
+    expect(horizontalReleaseHtml).toContain("5 files");
+    expect(horizontalReleaseHtml).toContain("+95");
+    expect(horizontalReleaseHtml).toContain("-25");
+    expect(horizontalReleaseHtml).toContain('data-testid="graph-range-brief-me-btn"');
+    expect(horizontalReleaseHtml).toContain("この範囲を Brief Me");
+    expect(horizontalReleaseHtml).toContain("Diff を見る");
+    expect(horizontalReleaseHtml).toContain('aria-label="前回タグから比較"');
+    expect(horizontalReleaseHtml).toContain('data-testid="graph-range-badge-from"');
+    expect(horizontalReleaseHtml).toContain('data-testid="graph-range-badge-to"');
+    expect(horizontalReleaseHtml).not.toContain("選択コミット詳細カード");
+
+    const catchUpRange = normalizeCommitRange(commits, refs, commits[5].oid, commits[0].oid);
+    expect(catchUpRange).not.toBeNull();
+    if (!catchUpRange) return;
+
+    const verticalCatchUpHtml = renderToStaticMarkup(
+      <GraphScreen
+        repo={repo}
+        orientation="vertical"
+        sidebarOpen={true}
+        onToggleSidebar={vi.fn()}
+        onOpenDiff={vi.fn()}
+        onBriefMe={vi.fn()}
+        snapshotOverride={PREVIEW_GRAPH_SNAPSHOT}
+        initialRangeSelection={catchUpRange}
+        rangeDetailOverride={buildPreviewRangeDetail(catchUpRange.baseOid, catchUpRange.headOid)}
+      />,
+    );
+
+    expect(verticalCatchUpHtml).toContain('data-testid="graph-range-banner"');
+    expect(verticalCatchUpHtml).toContain("範囲キャッチアップ");
+    expect(verticalCatchUpHtml).toContain("e5c78a9 .. feat/full-module-diff");
+    expect(verticalCatchUpHtml).toContain('data-testid="graph-range-badge-from"');
+    expect(verticalCatchUpHtml).toContain('data-testid="graph-range-badge-to"');
+
+    // CommitInspector displays "HEAD までを追う" for non-HEAD commits
+    const olderCommit = commits[3];
+    const inspectorHtml = renderToStaticMarkup(
+      <CommitInspector
+        open={true}
+        onToggleOpen={vi.fn()}
+        selectedCommit={olderCommit}
+        isHeadCommit={false}
+        commitDetail={buildPreviewCommitDetail(olderCommit)}
+        detailLoading={false}
+        detailError={null}
+        compareMode={false}
+        compareTarget={null}
+        rangeDetail={null}
+        rangeLoading={false}
+        rangeError={null}
+        onToggleCompare={vi.fn()}
+        onSelectRangeToHead={vi.fn()}
+        onOpenDiff={vi.fn()}
+      />,
+    );
+    expect(inspectorHtml).toContain('data-testid="select-to-head-range-btn"');
+    expect(inspectorHtml).toContain("HEAD までを追う");
+
+    // Pure state transitions: initial horizontal selection, orientation switch, Shift+click, picker, HEAD range, onBriefMe
+    expect(
+      resolveInitialSelectedCommitOid({
+        snapshot: PREVIEW_GRAPH_SNAPSHOT,
+        orientation: "horizontal",
+      }),
+    ).toBeNull();
+    expect(
+      resolveInitialSelectedCommitOid({
+        snapshot: PREVIEW_GRAPH_SNAPSHOT,
+        orientation: "vertical",
+      }),
+    ).toBe(commits[0].oid);
+
+    const switchedToHoriz = resolveSelectionAfterOrientationSwitch({
+      prevOrientation: "vertical",
+      nextOrientation: "horizontal",
+      selectedCommitOid: commits[0].oid,
+      rangeSelection: null,
+      rangePickerActive: false,
+      snapshot: PREVIEW_GRAPH_SNAPSHOT,
+    });
+    expect(switchedToHoriz).toMatchObject({ shouldUpdate: true, selectedCommitOid: null });
+
+    const switchedWithRange = resolveSelectionAfterOrientationSwitch({
+      prevOrientation: "vertical",
+      nextOrientation: "horizontal",
+      selectedCommitOid: releaseRange.headOid,
+      rangeSelection: releaseRange,
+      rangePickerActive: false,
+      snapshot: PREVIEW_GRAPH_SNAPSHOT,
+    });
+    expect(switchedWithRange.shouldUpdate).toBe(false);
+
+    // Shift+Click when a commit is already selected immediately resolves catch_up_range
+    const shiftSelected = resolveCommitClickTransition({
+      commits,
+      refs,
+      clickedCommit: commits[5],
+      shiftKey: true,
+      rangePickerActive: false,
+      rangeAnchorOid: null,
+      selectedCommitOid: commits[0].oid,
+    });
+    expect(shiftSelected.rangeSelection).toMatchObject({
+      baseOid: commits[5].oid,
+      headOid: commits[0].oid,
+      scenario: "catch_up_range",
+    });
+    expect(shiftSelected.rangePickerActive).toBe(false);
+
+    // 2-step Range Picker flow
+    const step1 = resolveCommitClickTransition({
+      commits,
+      refs,
+      clickedCommit: commits[5],
+      shiftKey: false,
+      rangePickerActive: true,
+      rangeAnchorOid: null,
+      selectedCommitOid: null,
+    });
+    expect(step1).toMatchObject({
+      rangePickerActive: true,
+      rangeAnchorOid: commits[5].oid,
+      rangeSelection: null,
+    });
+    const step2 = resolveCommitClickTransition({
+      commits,
+      refs,
+      clickedCommit: commits[0],
+      shiftKey: false,
+      rangePickerActive: step1.rangePickerActive,
+      rangeAnchorOid: step1.rangeAnchorOid,
+      selectedCommitOid: step1.selectedCommitOid,
+    });
+    expect(step2.rangeSelection?.scenario).toBe("catch_up_range");
+    expect(step2.rangePickerActive).toBe(false);
+
+    // HEAD までを追う transition
+    const toHead = resolveRangeToHeadTransition({
+      commits,
+      refs,
+      fromOid: commits[3].oid,
+      headCommitOid: commits[0].oid,
+    });
+    expect(toHead.rangeSelection).toMatchObject({
+      baseOid: commits[3].oid,
+      headOid: commits[0].oid,
+      scenario: "catch_up_range",
+    });
+
+    // onBriefMe receives DiffTarget + GraphBriefingContext for release_notes & catch_up_range
+    const onBriefMeSpy = vi.fn<(target?: DiffTarget, context?: GraphBriefingContext) => void>();
+    dispatchGraphRangeBriefMe({
+      commits,
+      range: releaseRange,
+      onBriefMe: onBriefMeSpy,
+    });
+    expect(onBriefMeSpy).toHaveBeenCalledWith(
+      {
+        kind: "range",
+        base_oid: releaseRange.baseOid,
+        head_oid: releaseRange.headOid,
+      },
+      buildGraphRangeBriefingContext(commits, releaseRange),
+    );
+    expect(onBriefMeSpy.mock.calls[0]?.[1]).toMatchObject({
+      scenario: "release_notes",
+      rangeLabel: "v0.1.0 .. v0.2.0",
+      detectedPrCount: 1,
+      preferGranularity: "by_pull_request",
+    });
+
+    dispatchGraphRangeBriefMe({
+      commits,
+      range: catchUpRange,
+      onBriefMe: onBriefMeSpy,
+    });
+    expect(onBriefMeSpy.mock.calls[1]?.[1]).toMatchObject({
+      scenario: "catch_up_range",
+      rangeLabel: "e5c78a9 .. feat/full-module-diff",
+      detectedPrCount: 0,
+      preferGranularity: "by_commit",
+    });
+
+    // GraphToolbar range picker guide states (step 1: pick start; step 2: pick end or HEAD)
+    const toolbarStep1Html = renderToStaticMarkup(
+      <GraphToolbar
+        headBranch="main"
+        orientation="horizontal"
+        onChangeOrientation={vi.fn()}
+        searchQuery=""
+        onChangeSearchQuery={vi.fn()}
+        totalCommitCount={10}
+        filteredCommitCount={10}
+        hasHeadCommit={true}
+        onJumpToHead={vi.fn()}
+        rangePickerActive={true}
+        rangeAnchorLabel={null}
+        onToggleRangePicker={vi.fn()}
+        onCancelRangePicker={vi.fn()}
+        isDirty={false}
+        stagedCount={0}
+        unstagedCount={0}
+        ahead={0}
+        behind={0}
+        remoteName="origin"
+        syncBusyAction={null}
+        syncStatusMessage={null}
+        syncErrorMessage={null}
+        onDismissSyncMessage={vi.fn()}
+        onGitFetch={vi.fn()}
+        onGitPull={vi.fn()}
+        onGitPush={vi.fn()}
+        onOpenWorkingTreeDiff={vi.fn()}
+        onCreateBranch={vi.fn(async () => true)}
+        onCreateTag={vi.fn(async () => true)}
+        defaultTargetOid={null}
+        defaultTargetLabel={null}
+        activeInlineForm={null}
+        onChangeActiveInlineForm={vi.fn()}
+        mutationBusy={false}
+      />,
+    );
+    expect(toolbarStep1Html).toContain('data-testid="graph-range-select-toggle"');
+    expect(toolbarStep1Html).toContain('aria-pressed="true"');
+    expect(toolbarStep1Html).toContain("始点をクリック");
+
+    const toolbarStep2Html = renderToStaticMarkup(
+      <GraphToolbar
+        headBranch="main"
+        orientation="horizontal"
+        onChangeOrientation={vi.fn()}
+        searchQuery=""
+        onChangeSearchQuery={vi.fn()}
+        totalCommitCount={10}
+        filteredCommitCount={10}
+        hasHeadCommit={true}
+        onJumpToHead={vi.fn()}
+        rangePickerActive={true}
+        rangeAnchorLabel="78a12e3"
+        rangeAnchorIsHead={false}
+        onToggleRangePicker={vi.fn()}
+        onSelectRangeToHead={vi.fn()}
+        onCancelRangePicker={vi.fn()}
+        isDirty={false}
+        stagedCount={0}
+        unstagedCount={0}
+        ahead={0}
+        behind={0}
+        remoteName="origin"
+        syncBusyAction={null}
+        syncStatusMessage={null}
+        syncErrorMessage={null}
+        onDismissSyncMessage={vi.fn()}
+        onGitFetch={vi.fn()}
+        onGitPull={vi.fn()}
+        onGitPush={vi.fn()}
+        onOpenWorkingTreeDiff={vi.fn()}
+        onCreateBranch={vi.fn(async () => true)}
+        onCreateTag={vi.fn(async () => true)}
+        defaultTargetOid={null}
+        defaultTargetLabel={null}
+        activeInlineForm={null}
+        onChangeActiveInlineForm={vi.fn()}
+        mutationBusy={false}
+      />,
+    );
+    expect(toolbarStep2Html).toContain("FROM 78a12e3");
+    expect(toolbarStep2Html).toContain("終点をクリック または HEAD まで選択");
+    expect(toolbarStep2Html).toContain('data-testid="graph-range-picker-to-head-btn"');
+
+    const combinedHtml = `${horizontalReleaseHtml}${verticalCatchUpHtml}${inspectorHtml}${toolbarStep1Html}${toolbarStep2Html}`;
+    expect(combinedHtml).not.toMatch(/whisper/i);
+    expect(combinedHtml).not.toMatch(/\p{Extended_Pictographic}/u);
   });
 });

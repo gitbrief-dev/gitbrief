@@ -1,6 +1,6 @@
 [package]
 name = "gitbrief"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 description = "OSS Tauri Git client with vertical/horizontal graphs, full-module no-cut diffs, and AI review briefings"
@@ -31,6 +31,7 @@ similar = "3.2"
 dirs = "6"
 base64 = "0.22"
 hound = "3.5"
+cpal = "0.15"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"] }
 whisper-rs = { version = "0.16", features = ["tracing_backend"] }
 tokio = { version = "1", features = ["rt-multi-thread"] }

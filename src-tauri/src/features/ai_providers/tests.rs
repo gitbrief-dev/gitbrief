@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use crate::contracts::{AiProviderKind, AppError, EffortLevel, ProviderAuthStatus};
 
@@ -14,7 +15,7 @@ use super::parser::{
 };
 use super::{
     create_provider, create_provider_with_runner, list_ai_providers_with_runner,
-    ProviderPromptRequest,
+    resolve_fast_refinement_model, ProviderPromptRequest,
 };
 
 #[derive(Debug, Clone)]
@@ -26,9 +27,11 @@ struct RecordedCall {
 }
 
 type MockResponse = Result<CliOutput, CliRunError>;
+type RoutedResponse = ((AiProviderKind, &'static str), MockResponse);
 
 struct MockCommandRunner {
     responses: Mutex<VecDeque<MockResponse>>,
+    routes: Mutex<Vec<RoutedResponse>>,
     calls: Mutex<Vec<RecordedCall>>,
 }
 
@@ -36,6 +39,15 @@ impl MockCommandRunner {
     fn new(responses: Vec<MockResponse>) -> Self {
         Self {
             responses: Mutex::new(VecDeque::from(responses)),
+            routes: Mutex::new(Vec::new()),
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn routed(routes: Vec<RoutedResponse>) -> Self {
+        Self {
+            responses: Mutex::new(VecDeque::new()),
+            routes: Mutex::new(routes),
             calls: Mutex::new(Vec::new()),
         }
     }
@@ -62,6 +74,15 @@ impl CommandRunner for MockCommandRunner {
                 current_dir: invocation.current_dir.map(Path::to_path_buf),
                 schema_file_contents,
             });
+
+        {
+            let mut routes = self.routes.lock().expect("mock routes lock poisoned");
+            if let Some(pos) = routes.iter().position(|((provider, kind), _)| {
+                *provider == invocation.provider && *kind == invocation.command_kind
+            }) {
+                return routes.remove(pos).1;
+            }
+        }
 
         self.responses
             .lock()
@@ -342,31 +363,46 @@ fn builds_expected_cli_args_for_all_providers() {
 
 #[test]
 fn list_ai_providers_orders_providers_and_reports_auth_states() {
-    let runner = Arc::new(MockCommandRunner::new(vec![
+    let runner = Arc::new(MockCommandRunner::routed(vec![
         // agy --version & agy models -> Ready
-        Ok(CliOutput {
-            exit_code: Some(0),
-            stdout: "1.5.21\n".to_string(),
-            stderr: String::new(),
-        }),
-        Ok(CliOutput {
-            exit_code: Some(0),
-            stdout: "gemini-4-neon-high\tGemini 4 Neon (High)\n".to_string(),
-            stderr: "Fetching available models...\n".to_string(),
-        }),
+        (
+            (AiProviderKind::Agy, "version"),
+            Ok(CliOutput {
+                exit_code: Some(0),
+                stdout: "1.5.21\n".to_string(),
+                stderr: String::new(),
+            }),
+        ),
+        (
+            (AiProviderKind::Agy, "models"),
+            Ok(CliOutput {
+                exit_code: Some(0),
+                stdout: "gemini-4-neon-high\tGemini 4 Neon (High)\n".to_string(),
+                stderr: "Fetching available models...\n".to_string(),
+            }),
+        ),
         // claude --version & claude auth status -> LoginRequired
-        Ok(CliOutput {
-            exit_code: Some(0),
-            stdout: "2.1.325 (Claude Code)\n".to_string(),
-            stderr: String::new(),
-        }),
-        Ok(CliOutput {
-            exit_code: Some(0),
-            stdout: r#"{"loggedIn":false,"email":"hidden@example.com"}"#.to_string(),
-            stderr: String::new(),
-        }),
+        (
+            (AiProviderKind::Claude, "version"),
+            Ok(CliOutput {
+                exit_code: Some(0),
+                stdout: "2.1.325 (Claude Code)\n".to_string(),
+                stderr: String::new(),
+            }),
+        ),
+        (
+            (AiProviderKind::Claude, "auth_status"),
+            Ok(CliOutput {
+                exit_code: Some(0),
+                stdout: r#"{"loggedIn":false,"email":"hidden@example.com"}"#.to_string(),
+                stderr: String::new(),
+            }),
+        ),
         // codex --version -> CliNotFound
-        Err(CliRunError::NotFound),
+        (
+            (AiProviderKind::Codex, "version"),
+            Err(CliRunError::NotFound),
+        ),
     ]));
 
     let statuses = list_ai_providers_with_runner(runner).expect("list_ai_providers should succeed");
@@ -393,6 +429,129 @@ fn list_ai_providers_orders_providers_and_reports_auth_states() {
     assert_eq!(statuses[2].status, ProviderAuthStatus::CliNotFound);
     assert!(statuses[2].cli_version.is_none());
     assert!(statuses[2].models.is_empty());
+}
+
+struct ParallelRendezvousRunner {
+    state: Mutex<(usize, bool)>,
+    cv: Condvar,
+}
+
+impl ParallelRendezvousRunner {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new((0, false)),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn wait_for_all_four_concurrent_calls(&self) {
+        let mut guard = self.state.lock().expect("rendezvous lock poisoned");
+        guard.0 += 1;
+        if guard.0 >= 4 {
+            guard.1 = true;
+            self.cv.notify_all();
+            return;
+        }
+        let deadline = Duration::from_secs(2);
+        while !guard.1 {
+            let (next, timeout) = self
+                .cv
+                .wait_timeout(guard, deadline)
+                .expect("rendezvous condvar poisoned");
+            guard = next;
+            assert!(
+                !timeout.timed_out(),
+                "expected agy(version), agy(models), claude(version), and codex(version) to run concurrently (seen={})",
+                guard.0
+            );
+        }
+    }
+}
+
+impl CommandRunner for ParallelRendezvousRunner {
+    fn run(&self, invocation: &CliInvocation<'_>) -> Result<CliOutput, CliRunError> {
+        match (invocation.provider, invocation.command_kind) {
+            (AiProviderKind::Agy, "version") => {
+                self.wait_for_all_four_concurrent_calls();
+                Ok(CliOutput {
+                    exit_code: Some(0),
+                    stdout: "1.6.0\n".to_string(),
+                    stderr: String::new(),
+                })
+            }
+            (AiProviderKind::Agy, "models") => {
+                self.wait_for_all_four_concurrent_calls();
+                // Finish slightly after Claude/Codex to verify deterministic [Agy, Claude, Codex] ordering.
+                std::thread::sleep(Duration::from_millis(20));
+                Ok(CliOutput {
+                    exit_code: Some(0),
+                    stdout: "gemini-4-neon-high\tGemini 4 Neon\n".to_string(),
+                    stderr: String::new(),
+                })
+            }
+            (AiProviderKind::Claude, "version") => {
+                self.wait_for_all_four_concurrent_calls();
+                Ok(CliOutput {
+                    exit_code: Some(0),
+                    stdout: "2.2.0\n".to_string(),
+                    stderr: String::new(),
+                })
+            }
+            (AiProviderKind::Claude, "auth_status") => Ok(CliOutput {
+                exit_code: Some(0),
+                stdout: r#"{"loggedIn":true}"#.to_string(),
+                stderr: String::new(),
+            }),
+            (AiProviderKind::Codex, "version") => {
+                self.wait_for_all_four_concurrent_calls();
+                Ok(CliOutput {
+                    exit_code: Some(0),
+                    stdout: "0.9.0\n".to_string(),
+                    stderr: String::new(),
+                })
+            }
+            (AiProviderKind::Codex, "auth_status") => Ok(CliOutput {
+                exit_code: Some(0),
+                stdout: "Logged in using ChatGPT\n".to_string(),
+                stderr: String::new(),
+            }),
+            other => panic!("unexpected command invocation: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn list_ai_providers_runs_providers_and_agy_checks_in_parallel_and_preserves_order() {
+    let runner = Arc::new(ParallelRendezvousRunner::new());
+    let statuses = list_ai_providers_with_runner(runner)
+        .expect("parallel provider status check should succeed");
+
+    assert_eq!(statuses.len(), 3);
+    assert_eq!(statuses[0].provider, AiProviderKind::Agy);
+    assert_eq!(statuses[0].status, ProviderAuthStatus::Ready);
+    assert_eq!(statuses[1].provider, AiProviderKind::Claude);
+    assert_eq!(statuses[1].status, ProviderAuthStatus::Ready);
+    assert_eq!(statuses[2].provider, AiProviderKind::Codex);
+    assert_eq!(statuses[2].status, ProviderAuthStatus::Ready);
+}
+
+#[test]
+fn list_ai_providers_propagates_io_error_from_parallel_workers() {
+    let runner = Arc::new(MockCommandRunner::routed(vec![
+        ((AiProviderKind::Agy, "version"), Err(CliRunError::NotFound)),
+        ((AiProviderKind::Agy, "models"), Err(CliRunError::NotFound)),
+        (
+            (AiProviderKind::Claude, "version"),
+            Err(CliRunError::Io("spawn failed".to_string())),
+        ),
+        (
+            (AiProviderKind::Codex, "version"),
+            Err(CliRunError::NotFound),
+        ),
+    ]));
+
+    let err = list_ai_providers_with_runner(runner).expect_err("io error must propagate");
+    assert!(matches!(err, AppError::IoError(msg) if msg.contains("spawn failed")));
 }
 
 #[test]
@@ -456,4 +615,72 @@ fn execute_validates_repo_path_and_handles_missing_cli() {
         .execute_prompt(&req)
         .expect_err("missing CLI must return ProviderUnavailable");
     assert!(matches!(err, AppError::ProviderUnavailable(_)));
+}
+
+#[test]
+fn resolve_fast_refinement_model_picks_lightweight_candidates_and_low_effort() {
+    // Agy: prefers gemini-4-hydrogen-low even when gemini-4-neon-high is selected.
+    let agy_models = vec![
+        "gemini-4-neon-high".to_string(),
+        "gemini-4-hydrogen-medium".to_string(),
+        "gemini-4-hydrogen-low".to_string(),
+    ];
+    let (model, effort) =
+        resolve_fast_refinement_model(AiProviderKind::Agy, "gemini-4-neon-high", &agy_models);
+    assert_eq!(model, "gemini-4-hydrogen-low");
+    assert_eq!(effort, EffortLevel::Low);
+
+    // Agy fallback to flash / default when hydrogen is absent or available list is empty.
+    let (agy_flash, agy_flash_effort) = resolve_fast_refinement_model(
+        AiProviderKind::Agy,
+        "gemini-4-neon-high",
+        &["gemini-4-neon-high".into(), "gemini-2.5-flash".into()],
+    );
+    assert_eq!(agy_flash, "gemini-2.5-flash");
+    assert_eq!(agy_flash_effort, EffortLevel::Low);
+
+    let (agy_empty_default, _) = resolve_fast_refinement_model(AiProviderKind::Agy, "   ", &[]);
+    assert_eq!(agy_empty_default, "gemini-4-hydrogen-low");
+
+    let (agy_fallback, _) = resolve_fast_refinement_model(AiProviderKind::Agy, "custom-model", &[]);
+    assert_eq!(agy_fallback, "custom-model");
+
+    // Claude: prefers haiku over sonnet/opus and defaults to "haiku" when list is empty.
+    let (claude_model, claude_effort) = resolve_fast_refinement_model(
+        AiProviderKind::Claude,
+        "claude-opus-4-5",
+        &[
+            "claude-opus-4-5".into(),
+            "claude-sonnet-4-5".into(),
+            "claude-haiku-4-5".into(),
+        ],
+    );
+    assert_eq!(claude_model, "claude-haiku-4-5");
+    assert_eq!(claude_effort, EffortLevel::Low);
+
+    let (claude_empty, claude_empty_effort) =
+        resolve_fast_refinement_model(AiProviderKind::Claude, "claude-opus-4-5", &[]);
+    assert_eq!(claude_empty, "haiku");
+    assert_eq!(claude_empty_effort, EffortLevel::Low);
+
+    // Codex: prefers mini/nano/codex lightweight candidates and always fixes EffortLevel::Low.
+    let (codex_mini, codex_mini_effort) = resolve_fast_refinement_model(
+        AiProviderKind::Codex,
+        "gpt-5.4",
+        &["gpt-5.4".into(), "gpt-5.4-mini".into()],
+    );
+    assert_eq!(codex_mini, "gpt-5.4-mini");
+    assert_eq!(codex_mini_effort, EffortLevel::Low);
+
+    let (codex_codex, _) = resolve_fast_refinement_model(
+        AiProviderKind::Codex,
+        "gpt-5.4",
+        &["gpt-5.4".into(), "gpt-5.3-codex".into()],
+    );
+    assert_eq!(codex_codex, "gpt-5.3-codex");
+
+    let (codex_empty, codex_empty_effort) =
+        resolve_fast_refinement_model(AiProviderKind::Codex, "", &[]);
+    assert_eq!(codex_empty, "codex");
+    assert_eq!(codex_empty_effort, EffortLevel::Low);
 }
