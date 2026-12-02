@@ -11,7 +11,7 @@ use git2::{Repository, StatusOptions};
 
 use crate::contracts::{AppError, CommitDetail, GraphSnapshot, RangeDetail, RepoSummary};
 use crate::features::repo_graph::dag::{assign_lanes, build_commit_node, walk_dag_commits};
-use crate::features::repo_graph::refs::{bind_ref_lanes, collect_refs};
+use crate::features::repo_graph::refs::{bind_ref_lanes, collect_refs, collect_refs_for_oid};
 use crate::features::repo_graph::stats::{
     compute_tree_diff_summary, resolve_commit, resolve_range, CommitDeltaStats,
 };
@@ -77,53 +77,43 @@ pub fn get_graph_snapshot(repo_path: String, limit: u32) -> Result<GraphSnapshot
     )
 )]
 pub fn get_commit_detail(repo_path: String, oid: String) -> Result<CommitDetail, AppError> {
-    let (mut repo, root) = discover_repository(&repo_path)?;
-    let (mut node, modules) = {
-        let commit = resolve_commit(&repo, &oid)?;
+    let (repo, _root) = discover_repository(&repo_path)?;
+    let commit = resolve_commit(&repo, &oid)?;
 
-        let commit_tree = commit
-            .tree()
-            .map_err(|err| AppError::GitError(err.to_string()))?;
-        let parent_tree = if commit.parent_count() > 0 {
-            Some(
-                commit
-                    .parent(0)
-                    .and_then(|parent| parent.tree())
-                    .map_err(|err| AppError::GitError(err.to_string()))?,
-            )
-        } else {
-            None
-        };
-
-        let diff_summary =
-            compute_tree_diff_summary(&repo, parent_tree.as_ref(), Some(&commit_tree))?;
-        let node = build_commit_node(
-            &commit,
-            CommitDeltaStats {
-                additions: diff_summary.additions,
-                deletions: diff_summary.deletions,
-                changed_files_count: diff_summary.changed_files_count,
-            },
-            Vec::new(),
-            0,
-        );
-        (node, diff_summary.modules)
+    let commit_tree = commit
+        .tree()
+        .map_err(|err| AppError::GitError(err.to_string()))?;
+    let parent_tree = if commit.parent_count() > 0 {
+        Some(
+            commit
+                .parent(0)
+                .and_then(|parent| parent.tree())
+                .map_err(|err| AppError::GitError(err.to_string()))?,
+        )
+    } else {
+        None
     };
 
-    let collected_refs = collect_refs(&mut repo, &root)?;
-    node.refs = collected_refs
-        .items
-        .into_iter()
-        .filter(|r| r.target_oid == node.oid)
-        .collect();
+    let diff_summary = compute_tree_diff_summary(&repo, parent_tree.as_ref(), Some(&commit_tree))?;
+    let attached_refs = collect_refs_for_oid(&repo, commit.id())?;
+    let node = build_commit_node(
+        &commit,
+        CommitDeltaStats {
+            additions: diff_summary.additions,
+            deletions: diff_summary.deletions,
+            changed_files_count: diff_summary.changed_files_count,
+        },
+        attached_refs,
+        0,
+    );
 
     let span = tracing::Span::current();
-    span.record("modules_count", modules.len());
+    span.record("modules_count", diff_summary.modules.len());
     span.record("files_count", node.changed_files_count);
 
     Ok(CommitDetail {
         commit: node,
-        modules,
+        modules: diff_summary.modules,
     })
 }
 

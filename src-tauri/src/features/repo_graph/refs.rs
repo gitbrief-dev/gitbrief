@@ -68,6 +68,76 @@ pub(crate) fn collect_refs(
     Ok(CollectedRefs { items, walk_roots })
 }
 
+/// Collect only branches and tags pointing to `target_oid` without spawning worktree subprocesses.
+#[tracing::instrument(skip_all, fields(refs_count = tracing::field::Empty))]
+pub(crate) fn collect_refs_for_oid(
+    repo: &Repository,
+    target_oid: Oid,
+) -> Result<Vec<RefItem>, AppError> {
+    let head_ref_name = resolve_head_ref_name(repo);
+    let mut items = Vec::new();
+
+    let refs = repo
+        .references()
+        .map_err(|err| AppError::GitError(err.to_string()))?;
+
+    for entry in refs {
+        let reference = entry.map_err(|err| AppError::GitError(err.to_string()))?;
+        let Ok(full_name) = reference.name() else {
+            continue;
+        };
+
+        if let Some(short) = full_name.strip_prefix("refs/heads/") {
+            if reference.target() == Some(target_oid) {
+                items.push(RefItem {
+                    name: full_name.to_string(),
+                    short_name: short.to_string(),
+                    kind: RefKind::LocalBranch,
+                    target_oid: target_oid.to_string(),
+                    is_head: head_ref_name.as_deref() == Some(full_name),
+                    lane_hint: None,
+                });
+            }
+        } else if let Some(short) = full_name.strip_prefix("refs/remotes/") {
+            if reference.kind() != Some(ReferenceType::Symbolic)
+                && reference.target() == Some(target_oid)
+            {
+                items.push(RefItem {
+                    name: full_name.to_string(),
+                    short_name: short.to_string(),
+                    kind: RefKind::RemoteBranch,
+                    target_oid: target_oid.to_string(),
+                    is_head: false,
+                    lane_hint: None,
+                });
+            }
+        } else if let Some(short) = full_name.strip_prefix("refs/tags/") {
+            let matches_oid = if reference.target() == Some(target_oid) {
+                true
+            } else {
+                reference
+                    .peel_to_commit()
+                    .map(|c| c.id() == target_oid)
+                    .unwrap_or(false)
+            };
+            if matches_oid {
+                items.push(RefItem {
+                    name: full_name.to_string(),
+                    short_name: short.to_string(),
+                    kind: RefKind::Tag,
+                    target_oid: target_oid.to_string(),
+                    is_head: false,
+                    lane_hint: None,
+                });
+            }
+        }
+    }
+
+    sort_ref_items(&mut items);
+    tracing::Span::current().record("refs_count", items.len());
+    Ok(items)
+}
+
 /// Populate `lane_hint` on collected refs and attach matching refs to each `CommitNode` OID.
 #[tracing::instrument(skip_all, fields(refs_count = items.len(), commits_count = oid_to_lane.len()))]
 pub(crate) fn bind_ref_lanes(
@@ -271,17 +341,19 @@ fn collect_worktrees(
         }
     }
 
-    // Supplement with `git worktree list --porcelain` so the main worktree is also discovered
-    // when invoked from either the main worktree or a linked worktree.
-    for entry in parse_git_worktree_porcelain(&canonical_root) {
-        let wt_path = entry
-            .path
-            .canonicalize()
-            .unwrap_or_else(|_| entry.path.clone());
-        worktrees.entry(wt_path.clone()).or_insert_with(|| {
-            let fallback = wt_path.to_string_lossy().into_owned();
-            (dir_basename(&wt_path, &fallback), entry.head_oid)
-        });
+    // Supplement with `git worktree list --porcelain` only when linked worktrees exist
+    // (or the repository itself is a linked worktree), avoiding subprocess spawn on normal repos.
+    if !worktrees.is_empty() || repo.is_worktree() {
+        for entry in parse_git_worktree_porcelain(&canonical_root) {
+            let wt_path = entry
+                .path
+                .canonicalize()
+                .unwrap_or_else(|_| entry.path.clone());
+            worktrees.entry(wt_path.clone()).or_insert_with(|| {
+                let fallback = wt_path.to_string_lossy().into_owned();
+                (dir_basename(&wt_path, &fallback), entry.head_oid)
+            });
+        }
     }
 
     // Only surface worktree refs when linked worktrees actually exist (or current repo is a linked worktree).

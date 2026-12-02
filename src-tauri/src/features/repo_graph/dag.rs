@@ -12,7 +12,9 @@ use crate::features::repo_graph::stats::{compute_commit_stats_fast, CommitDeltaS
         limit = limit,
         roots_count = walk_roots.len(),
         commits_count = tracing::field::Empty,
-        has_more = tracing::field::Empty
+        has_more = tracing::field::Empty,
+        total_changed_files = tracing::field::Empty,
+        tree_cache_size = tracing::field::Empty
     )
 )]
 pub(crate) fn walk_dag_commits(
@@ -24,6 +26,8 @@ pub(crate) fn walk_dag_commits(
         let span = tracing::Span::current();
         span.record("commits_count", 0usize);
         span.record("has_more", false);
+        span.record("total_changed_files", 0u64);
+        span.record("tree_cache_size", 0usize);
         return Ok((Vec::new(), false));
     }
 
@@ -43,7 +47,11 @@ pub(crate) fn walk_dag_commits(
 
     let max_items = limit as usize;
     let mut commits = Vec::with_capacity(max_items.min(1024));
+    let mut tree_cache = HashMap::with_capacity(max_items.min(1024) * 3 + 16);
+    let mut blob_cache = HashMap::with_capacity(128);
+    let mut pending_commits: HashMap<Oid, Commit<'_>> = HashMap::with_capacity(32);
     let mut has_more = false;
+    let mut total_changed_files = 0u64;
 
     for oid_result in walk {
         let oid = oid_result.map_err(|err| AppError::GitError(err.to_string()))?;
@@ -52,16 +60,46 @@ pub(crate) fn walk_dag_commits(
             break;
         }
 
-        let commit = repo
-            .find_commit(oid)
-            .map_err(|err| AppError::GitError(err.to_string()))?;
-        let stats = compute_commit_stats_fast(repo, &commit)?;
+        let commit = match pending_commits.remove(&oid) {
+            Some(cached) => cached,
+            None => repo
+                .find_commit(oid)
+                .map_err(|err| AppError::GitError(err.to_string()))?,
+        };
+        let parent_commit = if commit.parent_count() > 0 {
+            let p0_oid = commit
+                .parent_id(0)
+                .map_err(|err| AppError::GitError(err.to_string()))?;
+            let p0 = match pending_commits.entry(p0_oid) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let p0 = repo
+                        .find_commit(p0_oid)
+                        .map_err(|err| AppError::GitError(err.to_string()))?;
+                    entry.insert(p0)
+                }
+            };
+            Some(&*p0)
+        } else {
+            None
+        };
+
+        let stats = compute_commit_stats_fast(
+            repo,
+            &commit,
+            parent_commit,
+            &mut tree_cache,
+            &mut blob_cache,
+        )?;
+        total_changed_files += u64::from(stats.changed_files_count);
         commits.push(build_commit_node(&commit, stats, Vec::new(), 0));
     }
 
     let span = tracing::Span::current();
     span.record("commits_count", commits.len());
     span.record("has_more", has_more);
+    span.record("total_changed_files", total_changed_files);
+    span.record("tree_cache_size", tree_cache.len());
 
     Ok((commits, has_more))
 }
