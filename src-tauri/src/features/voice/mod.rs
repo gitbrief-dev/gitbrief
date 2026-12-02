@@ -8,11 +8,16 @@ mod tests;
 use std::fs;
 use std::path::Path;
 
+use tauri::Emitter;
+
 use crate::contracts::{
     AppError, TranscriptionResult, VoiceModelStatus, VoiceRecordingStartResult,
 };
 
-use self::audio::decode_base64_wav;
+use self::audio::{
+    decode_base64_wav, encode_16k_mono_pcm16_wav, global_recorder, CapturedRecording,
+    VOICE_WAVEFORM_EVENT,
+};
 use self::model::{
     ensure_voice_model_ready, global_coordinator, prepare_voice_model_with_app,
     resolve_voice_model_path,
@@ -20,7 +25,7 @@ use self::model::{
 
 pub use self::whisper::WhisperVoiceAdapter;
 
-/// Abstraction for local speech-to-text engines (default: whisper.cpp with code-symbol initial_prompt).
+/// Abstraction for local speech-to-text engines with code-symbol initial_prompt.
 pub trait VoiceAdapter: Send + Sync {
     fn transcribe_wav_bytes(
         &self,
@@ -29,7 +34,7 @@ pub trait VoiceAdapter: Send + Sync {
     ) -> Result<TranscriptionResult, AppError>;
 }
 
-/// Phase 2 (Worker F): inspect local Whisper model availability in app data directory.
+/// Inspect local voice recognition model availability in app data directory.
 #[tauri::command]
 #[specta::specta]
 #[tracing::instrument(skip_all, fields(state = tracing::field::Empty, progress_pct = tracing::field::Empty))]
@@ -48,7 +53,7 @@ pub(crate) fn get_voice_model_status_sync(
     Ok(status)
 }
 
-/// Phase 2 (Worker F): download the quantized Whisper model on demand with progress events.
+/// Download the quantized voice recognition model on demand with progress events.
 #[tauri::command]
 #[specta::specta]
 #[tracing::instrument(skip_all, fields(state = tracing::field::Empty, progress_pct = tracing::field::Empty))]
@@ -151,14 +156,35 @@ pub(crate) fn transcribe_with_adapter(
 
 #[tauri::command]
 #[specta::specta]
-#[tracing::instrument(skip_all)]
+#[tracing::instrument(
+    skip_all,
+    fields(
+        sample_rate = tracing::field::Empty,
+        channels = tracing::field::Empty,
+        has_device_name = tracing::field::Empty
+    )
+)]
 pub async fn start_voice_recording(
     app: tauri::AppHandle,
 ) -> Result<VoiceRecordingStartResult, AppError> {
-    let _ = app;
-    Err(AppError::NotImplemented(
-        "start_voice_recording is not implemented yet".to_string(),
-    ))
+    crate::run_blocking(move || start_voice_recording_sync(&app)).await
+}
+
+pub(crate) fn start_voice_recording_sync(
+    app: &tauri::AppHandle,
+) -> Result<VoiceRecordingStartResult, AppError> {
+    let app_handle = app.clone();
+    let started = global_recorder().start_recording_with_emitter(move |payload| {
+        if let Err(err) = app_handle.emit(VOICE_WAVEFORM_EVENT, payload) {
+            tracing::warn!(error = %err, "failed to emit voice recording waveform");
+        }
+    })?;
+
+    let span = tracing::Span::current();
+    span.record("sample_rate", started.sample_rate);
+    span.record("channels", started.channels);
+    span.record("has_device_name", started.device_name.is_some());
+    Ok(started)
 }
 
 #[tauri::command]
@@ -166,7 +192,9 @@ pub async fn start_voice_recording(
 #[tracing::instrument(
     skip_all,
     fields(
-        has_initial_prompt = initial_prompt.as_deref().is_some_and(|s| !s.trim().is_empty())
+        has_initial_prompt = initial_prompt.as_deref().is_some_and(|s| !s.trim().is_empty()),
+        wav_bytes = tracing::field::Empty,
+        audio_duration_ms = tracing::field::Empty
     )
 )]
 pub async fn stop_and_transcribe_voice(
@@ -174,18 +202,45 @@ pub async fn stop_and_transcribe_voice(
     recording_id: String,
     initial_prompt: Option<String>,
 ) -> Result<TranscriptionResult, AppError> {
-    let _ = (app, recording_id, initial_prompt);
-    Err(AppError::NotImplemented(
-        "stop_and_transcribe_voice is not implemented yet".to_string(),
-    ))
+    crate::run_blocking(move || stop_and_transcribe_voice_sync(&app, recording_id, initial_prompt))
+        .await
+}
+
+pub(crate) fn stop_and_transcribe_voice_sync(
+    app: &tauri::AppHandle,
+    recording_id: String,
+    initial_prompt: Option<String>,
+) -> Result<TranscriptionResult, AppError> {
+    let captured = global_recorder().stop_recording(&recording_id)?;
+    let wav_bytes = encode_16k_mono_pcm16_wav(&captured.samples_16k_mono)?;
+    let model_path = ensure_voice_model_ready(app)?;
+    let adapter = WhisperVoiceAdapter::new(model_path);
+    transcribe_captured_with_adapter(&adapter, &captured, &wav_bytes, initial_prompt.as_deref())
+}
+
+pub(crate) fn transcribe_captured_with_adapter(
+    adapter: &dyn VoiceAdapter,
+    captured: &CapturedRecording,
+    wav_bytes: &[u8],
+    initial_prompt: Option<&str>,
+) -> Result<TranscriptionResult, AppError> {
+    let span = tracing::Span::current();
+    span.record("wav_bytes", wav_bytes.len());
+    let mut result = transcribe_with_adapter(adapter, wav_bytes, initial_prompt)?;
+    if result.duration_ms == 0 {
+        result.duration_ms = captured.duration_ms;
+    }
+    span.record("audio_duration_ms", result.duration_ms);
+    Ok(result)
 }
 
 #[tauri::command]
 #[specta::specta]
 #[tracing::instrument(skip_all, fields(has_recording_id = recording_id.is_some()))]
 pub async fn cancel_voice_recording(recording_id: Option<String>) -> Result<(), AppError> {
-    let _ = recording_id;
-    Err(AppError::NotImplemented(
-        "cancel_voice_recording is not implemented yet".to_string(),
-    ))
+    crate::run_blocking(move || cancel_voice_recording_sync(recording_id)).await
+}
+
+pub(crate) fn cancel_voice_recording_sync(recording_id: Option<String>) -> Result<(), AppError> {
+    global_recorder().cancel_recording(recording_id.as_deref())
 }

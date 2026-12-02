@@ -45,9 +45,9 @@ pub(crate) fn collect_changed_files(
     let repo = Repository::discover(&request.repo_path)
         .map_err(|err| AppError::RepoNotFound(format!("{}: {err}", request.repo_path)))?;
 
-    let diff = build_target_diff(&repo, &request.target)?;
     let module_filter = normalize_filter(request.module_filter.as_deref());
     let file_filter = normalize_filter(request.file_filter.as_deref());
+    let diff = build_target_diff(&repo, &request.target, file_filter, module_filter)?;
 
     let mut files = Vec::new();
     let mut binary_count = 0usize;
@@ -93,12 +93,33 @@ pub(crate) fn collect_changed_files(
     Ok(files)
 }
 
-#[tracing::instrument(skip_all, fields(target_kind = target_kind_label(target)))]
+#[tracing::instrument(
+    skip_all,
+    fields(
+        target_kind = target_kind_label(target),
+        has_file_filter = file_filter.is_some(),
+        has_module_filter = module_filter.is_some(),
+        used_find_similar = file_filter.is_none()
+    )
+)]
 fn build_target_diff<'repo>(
     repo: &'repo Repository,
     target: &DiffTarget,
+    file_filter: Option<&str>,
+    module_filter: Option<&str>,
 ) -> Result<Diff<'repo>, AppError> {
     let mut diff_opts = DiffOptions::new();
+    diff_opts.ignore_submodules(true);
+
+    if let Some(file) = file_filter {
+        diff_opts.pathspec(file).disable_pathspec_match(true);
+    } else if let Some(module) = module_filter {
+        if module != "." {
+            diff_opts
+                .pathspec(format!("{module}/"))
+                .disable_pathspec_match(true);
+        }
+    }
 
     let mut diff = match target {
         DiffTarget::Commit { oid } => {
@@ -141,9 +162,11 @@ fn build_target_diff<'repo>(
         }
     };
 
-    let mut find_opts = DiffFindOptions::new();
-    find_opts.renames(true);
-    diff.find_similar(Some(&mut find_opts)).map_err(git_err)?;
+    if file_filter.is_none() {
+        let mut find_opts = DiffFindOptions::new();
+        find_opts.renames(true);
+        diff.find_similar(Some(&mut find_opts)).map_err(git_err)?;
+    }
 
     Ok(diff)
 }
