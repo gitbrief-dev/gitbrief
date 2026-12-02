@@ -6,9 +6,10 @@ import type {
   ModuleDiffStream,
   RepoSummary,
   SplitDiffRow,
+  WorkingTreeStatus,
 } from "../../generated/bindings";
 import { DiffMinimap } from "./DiffMinimap";
-import { DiffScreen } from "./DiffScreen";
+import { DiffScreen, FileStreamHeader } from "./DiffScreen";
 import {
   buildModuleTree,
   computeMinimapLayout,
@@ -25,6 +26,13 @@ import {
 } from "./diffModel";
 import { ModuleSidebar } from "./ModuleSidebar";
 import { SplitDiffRowView, TokenizedLine, UnifiedDiffRowView } from "./TokenizedLine";
+import { WorkingTreePanel } from "./WorkingTreePanel";
+import {
+  canSubmitCommit,
+  formatWorkingTreeError,
+  getWorkingTreeFileBadges,
+  summarizeWorkingTreeCounts,
+} from "./workingTreeModel";
 
 function makeContextRow(rowIndex: number, lineNo: number, text: string): SplitDiffRow {
   return {
@@ -495,5 +503,215 @@ describe("Diff UI component rendering", () => {
     );
     expect(topbarIntegratedHtml).toContain("Full Module");
     expect(topbarIntegratedHtml).not.toContain('data-testid="change-block-counter"');
+    expect(topbarIntegratedHtml).toContain('data-testid="diff-wrap-toggle"');
+    expect(topbarIntegratedHtml).toContain(">Scroll<");
+    expect(topbarIntegratedHtml).not.toContain('data-testid="working-tree-panel"');
+  });
+
+  it("renders wrap mode classes, Copy Path button, and inline review triggers on diff rows", () => {
+    const stream = makeSampleStream();
+    const modifyRow = stream.files[0].rows[5];
+
+    const wrappedLineHtml = renderToStaticMarkup(
+      createElement(TokenizedLine, {
+        text: "const longLine = true;",
+        tokens: [{ text: "const longLine = true;", changed: true }],
+        tone: "insert",
+        wrapLines: true,
+      }),
+    );
+    expect(wrappedLineHtml).toContain("whitespace-pre-wrap break-words");
+
+    const wrappedSplitHtml = renderToStaticMarkup(
+      createElement(SplitDiffRowView, {
+        row: modifyRow,
+        isSelected: false,
+        wrapLines: true,
+        onSelectLine: vi.fn(),
+        onStartInlineThread: vi.fn(),
+      }),
+    );
+    expect(wrappedSplitHtml).toContain("min-h-[22px]");
+    expect(wrappedSplitHtml).toContain("whitespace-pre-wrap break-words");
+    expect(wrappedSplitHtml).toContain('data-testid="inline-thread-trigger"');
+    expect(wrappedSplitHtml).toContain("group-hover/pane:opacity-100");
+    expect(wrappedSplitHtml).toContain("focus-visible:opacity-100");
+    expect(wrappedSplitHtml).toContain("L6 でインラインレビューを開始");
+
+    const scrollUnifiedHtml = renderToStaticMarkup(
+      createElement(UnifiedDiffRowView, {
+        side: "insert",
+        lineNoOld: null,
+        lineNoNew: 16,
+        marker: "+",
+        text: "  for (const row of visible) {",
+        tokens: [],
+        isSelected: false,
+        wrapLines: false,
+        onSelectLine: vi.fn(),
+        onStartInlineThread: vi.fn(),
+      }),
+    );
+    expect(scrollUnifiedHtml).toContain("h-[22px]");
+    expect(scrollUnifiedHtml).toContain("overflow-x-auto");
+    expect(scrollUnifiedHtml).toContain('data-testid="inline-thread-trigger"');
+    expect(scrollUnifiedHtml).toContain("L16 でインラインレビューを開始");
+
+    const headerHtml = renderToStaticMarkup(
+      createElement(FileStreamHeader, {
+        file: stream.files[0],
+        targetLabel: "working tree",
+      }),
+    );
+    expect(headerHtml).toContain('data-testid="copy-path-btn"');
+    expect(headerHtml).toContain("Copy Path");
+    expect(headerHtml).toContain("src/diff-engine/fullFileRenderer.ts のパスをコピー");
+
+    const wrappedScreenHtml = renderToStaticMarkup(
+      createElement(DiffScreen, {
+        repo: null,
+        layoutMode: "split",
+        sidebarOpen: true,
+        onToggleSidebar: vi.fn(),
+        onBackToGraph: vi.fn(),
+        initialWrapLines: true,
+      }),
+    );
+    expect(wrappedScreenHtml).toContain('data-testid="diff-wrap-toggle"');
+    expect(wrappedScreenHtml).toContain('aria-pressed="true"');
+    expect(wrappedScreenHtml).toContain(">Wrap<");
+  });
+});
+
+describe("WorkingTree model & WorkingTreePanel rendering", () => {
+  const sampleStatus: WorkingTreeStatus = {
+    repo_path: "/repo/gitbrief",
+    head_branch: "feat/phase3",
+    ahead: 2,
+    behind: 1,
+    remote_name: "origin",
+    remote_url: "https://github.com/gitbrief-dev/gitbrief.git",
+    staged_count: 2,
+    unstaged_count: 2,
+    files: [
+      {
+        path: "src/features/diff/DiffScreen.tsx",
+        old_path: null,
+        status: "modified",
+        staged: true,
+        unstaged: true,
+        untracked: false,
+        is_binary: false,
+      },
+      {
+        path: "src/features/diff/WorkingTreePanel.tsx",
+        old_path: null,
+        status: "added",
+        staged: false,
+        unstaged: false,
+        untracked: true,
+        is_binary: false,
+      },
+      {
+        path: "README.md",
+        old_path: null,
+        status: "modified",
+        staged: true,
+        unstaged: false,
+        untracked: false,
+        is_binary: false,
+      },
+    ],
+  };
+
+  it("computes working tree badges, counts, commit readiness, and error messages", () => {
+    expect(getWorkingTreeFileBadges(sampleStatus.files[0]).map((b) => b.label)).toEqual([
+      "Staged",
+      "Unstaged",
+    ]);
+    expect(getWorkingTreeFileBadges(sampleStatus.files[1]).map((b) => b.label)).toEqual([
+      "Untracked",
+    ]);
+    expect(getWorkingTreeFileBadges(sampleStatus.files[2]).map((b) => b.label)).toEqual(["Staged"]);
+
+    expect(summarizeWorkingTreeCounts(sampleStatus)).toEqual({
+      stagedCount: 2,
+      unstagedCount: 2,
+      totalFiles: 3,
+    });
+
+    expect(canSubmitCommit(sampleStatus, "", false)).toBe(false);
+    expect(canSubmitCommit(sampleStatus, "   ", false)).toBe(false);
+    expect(canSubmitCommit(sampleStatus, "feat: add staging panel", false)).toBe(true);
+
+    const emptyStagedStatus: WorkingTreeStatus = {
+      ...sampleStatus,
+      staged_count: 0,
+      files: [sampleStatus.files[1]],
+    };
+    expect(canSubmitCommit(emptyStagedStatus, "feat: amend commit", false)).toBe(false);
+    expect(canSubmitCommit(emptyStagedStatus, "feat: amend commit", true)).toBe(true);
+
+    expect(formatWorkingTreeError({ code: "git_error", message: "nothing to commit" })).toBe(
+      "git_error: nothing to commit",
+    );
+  });
+
+  it("renders WorkingTreePanel with staging badges, actions, commit/amend/stash controls, and integrates with DiffScreen", () => {
+    const panelHtml = renderToStaticMarkup(
+      createElement(WorkingTreePanel, {
+        status: sampleStatus,
+        activeFilePath: "src/features/diff/DiffScreen.tsx",
+        onJumpToFile: vi.fn(),
+        onStageFile: vi.fn(),
+        onUnstageFile: vi.fn(),
+        onStageAll: vi.fn(),
+        onUnstageAll: vi.fn(),
+        onDiscardFile: vi.fn(),
+        onCommit: vi.fn(),
+        onStashSave: vi.fn(),
+      }),
+    );
+
+    expect(panelHtml).toContain('data-testid="working-tree-panel"');
+    expect(panelHtml).toContain("feat/phase3");
+    expect(panelHtml).toContain("↑2 ↓1");
+    expect(panelHtml).toContain("Staged 2");
+    expect(panelHtml).toContain("Unstaged 2");
+    expect(panelHtml).toContain("全てステージ");
+    expect(panelHtml).toContain("全てアンステージ");
+    expect(panelHtml).toContain(">Staged<");
+    expect(panelHtml).toContain(">Unstaged<");
+    expect(panelHtml).toContain(">Untracked<");
+    expect(panelHtml).toContain('data-testid="wt-stage-btn"');
+    expect(panelHtml).toContain('data-testid="wt-unstage-btn"');
+    expect(panelHtml).toContain('data-testid="wt-discard-btn"');
+    expect(panelHtml).toContain('data-testid="wt-commit-message"');
+    expect(panelHtml).toContain('data-testid="wt-amend-checkbox"');
+    expect(panelHtml).toContain('data-testid="wt-commit-btn"');
+    expect(panelHtml).toContain('data-testid="wt-stash-save-btn"');
+    expect(panelHtml).toContain("Stash 保存");
+
+    const diffWithWtHtml = renderToStaticMarkup(
+      createElement(DiffScreen, {
+        repo: null,
+        layoutMode: "split",
+        sidebarOpen: false,
+        onToggleSidebar: vi.fn(),
+        onBackToGraph: vi.fn(),
+        workingTreeStatus: sampleStatus,
+        onStageFile: vi.fn(),
+        onUnstageFile: vi.fn(),
+        onStageAll: vi.fn(),
+        onUnstageAll: vi.fn(),
+        onDiscardFile: vi.fn(),
+        onCommit: vi.fn(),
+        onStashSave: vi.fn(),
+      }),
+    );
+    expect(diffWithWtHtml).toContain('data-testid="working-tree-toggle"');
+    expect(diffWithWtHtml).toContain("Changes (3)");
+    expect(diffWithWtHtml).toContain('data-testid="working-tree-panel"');
+    expect(diffWithWtHtml).toContain("src/features/diff/WorkingTreePanel.tsx");
   });
 });
