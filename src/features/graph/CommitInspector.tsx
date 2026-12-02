@@ -31,6 +31,7 @@ interface CommitInspectorProps {
   rangeError: string | null;
   onToggleCompare: () => void;
   onOpenDiff: (target?: DiffTarget) => void;
+  onBriefMe?: (target?: DiffTarget) => void;
 }
 
 const STATUS_BADGE: Record<FileChangeStatus, { letter: string; className: string }> = {
@@ -119,6 +120,7 @@ export function CommitInspector({
   rangeError,
   onToggleCompare,
   onOpenDiff,
+  onBriefMe,
 }: CommitInspectorProps) {
   if (!open) {
     return (
@@ -146,20 +148,26 @@ export function CommitInspector({
   const isLoading = compareMode ? rangeLoading : detailLoading;
   const activeError = compareMode ? rangeError : detailError;
 
-  const handleOpenDiffClick = () => {
+  const resolveActiveTarget = (): DiffTarget | undefined => {
     if (compareMode && compareTarget) {
-      onOpenDiff({
+      return {
         kind: "range",
         base_oid: compareTarget.baseOid,
         head_oid: compareTarget.headOid,
-      });
-      return;
+      };
     }
     if (selectedCommit) {
-      onOpenDiff({ kind: "commit", oid: selectedCommit.oid });
-      return;
+      return { kind: "commit", oid: selectedCommit.oid };
     }
-    onOpenDiff();
+    return undefined;
+  };
+
+  const handleOpenDiffClick = () => {
+    onOpenDiff(resolveActiveTarget());
+  };
+
+  const handleBriefMeClick = () => {
+    onBriefMe?.(resolveActiveTarget());
   };
 
   return (
@@ -276,9 +284,18 @@ export function CommitInspector({
             </button>
             <button
               type="button"
-              disabled
-              title="Phase 2 で AI レビュー説明生成（Brief Me）を接続します"
-              className="flex w-full items-center justify-center gap-1.5 rounded-md border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--gb-muted)] opacity-80"
+              disabled={!onBriefMe}
+              onClick={handleBriefMeClick}
+              title={
+                onBriefMe
+                  ? "選択中のコミット／範囲を AI がレビュー説明します"
+                  : "AI ブリーフィング接続準備中"
+              }
+              className={`flex w-full items-center justify-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium ${
+                onBriefMe
+                  ? "border-[var(--gb-teal)]/45 bg-[var(--gb-teal)]/15 text-[var(--gb-teal)] hover:bg-[var(--gb-teal)]/25"
+                  : "border-[var(--gb-border)] bg-[var(--gb-elevated)] text-[var(--gb-muted)] opacity-80"
+              }`}
             >
               <Sparkles className="h-3.5 w-3.5 text-[var(--gb-teal)]" />
               <span>Brief Me</span>

@@ -1,22 +1,69 @@
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { ArrowDown, ArrowLeft, ArrowUp, FolderOpen, GitFork, Sparkles } from "lucide-react";
-import { useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AiProviderPill } from "./features/briefing/AiProviderPill";
+import { BriefingOverlay } from "./features/briefing/BriefingOverlay";
+import {
+  FALLBACK_PROVIDERS,
+  formatBriefingError,
+  formatTargetBadge,
+  type InlineReviewMessage,
+  resolveProviderSelection,
+  sortProviders,
+} from "./features/briefing/briefingModel";
+import { InlineReviewCard } from "./features/briefing/InlineReviewCard";
 import { type DiffLayoutMode, DiffScreen } from "./features/diff/DiffScreen";
+import { resolveRowLineNumber } from "./features/diff/diffModel";
 import { GraphScreen, type TreeOrientation } from "./features/graph/GraphScreen";
+import type { PrIssueItem } from "./features/graph/types";
 import { VoiceDock } from "./features/voice/VoiceDock";
 import {
   type AiProviderKind,
+  type CodeAnchor,
   commands,
   type DiffTarget,
   type EffortLevel,
+  type FullFileDiff,
+  type GhContextItem,
+  type ProviderStatus,
   type RepoSummary,
+  type SplitDiffRow,
 } from "./generated/bindings";
 
 export type ActiveScreen = "graph" | "diff";
 
+interface AnchorThreadState {
+  key: string;
+  anchor: CodeAnchor;
+  sourceLabel: string;
+  messages: InlineReviewMessage[];
+  sessionId: string | null;
+  collapsed: boolean;
+}
+
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+function anchorKey(anchor: CodeAnchor): string {
+  return `${anchor.file_path}:${anchor.start_line}-${anchor.end_line}`;
+}
+
+function extractSymbolsFromFile(file: FullFileDiff | undefined): string[] {
+  if (!file || file.is_binary) return [];
+  const symbols = new Set<string>();
+  const declRe =
+    /\b(?:export\s+)?(?:async\s+)?(?:function|class|interface|type|const|let|fn|struct|enum|trait|impl|pub\s+fn)\s+([A-Za-z_][A-Za-z0-9_]{2,})/g;
+  for (const row of file.rows.slice(0, 400)) {
+    const line = row.right_text || row.left_text;
+    for (const match of line.matchAll(declRe)) {
+      if (match[1]) {
+        symbols.add(match[1]);
+        if (symbols.size >= 24) return Array.from(symbols);
+      }
+    }
+  }
+  return Array.from(symbols);
 }
 
 export function App() {
@@ -25,11 +72,18 @@ export function App() {
   const [diffLayout, setDiffLayout] = useState<DiffLayoutMode>("split");
   const [graphSidebarOpen, setGraphSidebarOpen] = useState(true);
   const [diffSidebarOpen, setDiffSidebarOpen] = useState(true);
+
+  const [providers, setProviders] = useState<ProviderStatus[]>(FALLBACK_PROVIDERS);
+  const [loadingProviders, setLoadingProviders] = useState(false);
   const [provider, setProvider] = useState<AiProviderKind>("agy");
+  const [modelId, setModelId] = useState<string>("gemini-2.5-pro");
   const [effort, setEffort] = useState<EffortLevel>("high");
+
   const [repoPathInput, setRepoPathInput] = useState("");
   const [repoPickerOpen, setRepoPickerOpen] = useState(false);
   const [repo, setRepo] = useState<RepoSummary | null>(null);
+  const [ghItems, setGhItems] = useState<GhContextItem[]>([]);
+
   const [diffTarget, setDiffTarget] = useState<DiffTarget>({ kind: "working_tree" });
   const [blockStatus, setBlockStatus] = useState<{ current: number; total: number }>({
     current: 0,
@@ -38,7 +92,52 @@ export function App() {
   const [jumpSignal, setJumpSignal] = useState<
     { direction: "prev" | "next"; nonce: number } | undefined
   >(undefined);
+  const [scrollToAnchorSignal, setScrollToAnchorSignal] = useState<
+    { anchor: CodeAnchor; nonce: number } | undefined
+  >(undefined);
+  const [diffRefreshKey, setDiffRefreshKey] = useState(0);
+
+  const [briefingOpen, setBriefingOpen] = useState(false);
+  const [selectedAnchor, setSelectedAnchor] = useState<CodeAnchor | null>(null);
+  const [streamFiles, setStreamFiles] = useState<FullFileDiff[]>([]);
+  const [activeFilePath, setActiveFilePath] = useState<string | null>(null);
+  const [threadsByKey, setThreadsByKey] = useState<Record<string, AnchorThreadState>>({});
+
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const providerRef = useRef(provider);
+  providerRef.current = provider;
+
+  const refreshProviders = useCallback(async () => {
+    if (!isTauriRuntime()) return;
+    setLoadingProviders(true);
+    try {
+      const list = await commands.listAiProviders();
+      if (list.length > 0) {
+        const sorted = sortProviders(list);
+        setProviders(sorted);
+        const resolved = resolveProviderSelection(sorted, providerRef.current);
+        setProvider(resolved.provider);
+        setModelId(resolved.modelId);
+      }
+    } catch (err) {
+      setErrorMessage(formatBriefingError(err));
+    } finally {
+      setLoadingProviders(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshProviders();
+  }, [refreshProviders]);
+
+  const handleChangeProvider = useCallback(
+    (nextProvider: AiProviderKind) => {
+      const resolved = resolveProviderSelection(providers, nextProvider);
+      setProvider(resolved.provider);
+      setModelId(resolved.modelId);
+    },
+    [providers],
+  );
 
   async function handlePickRepoFolder() {
     if (!isTauriRuntime()) {
@@ -74,15 +173,224 @@ export function App() {
       setRepoPathInput(summary.path);
       setRepoPickerOpen(false);
       setDiffTarget({ kind: "working_tree" });
+      setSelectedAnchor(null);
+      setThreadsByKey({});
+      commands
+        .listPrIssues(summary.path)
+        .then((items) => setGhItems(items))
+        .catch(() => setGhItems([]));
     } catch (err) {
-      if (typeof err === "object" && err !== null && "code" in err && "message" in err) {
-        const appErr = err as { code: string; message: string };
-        setErrorMessage(`${appErr.code}: ${appErr.message}`);
-      } else {
-        setErrorMessage(String(err));
-      }
+      setErrorMessage(formatBriefingError(err));
     }
   }
+
+  const prIssueSidebarItems = useMemo<PrIssueItem[] | undefined>(() => {
+    if (!repo || !isTauriRuntime()) return undefined;
+    return ghItems.map((item) => ({
+      number: item.number,
+      title: item.title,
+      branch: item.head_ref ?? undefined,
+    }));
+  }, [repo, ghItems]);
+
+  const activeSymbols = useMemo(() => {
+    const targetFile =
+      streamFiles.find((f) => f.path === (selectedAnchor?.file_path ?? activeFilePath)) ??
+      streamFiles[0];
+    return extractSymbolsFromFile(targetFile);
+  }, [streamFiles, selectedAnchor?.file_path, activeFilePath]);
+
+  const activeSourceLabel = useMemo(() => {
+    const firstPr = ghItems.find((i) => i.kind === "pull_request") ?? ghItems[0];
+    if (firstPr) {
+      return `${firstPr.kind === "pull_request" ? "PR" : "Issue"} #${firstPr.number}`;
+    }
+    return formatTargetBadge(diffTarget);
+  }, [ghItems, diffTarget]);
+
+  const handleOpenBriefMe = useCallback((target?: DiffTarget) => {
+    if (target) {
+      setDiffTarget(target);
+    }
+    setBriefingOpen(true);
+  }, []);
+
+  const handleJumpToAnchor = useCallback((anchor: CodeAnchor) => {
+    setBriefingOpen(false);
+    setScreen("diff");
+    setSelectedAnchor(anchor);
+    setScrollToAnchorSignal((prev) => ({ anchor, nonce: (prev?.nonce ?? 0) + 1 }));
+  }, []);
+
+  const handleVoiceOrTextQuestion = useCallback(
+    async (prompt: string, anchorFromDock: CodeAnchor | null, source: "voice" | "text") => {
+      const resolvedAnchor: CodeAnchor = anchorFromDock ??
+        selectedAnchor ?? {
+          file_path: activeFilePath ?? streamFiles[0]?.path ?? "working-tree",
+          start_line: 1,
+          end_line: 1,
+        };
+
+      const key = anchorKey(resolvedAnchor);
+      const userMsg: InlineReviewMessage = {
+        id: `user-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        role: "user",
+        content: prompt,
+        source,
+      };
+
+      const existing = threadsByKey[key];
+      const currentSessionId = existing?.sessionId ?? null;
+
+      setThreadsByKey((prev) => {
+        const cur = prev[key];
+        return {
+          ...prev,
+          [key]: {
+            key,
+            anchor: resolvedAnchor,
+            sourceLabel: activeSourceLabel,
+            messages: [...(cur?.messages ?? []), userMsg],
+            sessionId: cur?.sessionId ?? null,
+            collapsed: false,
+          },
+        };
+      });
+      setSelectedAnchor(resolvedAnchor);
+
+      if (!isTauriRuntime() || !repo) {
+        const previewReply: InlineReviewMessage = {
+          id: `assistant-${Date.now()}`,
+          role: "assistant",
+          content: `[プレビュー応答 (${provider} · ${modelId})] ${resolvedAnchor.file_path} L${resolvedAnchor.start_line}–L${resolvedAnchor.end_line} についての質問を受け付けました。Tauri デスクトップ起動時は選択中 CLI (${provider}) が実差分から回答・修正提案を行います。`,
+          suggestedFixSummary: prompt,
+        };
+        setThreadsByKey((prev) => {
+          const cur = prev[key];
+          if (!cur) return prev;
+          return {
+            ...prev,
+            [key]: {
+              ...cur,
+              messages: [...cur.messages, previewReply],
+            },
+          };
+        });
+        return;
+      }
+
+      try {
+        const reply = await commands.askReviewQuestion({
+          repo_path: repo.path,
+          target: diffTarget,
+          anchor: resolvedAnchor,
+          prompt,
+          session_id: currentSessionId,
+          provider,
+          model_id: modelId,
+          effort,
+        });
+        const assistantMsg: InlineReviewMessage = {
+          id: `assistant-${Date.now()}`,
+          role: "assistant",
+          content: reply.answer,
+          suggestedFixSummary: reply.suggested_fix_summary ?? null,
+        };
+        setThreadsByKey((prev) => {
+          const cur = prev[key];
+          if (!cur) return prev;
+          return {
+            ...prev,
+            [key]: {
+              ...cur,
+              sessionId: reply.session_id ?? cur.sessionId,
+              messages: [...cur.messages, assistantMsg],
+            },
+          };
+        });
+      } catch (err) {
+        setErrorMessage(formatBriefingError(err));
+      }
+    },
+    [
+      selectedAnchor,
+      activeFilePath,
+      streamFiles,
+      threadsByKey,
+      activeSourceLabel,
+      repo,
+      diffTarget,
+      provider,
+      modelId,
+      effort,
+    ],
+  );
+
+  const renderInlineSlot = useCallback(
+    (filePath: string, row: SplitDiffRow) => {
+      const rowLine = resolveRowLineNumber(row);
+      if (rowLine === null) return null;
+
+      const matchingThreads = Object.values(threadsByKey).filter(
+        (t) => t.anchor.file_path === filePath && t.anchor.end_line === rowLine,
+      );
+      if (matchingThreads.length === 0) return null;
+
+      return (
+        <div className="space-y-2">
+          {matchingThreads.map((thread) => (
+            <InlineReviewCard
+              key={thread.key}
+              anchor={thread.anchor}
+              sourceLabel={thread.sourceLabel}
+              provider={provider}
+              modelId={modelId}
+              effort={effort}
+              messages={thread.messages}
+              sessionId={thread.sessionId}
+              repoPath={repo?.path ?? null}
+              target={diffTarget}
+              collapsed={thread.collapsed}
+              onCollapse={() =>
+                setThreadsByKey((prev) => ({
+                  ...prev,
+                  [thread.key]: { ...prev[thread.key], collapsed: true },
+                }))
+              }
+              onExpand={() =>
+                setThreadsByKey((prev) => ({
+                  ...prev,
+                  [thread.key]: { ...prev[thread.key], collapsed: false },
+                }))
+              }
+              onChangeProvider={handleChangeProvider}
+              onAppendMessage={(msg, nextSessionId) =>
+                setThreadsByKey((prev) => {
+                  const cur = prev[thread.key];
+                  if (!cur) return prev;
+                  return {
+                    ...prev,
+                    [thread.key]: {
+                      ...cur,
+                      sessionId: nextSessionId ?? cur.sessionId,
+                      messages: [...cur.messages, msg],
+                    },
+                  };
+                })
+              }
+              onFixApplied={() => {
+                setDiffTarget({ kind: "working_tree" });
+                setDiffRefreshKey((k) => k + 1);
+              }}
+            />
+          ))}
+        </div>
+      );
+    },
+    [threadsByKey, provider, modelId, effort, repo?.path, diffTarget, handleChangeProvider],
+  );
+
+  const primaryGhNumber = ghItems[0]?.number;
 
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-[var(--gb-bg)] text-[var(--gb-fg)]">
@@ -139,7 +447,7 @@ export function App() {
             </button>
           </div>
 
-          {/* Inline path form on 2xl+ screens; compact toggle button on narrower windows (e.g. 1024px) */}
+          {/* Inline path form on 2xl+ screens; compact toggle button on narrower windows */}
           <form
             className="hidden items-center gap-1 2xl:flex"
             onSubmit={(e) => {
@@ -304,35 +612,52 @@ export function App() {
         <div className="flex shrink-0 items-center gap-2">
           <AiProviderPill
             provider={provider}
+            modelId={modelId}
             effort={effort}
-            onChangeProvider={setProvider}
+            providers={providers}
+            loadingProviders={loadingProviders}
+            onRefreshProviders={refreshProviders}
+            onChangeProvider={handleChangeProvider}
+            onChangeModelId={setModelId}
             onChangeEffort={setEffort}
           />
           <button
             type="button"
-            disabled
-            className="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md bg-[var(--gb-primary)] px-2.5 py-1 text-xs font-medium text-white opacity-75"
-            title="Phase 2 で Issue/PR からのレビュー説明生成を接続します"
+            onClick={() => setBriefingOpen((prev) => !prev)}
+            className="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md bg-[var(--gb-primary)] px-2.5 py-1 text-xs font-medium text-white hover:opacity-90"
+            title="Issue/PR と差分からレビュー提出用の説明を生成（Esc で閉じる）"
           >
             <Sparkles className="h-3.5 w-3.5" />
-            <span>Brief Me</span>
+            <span>
+              Brief Me
+              {primaryGhNumber !== undefined ? ` (#${primaryGhNumber})` : ""}
+            </span>
           </button>
         </div>
       </header>
 
       {errorMessage && (
-        <div className="border-b border-[var(--gb-error)]/40 bg-[var(--gb-error)]/15 px-3 py-1.5 text-xs text-[var(--gb-error)]">
-          {errorMessage}
+        <div className="flex items-center justify-between border-b border-[var(--gb-error)]/40 bg-[var(--gb-error)]/15 px-3 py-1.5 text-xs text-[var(--gb-error)]">
+          <span>{errorMessage}</span>
+          <button
+            type="button"
+            onClick={() => setErrorMessage(null)}
+            className="rounded px-1.5 py-0.5 text-[11px] hover:bg-[var(--gb-error)]/20"
+          >
+            閉じる
+          </button>
         </div>
       )}
 
-      <main className="flex min-h-0 flex-1 overflow-hidden">
+      <main className="relative flex min-h-0 flex-1 overflow-hidden">
         {screen === "graph" ? (
           <GraphScreen
             repo={repo}
             orientation={orientation}
             sidebarOpen={graphSidebarOpen}
             onToggleSidebar={() => setGraphSidebarOpen((prev) => !prev)}
+            prIssuesOverride={prIssueSidebarItems}
+            onBriefMe={handleOpenBriefMe}
             onOpenDiff={(target) => {
               if (target) {
                 setDiffTarget(target);
@@ -350,11 +675,40 @@ export function App() {
             onBackToGraph={() => setScreen("graph")}
             jumpSignal={jumpSignal}
             onChangeBlockStatus={setBlockStatus}
+            selectedAnchor={selectedAnchor}
+            onSelectAnchor={setSelectedAnchor}
+            scrollToAnchorSignal={scrollToAnchorSignal}
+            onStreamFilesChange={setStreamFiles}
+            onActiveFileChange={setActiveFilePath}
+            renderInlineSlot={renderInlineSlot}
+            refreshKey={diffRefreshKey}
           />
         )}
+
+        <BriefingOverlay
+          isOpen={briefingOpen}
+          onClose={() => setBriefingOpen(false)}
+          repoPath={repo?.path ?? null}
+          target={diffTarget}
+          provider={provider}
+          modelId={modelId}
+          effort={effort}
+          ghItems={ghItems}
+          onJumpToAnchor={handleJumpToAnchor}
+        />
       </main>
 
-      {screen === "diff" && <VoiceDock provider={provider} effort={effort} />}
+      {screen === "diff" && (
+        <VoiceDock
+          provider={provider}
+          modelId={modelId}
+          effort={effort}
+          selectedAnchor={selectedAnchor}
+          activeFilePath={activeFilePath}
+          activeSymbols={activeSymbols}
+          onSubmitQuestion={handleVoiceOrTextQuestion}
+        />
+      )}
     </div>
   );
 }

@@ -46,6 +46,8 @@ export function GraphScreen({
   sidebarOpen,
   onToggleSidebar,
   onOpenDiff,
+  onBriefMe,
+  prIssuesOverride,
   snapshotOverride,
   detailOverride,
   rangeDetailOverride,
@@ -317,7 +319,7 @@ export function GraphScreen({
     rangeDetailOverride ?? (rangeKey ? (rangeCache[rangeKey] ?? null) : null);
 
   const isDirty = snapshot.repo.is_dirty || Boolean(repo?.is_dirty);
-  const prIssues = isLiveRepo || snapshotOverride ? [] : PREVIEW_PR_ISSUES;
+  const prIssues = prIssuesOverride ?? (isLiveRepo || snapshotOverride ? [] : PREVIEW_PR_ISSUES);
   const isPreviewBannerVisible = !isLiveRepo && !snapshotOverride;
 
   return (
@@ -395,6 +397,7 @@ export function GraphScreen({
               rangeError={rangeError}
               onToggleCompare={() => setCompareMode((prev) => !prev)}
               onOpenDiff={onOpenDiff}
+              onBriefMe={onBriefMe}
             />
           </div>
         ) : (
@@ -412,6 +415,7 @@ export function GraphScreen({
             onSelectCommit={handleSelectCommit}
             onToggleCompare={() => setCompareMode((prev) => !prev)}
             onOpenDiff={onOpenDiff}
+            onBriefMe={onBriefMe}
           />
         )}
       </div>

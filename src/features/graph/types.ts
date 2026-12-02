@@ -16,6 +16,8 @@ export interface GraphScreenProps {
   sidebarOpen: boolean;
   onToggleSidebar: () => void;
   onOpenDiff: (target?: DiffTarget) => void;
+  onBriefMe?: (target?: DiffTarget) => void;
+  prIssuesOverride?: PrIssueItem[];
   /** テストやストーリー用の任意スナップショット上書き */
   snapshotOverride?: GraphSnapshot;
   /** テスト用の任意コミット詳細上書き */
