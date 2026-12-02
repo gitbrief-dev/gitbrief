@@ -11,6 +11,8 @@ import {
   buildHorizontalGraphLayout,
   computeHorizontalVisibleRange,
   getCommitDisplayRefs,
+  selectVisibleHorizontalInlineBadgeOids,
+  selectVisibleHorizontalTopRefBadgeOids,
 } from "./graphLayout";
 import type { CompareRangeTarget } from "./types";
 
@@ -55,6 +57,7 @@ export function HorizontalGraphView({
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const rafRef = useRef<number | null>(null);
   const [cardDismissedForOid, setCardDismissedForOid] = useState<string | null>(null);
+  const [hoveredOid, setHoveredOid] = useState<string | null>(null);
   const [scrollLeft, setScrollLeft] = useState<number>(0);
   const [viewportWidth, setViewportWidth] = useState<number>(DEFAULT_VIEWPORT_WIDTH);
 
@@ -65,6 +68,26 @@ export function HorizontalGraphView({
     layout.nodes.find((n) => n.isHead) ??
     layout.nodes[layout.nodes.length - 1] ??
     null;
+
+  const visibleInlineBadgeOids = useMemo(
+    () =>
+      selectVisibleHorizontalInlineBadgeOids(
+        layout.nodes,
+        selectedNode?.commit.oid ?? null,
+        hoveredOid,
+      ),
+    [layout.nodes, selectedNode?.commit.oid, hoveredOid],
+  );
+
+  const visibleTopRefBadgeOids = useMemo(
+    () =>
+      selectVisibleHorizontalTopRefBadgeOids(
+        layout.nodes,
+        selectedNode?.commit.oid ?? null,
+        hoveredOid,
+      ),
+    [layout.nodes, selectedNode?.commit.oid, hoveredOid],
+  );
 
   // Track horizontal viewport width with ResizeObserver for culling
   useEffect(() => {
@@ -233,12 +256,12 @@ export function HorizontalGraphView({
       >
         {/* Top Sticky Date Ruler */}
         <div
-          className="sticky top-0 z-30 flex shrink-0 border-b border-[var(--gb-border)]/70 bg-[var(--gb-bg)]/95 backdrop-blur-sm"
+          className="sticky top-0 z-40 flex shrink-0 border-b border-[var(--gb-border)]/70 bg-[var(--gb-bg)]/95 backdrop-blur-sm"
           style={{ height: RULER_HEIGHT }}
         >
           <div
             style={{ width: STICKY_LANE_COL_WIDTH }}
-            className="sticky left-0 z-40 flex shrink-0 items-center border-r border-[var(--gb-border)]/60 bg-[var(--gb-surface)]/95 px-3 font-mono text-[10.5px] font-semibold tracking-wider text-[var(--gb-muted)]"
+            className="sticky left-0 z-50 flex shrink-0 items-center border-r border-[var(--gb-border)]/60 bg-[var(--gb-surface)]/95 px-3 font-mono text-[10.5px] font-semibold tracking-wider text-[var(--gb-muted)]"
           >
             BRANCH LANES
           </div>
@@ -264,7 +287,7 @@ export function HorizontalGraphView({
               width: STICKY_LANE_COL_WIDTH,
               height: layout.canvasHeight,
             }}
-            className="sticky left-0 z-20 shrink-0 border-r border-[var(--gb-border)]/60 bg-[var(--gb-bg)]/95 backdrop-blur-sm"
+            className="sticky left-0 z-30 shrink-0 border-r border-[var(--gb-border)]/60 bg-[var(--gb-bg)]/95 backdrop-blur-sm"
           >
             {layout.lanes.map((laneHeader) => {
               const isLaneActive = activeLane === laneHeader.lane;
@@ -289,7 +312,7 @@ export function HorizontalGraphView({
                         onSelectCommit(targetNode.commit);
                       }
                     }}
-                    className="flex max-w-full items-center gap-2 rounded-md text-left hover:opacity-90"
+                    className="flex w-full min-w-0 items-center gap-2 rounded-md text-left hover:opacity-90"
                     title={laneHeader.label}
                   >
                     <span
@@ -297,7 +320,7 @@ export function HorizontalGraphView({
                       style={{ backgroundColor: laneHeader.color }}
                     />
                     <span
-                      className="truncate rounded-md border px-2 py-0.5 font-mono text-[11.5px] font-medium"
+                      className="min-w-0 flex-1 truncate rounded-md border px-2 py-0.5 font-mono text-[11.5px] font-medium"
                       style={{
                         borderColor: `${laneHeader.color}66`,
                         backgroundColor: `${laneHeader.color}26`,
@@ -421,55 +444,62 @@ export function HorizontalGraphView({
             {visibleNodes.map((node) => {
               const { commit } = node;
               const isSelected = selectedNode?.commit.oid === commit.oid;
+              const isHovered = hoveredOid === commit.oid;
               const displayRefs = getCommitDisplayRefs(commit);
               const tags = displayRefs.filter((r) => r.kind === "tag");
               const branches = displayRefs.filter((r) => r.kind === "local_branch" && !r.is_head);
-              const showTipInline =
-                !node.isHead && (branches.length > 0 || isSelected) && commit.lane > 0;
+              const showTopRefBadge = visibleTopRefBadgeOids.has(commit.oid);
+              const showTipInline = visibleInlineBadgeOids.has(commit.oid);
+              const isForegroundBadge =
+                node.isHead || isSelected || isHovered || branches.length > 0;
+              const badgeZClass = isForegroundBadge ? "z-20" : "z-10";
 
               return (
                 <div key={`overlay-${commit.oid}`}>
                   {/* Top Ref Badges (HEAD, tags, main) */}
-                  {(node.isHead ||
-                    tags.length > 0 ||
-                    (branches.length > 0 && commit.lane === 0)) && (
-                    <div
-                      style={{ left: node.x, top: node.y - 34 }}
-                      className="pointer-events-none absolute flex -translate-x-1/2 items-center gap-1"
-                    >
-                      {node.isHead && (
-                        <span className="rounded border border-[var(--gb-teal)]/50 bg-[var(--gb-elevated)] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[#e6edf3] shadow">
-                          HEAD
-                        </span>
-                      )}
-                      {branches
-                        .filter(() => commit.lane === 0)
-                        .slice(0, 1)
-                        .map((b) => (
+                  {showTopRefBadge &&
+                    (node.isHead ||
+                      tags.length > 0 ||
+                      (branches.length > 0 && commit.lane === 0)) && (
+                      <div
+                        style={{ left: node.x, top: node.y - 34 }}
+                        className={`pointer-events-none absolute flex -translate-x-1/2 items-center gap-1 ${badgeZClass}`}
+                      >
+                        {node.isHead && (
+                          <span className="shrink-0 rounded border border-[var(--gb-teal)]/50 bg-[var(--gb-elevated)] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[#e6edf3] shadow">
+                            HEAD
+                          </span>
+                        )}
+                        {branches
+                          .filter(() => commit.lane === 0)
+                          .slice(0, 1)
+                          .map((b) => (
+                            <span
+                              key={b.name}
+                              title={b.short_name}
+                              className="inline-block max-w-[145px] shrink-0 truncate rounded bg-[var(--gb-primary)] px-2 py-0.5 font-mono text-[10.5px] font-semibold text-white shadow"
+                            >
+                              {b.short_name}
+                            </span>
+                          ))}
+                        {tags.slice(0, 1).map((tagRef) => (
                           <span
-                            key={b.name}
-                            className="rounded bg-[var(--gb-primary)] px-2 py-0.5 font-mono text-[10.5px] font-semibold text-white shadow"
+                            key={tagRef.name}
+                            title={tagRef.short_name}
+                            className="inline-flex max-w-[145px] shrink-0 items-center gap-1 overflow-hidden rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2 py-0.5 font-mono text-[10.5px] font-medium text-[var(--gb-fg)] shadow"
                           >
-                            {b.short_name}
+                            <Tag className="h-2.5 w-2.5 shrink-0 text-[var(--gb-amber)]" />
+                            <span className="truncate">{tagRef.short_name}</span>
                           </span>
                         ))}
-                      {tags.slice(0, 1).map((tagRef) => (
-                        <span
-                          key={tagRef.name}
-                          className="inline-flex items-center gap-1 rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2 py-0.5 font-mono text-[10.5px] font-medium text-[var(--gb-fg)] shadow"
-                        >
-                          <Tag className="h-2.5 w-2.5 text-[var(--gb-amber)]" />
-                          {tagRef.short_name}
-                        </span>
-                      ))}
-                    </div>
-                  )}
+                      </div>
+                    )}
 
                   {/* Inline commit pill next to branch tip or HEAD */}
                   {node.isHead && (
                     <div
                       style={{ left: node.x - 16, top: node.y - 11 }}
-                      className="pointer-events-none absolute -translate-x-full rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)]/95 px-2 py-0.5 font-mono text-[11px] text-[var(--gb-fg)] shadow"
+                      className="pointer-events-none absolute z-20 -translate-x-full rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)]/95 px-2 py-0.5 font-mono text-[11px] text-[var(--gb-fg)] shadow"
                     >
                       {commit.short_oid}
                     </div>
@@ -478,7 +508,8 @@ export function HorizontalGraphView({
                   {showTipInline && (
                     <div
                       style={{ left: node.x + 14, top: node.y - 12 }}
-                      className="pointer-events-none absolute max-w-[210px] truncate rounded-full border border-[var(--gb-border)] bg-[var(--gb-elevated)]/95 px-2.5 py-0.5 font-mono text-[11px] text-[var(--gb-fg)] shadow"
+                      title={`${commit.short_oid} ${commit.message_subject}`}
+                      className={`pointer-events-none absolute ${badgeZClass} max-w-[145px] truncate rounded-full border border-[var(--gb-border)] bg-[var(--gb-elevated)]/95 px-2.5 py-0.5 font-mono text-[11px] text-[var(--gb-fg)] shadow`}
                     >
                       <span className="text-[var(--gb-muted)]">{commit.short_oid}</span>{" "}
                       {commit.message_subject}
@@ -492,6 +523,12 @@ export function HorizontalGraphView({
                       setCardDismissedForOid(null);
                       onSelectCommit(commit);
                     }}
+                    onMouseEnter={() => setHoveredOid(commit.oid)}
+                    onMouseLeave={() =>
+                      setHoveredOid((prev) => (prev === commit.oid ? null : prev))
+                    }
+                    onFocus={() => setHoveredOid(commit.oid)}
+                    onBlur={() => setHoveredOid((prev) => (prev === commit.oid ? null : prev))}
                     style={{ left: node.x - 14, top: node.y - 14 }}
                     aria-label={`${commit.short_oid} ${commit.message_subject}`}
                     aria-pressed={isSelected}
@@ -507,7 +544,7 @@ export function HorizontalGraphView({
               <section
                 aria-label="選択コミット詳細カード"
                 style={{ left: cardLeft, top: cardTop, width: cardWidth }}
-                className="absolute z-20 rounded-xl border border-[var(--gb-border)] bg-[var(--gb-surface)]/95 p-3.5 shadow-2xl backdrop-blur-md"
+                className="absolute z-30 rounded-xl border border-[var(--gb-border)] bg-[var(--gb-surface)]/95 p-3.5 shadow-2xl backdrop-blur-md"
               >
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0 text-[13px] font-semibold text-[var(--gb-fg)]">

@@ -26,12 +26,18 @@ export const LANE_COLORS = [
 export const VERTICAL_LANE_SPACING = 16;
 export const VERTICAL_GRAPH_LEFT_PAD = 14;
 export const VERTICAL_MIN_SVG_WIDTH = 76;
+export const VERTICAL_MAX_PILLS_STACKED = 3;
+export const VERTICAL_MAX_PILLS_INLINE = 2;
 
 export const HORIZONTAL_TOP_PADDING = 44;
 export const HORIZONTAL_LANE_ROW_HEIGHT = 82;
 export const HORIZONTAL_CONTENT_LEFT_PAD = 40;
 export const HORIZONTAL_CONTENT_RIGHT_PAD = 120;
 export const HORIZONTAL_MIN_NODE_GAP_X = 64;
+export const HORIZONTAL_MIN_DATE_TICK_GAP_X = 96;
+export const HORIZONTAL_MIN_TIME_TICK_GAP_X = 160;
+export const HORIZONTAL_INLINE_BADGE_MIN_GAP_X = 165;
+export const HORIZONTAL_REF_BADGE_MIN_GAP_X = 160;
 
 const MONTH_ABBR = [
   "Jan",
@@ -75,6 +81,28 @@ export function hasStackedRefPills(commit: CommitNode): boolean {
 
 export function getVerticalRowHeight(commit: CommitNode): number {
   return hasStackedRefPills(commit) ? 54 : 42;
+}
+
+/**
+ * Slices commit display refs for a single vertical graph row so pills stay within
+ * the fixed row budget and excess refs collapse into a `+N` badge.
+ */
+export function sliceVerticalRowRefs(
+  displayRefs: readonly RefItem[],
+  isHead: boolean,
+  stacked: boolean,
+): { visibleRefs: RefItem[]; overflowRefs: RefItem[] } {
+  const filtered = displayRefs.filter((r) => r.kind !== "remote_branch" || displayRefs.length <= 2);
+  const pool = filtered.length > 0 ? filtered : [...displayRefs];
+  const maxPills = stacked
+    ? isHead
+      ? VERTICAL_MAX_PILLS_STACKED - 1
+      : VERTICAL_MAX_PILLS_STACKED
+    : VERTICAL_MAX_PILLS_INLINE;
+  return {
+    visibleRefs: pool.slice(0, maxPills),
+    overflowRefs: pool.slice(maxPills),
+  };
 }
 
 export function formatRelativeTime(isoString: string, nowMs: number = Date.now()): string {
@@ -566,24 +594,27 @@ export function buildHorizontalGraphLayout(
   }
 
   // Date ruler ticks: emit a day label when the date changes, and periodic same-day time ticks
-  // so horizontal scrolling across same-day commits never leaves the ruler empty.
+  // so horizontal scrolling across same-day commits never leaves the ruler empty or overlapping.
   const dateTicks: HorizontalDateTick[] = [];
   let lastTickX = -Infinity;
+  let lastTickWasTime = false;
   let lastDayLabel = "";
   for (const node of nodes) {
     const dayLabel = formatShortDateLabel(node.commit.committed_at);
     if (!dayLabel) continue;
 
     const isNewDay = dayLabel !== lastDayLabel;
-    if (isNewDay && node.x - lastTickX >= 84) {
+    const minNewDayGap = lastTickWasTime ? 120 : HORIZONTAL_MIN_DATE_TICK_GAP_X;
+    if (isNewDay && node.x - lastTickX >= minNewDayGap) {
       dateTicks.push({
         key: `${dayLabel}-${node.commit.oid}`,
         label: dayLabel,
         x: node.x,
       });
       lastTickX = node.x;
+      lastTickWasTime = false;
       lastDayLabel = dayLabel;
-    } else if (!isNewDay && node.x - lastTickX >= 160) {
+    } else if (!isNewDay && node.x - lastTickX >= HORIZONTAL_MIN_TIME_TICK_GAP_X) {
       const timeLabel = formatShortDateTimeLabel(node.commit.committed_at) || dayLabel;
       dateTicks.push({
         key: `${timeLabel}-${node.commit.oid}`,
@@ -591,6 +622,7 @@ export function buildHorizontalGraphLayout(
         x: node.x,
       });
       lastTickX = node.x;
+      lastTickWasTime = timeLabel.length > dayLabel.length;
     }
   }
 
@@ -626,6 +658,108 @@ export function computeHorizontalVisibleRange(
     startX: Math.max(0, safeScroll - overscanX),
     endX: safeScroll + graphViewportWidth + overscanX,
   };
+}
+
+function selectNonOverlappingLaneOids(
+  priorityNodes: readonly HorizontalNode[],
+  candidateNodesRightToLeft: readonly HorizontalNode[],
+  minGapX: number,
+): Set<string> {
+  const selectedOids = new Set<string>();
+  const occupiedXByLane = new Map<number, number[]>();
+
+  const recordOccupied = (lane: number, x: number) => {
+    const list = occupiedXByLane.get(lane);
+    if (list) {
+      list.push(x);
+    } else {
+      occupiedXByLane.set(lane, [x]);
+    }
+  };
+
+  const hasCollision = (lane: number, x: number): boolean => {
+    const list = occupiedXByLane.get(lane);
+    if (!list) return false;
+    return list.some((otherX) => Math.abs(otherX - x) < minGapX);
+  };
+
+  for (const node of priorityNodes) {
+    selectedOids.add(node.commit.oid);
+    recordOccupied(node.lane, node.x);
+  }
+
+  for (const node of candidateNodesRightToLeft) {
+    if (selectedOids.has(node.commit.oid)) continue;
+    if (!hasCollision(node.lane, node.x)) {
+      selectedOids.add(node.commit.oid);
+      recordOccupied(node.lane, node.x);
+    }
+  }
+
+  return selectedOids;
+}
+
+/**
+ * Selects which horizontal nodes display inline commit summary pills without colliding
+ * along the same lane. Selected and hovered non-HEAD nodes are always preserved.
+ */
+export function selectVisibleHorizontalInlineBadgeOids(
+  nodes: readonly HorizontalNode[],
+  selectedOid: string | null,
+  hoveredOid: string | null,
+  minGapX = HORIZONTAL_INLINE_BADGE_MIN_GAP_X,
+): Set<string> {
+  const priorityNodes: HorizontalNode[] = [];
+  const secondaryCandidates: HorizontalNode[] = [];
+
+  for (let i = nodes.length - 1; i >= 0; i -= 1) {
+    const node = nodes[i];
+    if (node.isHead) continue;
+    const oid = node.commit.oid;
+    if (oid === selectedOid || oid === hoveredOid) {
+      priorityNodes.push(node);
+      continue;
+    }
+    const displayRefs = getCommitDisplayRefs(node.commit);
+    const hasBranch = displayRefs.some((r) => r.kind === "local_branch" && !r.is_head);
+    if (hasBranch && node.lane > 0) {
+      secondaryCandidates.push(node);
+    }
+  }
+
+  return selectNonOverlappingLaneOids(priorityNodes, secondaryCandidates, minGapX);
+}
+
+/**
+ * Selects which horizontal nodes display top ref badges (HEAD / branch / tag) without
+ * horizontal overlaps on the same lane. HEAD, selected, and hovered nodes are prioritized.
+ */
+export function selectVisibleHorizontalTopRefBadgeOids(
+  nodes: readonly HorizontalNode[],
+  selectedOid: string | null,
+  hoveredOid: string | null,
+  minGapX = HORIZONTAL_REF_BADGE_MIN_GAP_X,
+): Set<string> {
+  const priorityNodes: HorizontalNode[] = [];
+  const secondaryCandidates: HorizontalNode[] = [];
+
+  for (let i = nodes.length - 1; i >= 0; i -= 1) {
+    const node = nodes[i];
+    const displayRefs = getCommitDisplayRefs(node.commit);
+    const hasTag = displayRefs.some((r) => r.kind === "tag");
+    const hasLane0Branch =
+      node.lane === 0 && displayRefs.some((r) => r.kind === "local_branch" && !r.is_head);
+    if (!(node.isHead || hasTag || hasLane0Branch)) continue;
+
+    const oid = node.commit.oid;
+    if (node.isHead || oid === selectedOid || oid === hoveredOid) {
+      priorityNodes.push(node);
+    } else {
+      secondaryCandidates.push(node);
+    }
+  }
+
+  return selectNonOverlappingLaneOids(priorityNodes, secondaryCandidates, minGapX);
 }
 
 export function resolveCompareBaseTarget(
