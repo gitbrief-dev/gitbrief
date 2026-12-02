@@ -10,8 +10,9 @@ use crate::contracts::{
     ClosePrRequest, CodeAnchor, DiffRowKind, DiffTarget, EffortLevel, FileChangeStatus,
     FileStepPriority, FileWalkthroughContextSummary, FileWalkthroughRequest, FullFileDiff,
     GhDiffSide, GhItemKind, MergePrMethod, MergePrRequest, MinimapMarker, ModuleDiffStream,
-    PostPrInlineCommentRequest, PrOverviewRequest, PrReviewVerdict, ProviderStatus, SendFixRequest,
-    SplitDiffRow, SubmitPrReviewRequest, VoiceReviewRequest,
+    PostPrInlineCommentRequest, PrOverviewRequest, PrReviewVerdict, ProviderStatus,
+    RefineVoiceDraftRequest, SendFixRequest, SplitDiffRow, SubmitPrReviewRequest, VoiceDraftKind,
+    VoiceReviewRequest,
 };
 use crate::features::ai_providers::{AiProvider, ProviderPromptRequest, ProviderPromptResponse};
 
@@ -21,19 +22,20 @@ use super::gh::{
 };
 use super::prompt::{
     briefing_json_schema, build_briefing_prompts, build_file_walkthrough_prompts,
-    build_pr_overview_prompts, extract_anchor_context, extract_file_hunks,
-    file_walkthrough_json_schema, is_boilerplate_skip_file, parse_file_walkthrough_response,
-    parse_pr_overview_response, parse_review_briefing_response, parse_voice_review_reply,
-    pr_overview_json_schema, summarize_module_diff,
+    build_pr_overview_prompts, build_refine_voice_draft_prompts, extract_anchor_context,
+    extract_file_hunks, file_walkthrough_json_schema, is_boilerplate_skip_file,
+    parse_file_walkthrough_response, parse_pr_overview_response, parse_review_briefing_response,
+    parse_voice_draft_refinement_response, parse_voice_review_reply, pr_overview_json_schema,
+    summarize_module_diff, voice_draft_refinement_json_schema,
 };
 use super::{
     ask_review_question_with_provider, close_pull_request, close_pull_request_with_runner,
     generate_briefing_with_provider, generate_file_walkthrough,
     generate_file_walkthrough_with_deps, generate_pr_overview, generate_pr_overview_with_deps,
     merge_pull_request, merge_pull_request_with_runner, post_pr_inline_comment,
-    post_pr_inline_comment_with_runner, resolve_pr_diff_target_sync,
-    resolve_pr_diff_target_with_gh, send_fix_to_agent_with_provider, submit_pr_review,
-    submit_pr_review_with_runner,
+    post_pr_inline_comment_with_runner, refine_voice_draft, refine_voice_draft_with_provider,
+    resolve_pr_diff_target_sync, resolve_pr_diff_target_with_gh, send_fix_to_agent_with_provider,
+    submit_pr_review, submit_pr_review_with_runner,
 };
 use crate::contracts::DiffRequest;
 use crate::features::diff_engine::get_module_diff_sync;
@@ -2261,4 +2263,218 @@ fn post_pr_inline_comment_maps_422_and_gh_failures_to_japanese_errors() {
     )
     .expect_err("unauth error");
     assert!(unauth_err.to_string().contains("gh auth login"));
+}
+
+#[test]
+fn voice_draft_refinement_schema_and_prompts_cover_all_kinds() {
+    let schema: serde_json::Value =
+        serde_json::from_str(&voice_draft_refinement_json_schema()).expect("valid schema json");
+    assert_eq!(schema["type"], "object");
+    assert_eq!(schema["required"], serde_json::json!(["refined_text"]));
+    assert_eq!(schema["properties"]["refined_text"]["type"], "string");
+
+    for (kind, expected_marker) in [
+        (VoiceDraftKind::CodeComment, "インラインレビューコメント"),
+        (VoiceDraftKind::PrReply, "PR レビュー総評・返信"),
+        (
+            VoiceDraftKind::AiQuestion,
+            "AI アシスタントへの質問・修正指示",
+        ),
+        (VoiceDraftKind::CommitMessage, "日本語コミットメッセージ"),
+    ] {
+        let req = RefineVoiceDraftRequest {
+            repo_path: "/tmp/repo".into(),
+            raw_text: "えーと、トークンの長さ確認を整理したい".into(),
+            kind,
+            file_path: Some("src/auth.rs".into()),
+            anchor: Some(CodeAnchor {
+                file_path: "src/auth.rs".into(),
+                start_line: 2,
+                end_line: 4,
+            }),
+            provider: AiProviderKind::Agy,
+            model_id: "gemini-4-neon-high".into(),
+            available_model_ids: vec![],
+        };
+        let (sys, prompt) = build_refine_voice_draft_prompts(&req);
+        assert!(sys.contains(expected_marker), "sys missing marker: {sys}");
+        assert!(prompt.contains("src/auth.rs"));
+        assert!(prompt.contains("L2-L4"));
+        assert!(prompt.contains("えーと、トークンの長さ確認を整理したい"));
+    }
+}
+
+#[test]
+fn refine_voice_draft_with_provider_selects_fast_model_handles_fallbacks_and_validates() {
+    let temp = create_temp_repo_with_working_change();
+    let repo_path = temp.path().to_string_lossy().to_string();
+
+    // 1. CodeComment with JSON response + Agy lightweight model selection.
+    let provider_json = MockAiProvider::new(
+        r#"{"refined_text":"空文字や空白のみのトークンを拒否するチェックを追加してください。"}"#,
+        Some("ignored-session"),
+    );
+    let code_comment_res = refine_voice_draft_with_provider(
+        RefineVoiceDraftRequest {
+            repo_path: repo_path.clone(),
+            raw_text: "えーと、あのー、空文字や空白のみのトークンを弾くチェック入れてください"
+                .into(),
+            kind: VoiceDraftKind::CodeComment,
+            file_path: Some("src/auth.rs".into()),
+            anchor: Some(CodeAnchor {
+                file_path: "src/auth.rs".into(),
+                start_line: 2,
+                end_line: 3,
+            }),
+            provider: AiProviderKind::Agy,
+            model_id: "gemini-4-neon-high".into(),
+            available_model_ids: vec![
+                "gemini-4-neon-high".into(),
+                "gemini-4-hydrogen-medium".into(),
+                "gemini-4-hydrogen-low".into(),
+            ],
+        },
+        &provider_json,
+    )
+    .expect("code comment refinement succeeds");
+
+    assert_eq!(
+        code_comment_res.refined_text,
+        "空文字や空白のみのトークンを拒否するチェックを追加してください。"
+    );
+    assert_eq!(code_comment_res.used_model_id, "gemini-4-hydrogen-low");
+    assert_eq!(code_comment_res.used_effort, EffortLevel::Low);
+
+    let captured = provider_json
+        .captured_requests
+        .lock()
+        .expect("lock")
+        .clone();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0].model_id, "gemini-4-hydrogen-low");
+    assert_eq!(captured[0].effort, EffortLevel::Low);
+    assert_eq!(captured[0].repo_path, repo_path);
+    assert!(!captured[0].allow_edits);
+    assert_eq!(captured[0].session_id, None);
+    assert!(captured[0].json_schema.is_some());
+
+    // 2. PrReply with plain-text fallback containing AI preamble + wrapper fence (and empty repo_path fallback).
+    let provider_plain = MockAiProvider::new(
+        "はい、以下のように整形しました。\n\n```markdown\n修正ありがとうございます。動作も問題ありませんでした。\n```",
+        None,
+    );
+    let pr_reply_res = refine_voice_draft_with_provider(
+        RefineVoiceDraftRequest {
+            repo_path: "   ".into(),
+            raw_text: "えっと、修正ありがとう。動作もオッケーでした".into(),
+            kind: VoiceDraftKind::PrReply,
+            file_path: None,
+            anchor: None,
+            provider: AiProviderKind::Claude,
+            model_id: "claude-opus-4-5".into(),
+            available_model_ids: vec!["claude-opus-4-5".into(), "claude-haiku-4-5".into()],
+        },
+        &provider_plain,
+    )
+    .expect("pr reply fallback refinement succeeds");
+
+    assert_eq!(
+        pr_reply_res.refined_text,
+        "修正ありがとうございます。動作も問題ありませんでした。"
+    );
+    assert_eq!(pr_reply_res.used_model_id, "claude-haiku-4-5");
+    assert_eq!(pr_reply_res.used_effort, EffortLevel::Low);
+    let plain_req = provider_plain
+        .captured_requests
+        .lock()
+        .expect("lock")
+        .clone();
+    assert!(!plain_req[0].repo_path.trim().is_empty());
+    assert!(Path::new(&plain_req[0].repo_path).is_dir());
+
+    // 3. CommitMessage with fenced JSON response + Codex lightweight model.
+    let provider_commit = MockAiProvider::new(
+        "```json\n{\"refined_text\":\"fix(auth): 空白のみのトークンを拒否するよう修正\\n\\ntrim後の文字数を確認するよう変更\"}\n```",
+        None,
+    );
+    let commit_res = refine_voice_draft_with_provider(
+        RefineVoiceDraftRequest {
+            repo_path: repo_path.clone(),
+            raw_text: "えーと、空白だけのトークンを拒否するように認証処理を直した".into(),
+            kind: VoiceDraftKind::CommitMessage,
+            file_path: None,
+            anchor: None,
+            provider: AiProviderKind::Codex,
+            model_id: "gpt-5.4".into(),
+            available_model_ids: vec!["gpt-5.4".into(), "gpt-5.4-mini".into()],
+        },
+        &provider_commit,
+    )
+    .expect("commit message refinement succeeds");
+
+    assert_eq!(
+        commit_res.refined_text,
+        "fix(auth): 空白のみのトークンを拒否するよう修正\n\ntrim後の文字数を確認するよう変更"
+    );
+    assert_eq!(commit_res.used_model_id, "gpt-5.4-mini");
+    assert_eq!(commit_res.used_effort, EffortLevel::Low);
+
+    // 4. Parser preserves suggestion code blocks and falls back safely on empty/preamble-only/broken-json outputs.
+    assert_eq!(
+        parse_voice_draft_refinement_response("```suggestion\nlet x = 1;\n```", "fallback text"),
+        "```suggestion\nlet x = 1;\n```"
+    );
+    assert_eq!(
+        parse_voice_draft_refinement_response("はい、承知しました。", "  元の発話テキスト  "),
+        "元の発話テキスト"
+    );
+    assert_eq!(
+        parse_voice_draft_refinement_response("{\"refined_text\": \"broken", "  元の発話  "),
+        "元の発話"
+    );
+    assert_eq!(
+        parse_voice_draft_refinement_response("   ", "  元の発話  "),
+        "元の発話"
+    );
+    assert_eq!(
+        parse_voice_draft_refinement_response("はい、確認しました。", "元の発話"),
+        "はい、確認しました。"
+    );
+
+    // 5. Empty raw_text is rejected before calling provider (both sync helper and async command).
+    let empty_provider = MockAiProvider::new("{}", None);
+    let empty_err = refine_voice_draft_with_provider(
+        RefineVoiceDraftRequest {
+            repo_path,
+            raw_text: "   \n\t ".into(),
+            kind: VoiceDraftKind::AiQuestion,
+            file_path: None,
+            anchor: None,
+            provider: AiProviderKind::Agy,
+            model_id: "gemini-4-neon-high".into(),
+            available_model_ids: vec![],
+        },
+        &empty_provider,
+    )
+    .expect_err("empty raw_text rejected");
+    assert!(matches!(empty_err, AppError::IoError(_)));
+    assert!(empty_provider
+        .captured_requests
+        .lock()
+        .expect("lock")
+        .is_empty());
+
+    let async_empty_err =
+        tauri::async_runtime::block_on(refine_voice_draft(RefineVoiceDraftRequest {
+            repo_path: String::new(),
+            raw_text: "   ".into(),
+            kind: VoiceDraftKind::CodeComment,
+            file_path: None,
+            anchor: None,
+            provider: AiProviderKind::Agy,
+            model_id: "gemini-4-neon-high".into(),
+            available_model_ids: vec![],
+        }))
+        .expect_err("async empty raw_text rejected");
+    assert!(matches!(async_empty_err, AppError::IoError(_)));
 }
