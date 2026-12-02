@@ -11,15 +11,23 @@ import {
   GitBranchPlus,
   GitPullRequest,
   Loader2,
+  Lock,
   Monitor,
   Plus,
+  RefreshCw,
   Tag,
   Trash2,
 } from "lucide-react";
 import { type FormEvent, type ReactNode, useState } from "react";
-import type { RefItem } from "../../generated/bindings";
+import type { RefItem, WorktreeStatusEntry } from "../../generated/bindings";
 import { getLaneColor, groupRefsByKind, parseStashIndex } from "./graphLayout";
 import type { PrIssueItem, SidebarSectionKey } from "./types";
+import {
+  fallbackWorktreesFromRefs,
+  getWorktreeDeleteGuardReason,
+  getWorktreeStatusBadges,
+  isWorktreeProtected,
+} from "./worktreeModel";
 
 export interface RefsSidebarProps {
   sidebarOpen: boolean;
@@ -33,6 +41,7 @@ export interface RefsSidebarProps {
   prIssuesLoading?: boolean;
   prIssuesError?: string | null;
   ghAvailable?: boolean;
+  onRefreshPrIssues?: () => void;
   collapsedSections: Record<SidebarSectionKey, boolean>;
   onToggleSection: (section: SidebarSectionKey) => void;
   onSelectRef: (refItem: RefItem) => void;
@@ -56,6 +65,14 @@ export interface RefsSidebarProps {
     | ((stashIndex: number, pop: boolean) => void);
   onStashDrop?: ((stashIndex: number) => Promise<void>) | ((stashIndex: number) => void);
   onSwitchWorktree?: ((worktreePath: string) => Promise<void>) | ((worktreePath: string) => void);
+  worktrees?: WorktreeStatusEntry[];
+  worktreesLoading?: boolean;
+  onRemoveWorktree?:
+    | ((worktreePath: string, force: boolean, deleteBranch: boolean) => Promise<boolean>)
+    | ((worktreePath: string, force: boolean, deleteBranch: boolean) => Promise<void>)
+    | ((worktreePath: string, force: boolean, deleteBranch: boolean) => boolean)
+    | ((worktreePath: string, force: boolean, deleteBranch: boolean) => void);
+  onOpenWorktreeCleanup?: () => void;
   mutationBusy?: boolean;
 }
 
@@ -89,7 +106,7 @@ function SectionBlock({
           className="flex min-w-0 flex-1 items-center justify-between px-3 py-1 text-[11px] font-semibold tracking-wider text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
           aria-expanded={!collapsed}
         >
-          <span className="flex items-center gap-1.5 truncate">
+          <span className="flex min-w-0 items-center gap-1.5 truncate">
             {icon}
             <span className="truncate">
               {title}
@@ -121,6 +138,7 @@ export function RefsSidebar({
   prIssuesLoading = false,
   prIssuesError = null,
   ghAvailable,
+  onRefreshPrIssues,
   collapsedSections,
   onToggleSection,
   onSelectRef,
@@ -134,10 +152,16 @@ export function RefsSidebar({
   onStashApply,
   onStashDrop,
   onSwitchWorktree,
+  worktrees,
+  worktreesLoading = false,
+  onRemoveWorktree,
+  onOpenWorktreeCleanup,
   mutationBusy = false,
 }: RefsSidebarProps) {
   const [confirmDeleteBranch, setConfirmDeleteBranch] = useState<string | null>(null);
   const [confirmDropStash, setConfirmDropStash] = useState<number | null>(null);
+  const [confirmDeleteWorktreePath, setConfirmDeleteWorktreePath] = useState<string | null>(null);
+  const [deleteWorktreeBranch, setDeleteWorktreeBranch] = useState(false);
   const [stashFormOpen, setStashFormOpen] = useState(false);
   const [stashMessage, setStashMessage] = useState("");
   const [stashIncludeUntracked, setStashIncludeUntracked] = useState(true);
@@ -158,6 +182,7 @@ export function RefsSidebar({
   }
 
   const grouped = groupRefsByKind(refs);
+  const worktreeEntries = worktrees ?? fallbackWorktreesFromRefs(grouped.worktrees);
 
   const resolveRefColor = (refItem: RefItem): string => {
     const lane = refItem.lane_hint ?? commitLaneByOid[refItem.target_oid] ?? 0;
@@ -183,9 +208,9 @@ export function RefsSidebar({
     const checkoutTarget = refItem.kind === "remote_branch" ? refItem.name : refItem.short_name;
 
     return (
-      <div key={refItem.name} className="space-y-1">
+      <div key={refItem.name} className="min-w-0 space-y-1">
         <div
-          className={`group flex items-center justify-between gap-1 rounded-md px-1.5 py-0.5 text-xs transition-colors ${
+          className={`group flex min-w-0 items-center justify-between gap-1 rounded-md px-1.5 py-0.5 text-xs transition-colors ${
             isActive
               ? "bg-[var(--gb-elevated)] text-[var(--gb-fg)] ring-1 ring-[var(--gb-border)]"
               : "text-[var(--gb-fg)]/85 hover:bg-[var(--gb-elevated)]/70 hover:text-[var(--gb-fg)]"
@@ -194,11 +219,13 @@ export function RefsSidebar({
           <button
             type="button"
             onClick={() => onSelectRef(refItem)}
-            title={`${refItem.name} → ${refItem.target_oid.slice(0, 7)}`}
-            className="flex min-w-0 flex-1 items-center gap-2 py-0.5 text-left"
+            title={`${refItem.short_name} (${refItem.name}) → ${refItem.target_oid.slice(0, 7)}`}
+            className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden py-0.5 text-left"
           >
             {iconNode}
-            <span className="truncate font-mono text-[11.5px]">{refItem.short_name}</span>
+            <span className="min-w-0 flex-1 truncate font-mono text-[11.5px]">
+              {refItem.short_name}
+            </span>
           </button>
 
           <div className="flex shrink-0 items-center gap-1">
@@ -314,13 +341,13 @@ export function RefsSidebar({
       return (
         <div
           key={`${item.kind ?? "pr"}-${item.number}`}
-          className="flex items-start gap-1 rounded-md hover:bg-[var(--gb-elevated)]/70"
+          className="flex min-w-0 items-start gap-1 rounded-md hover:bg-[var(--gb-elevated)]/70"
         >
           <button
             type="button"
             onClick={() => onSelectPrIssue?.(item)}
-            title={`#${item.number} ${item.title}${item.baseRef ? ` (base: ${item.baseRef})` : ""}`}
-            className="flex min-w-0 flex-1 flex-col gap-0.5 px-2 py-1 text-left text-xs text-[var(--gb-fg)]/90 hover:text-[var(--gb-fg)]"
+            title={`#${item.number} ${item.title}${item.branch ? ` [${item.branch}]` : ""}${item.baseRef ? ` (base: ${item.baseRef})` : ""}`}
+            className="flex min-w-0 flex-1 flex-col gap-0.5 overflow-hidden px-2 py-1 text-left text-xs text-[var(--gb-fg)]/90 hover:text-[var(--gb-fg)]"
           >
             <div className="flex min-w-0 items-center gap-1.5">
               {isIssue ? (
@@ -332,21 +359,32 @@ export function RefsSidebar({
                   }`}
                 />
               )}
-              <span className="truncate">
+              <span className="min-w-0 flex-1 truncate">
                 <span className="font-mono text-[var(--gb-muted)]">#{item.number}</span>{" "}
                 {item.title}
               </span>
             </div>
 
             {(matchedBranch || item.branch || item.baseRef) && (
-              <div className="flex flex-wrap items-center gap-1 pl-5 font-mono text-[10px] text-[var(--gb-muted)]">
+              <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1 overflow-hidden pl-5 font-mono text-[10px] text-[var(--gb-muted)]">
                 {matchedBranch && (
-                  <span className="rounded border border-[var(--gb-teal)]/40 bg-[var(--gb-teal)]/15 px-1 py-0.2 text-[var(--gb-teal)]">
+                  <span
+                    title={matchedBranch.short_name}
+                    className="max-w-full truncate rounded border border-[var(--gb-teal)]/40 bg-[var(--gb-teal)]/15 px-1 py-0.2 text-[var(--gb-teal)]"
+                  >
                     一致: {matchedBranch.short_name}
                   </span>
                 )}
-                {!matchedBranch && item.branch && <span className="truncate">{item.branch}</span>}
-                {item.baseRef && <span className="truncate">→ {item.baseRef}</span>}
+                {!matchedBranch && item.branch && (
+                  <span title={item.branch} className="max-w-full truncate">
+                    {item.branch}
+                  </span>
+                )}
+                {item.baseRef && (
+                  <span title={item.baseRef} className="max-w-full truncate">
+                    → {item.baseRef}
+                  </span>
+                )}
               </div>
             )}
           </button>
@@ -468,6 +506,19 @@ export function RefsSidebar({
           icon={<GitPullRequest className="h-3.5 w-3.5" />}
           collapsed={collapsedSections.pr_issues}
           onToggle={onToggleSection}
+          headerAction={
+            onRefreshPrIssues ? (
+              <button
+                type="button"
+                onClick={onRefreshPrIssues}
+                aria-label="PR / Issue を再読込"
+                title="PR / Issue を手動再読込"
+                className="rounded p-0.5 text-[var(--gb-muted)] hover:bg-[var(--gb-elevated)] hover:text-[var(--gb-fg)]"
+              >
+                <RefreshCw className={`h-3 w-3 ${prIssuesLoading ? "animate-spin" : ""}`} />
+              </button>
+            ) : undefined
+          }
         >
           {renderPrIssuesBody()}
         </SectionBlock>
@@ -500,7 +551,7 @@ export function RefsSidebar({
               return (
                 <div
                   key={refItem.name}
-                  className={`flex items-center justify-between gap-1 rounded-md px-1.5 py-0.5 text-xs ${
+                  className={`flex min-w-0 items-center justify-between gap-1 rounded-md px-1.5 py-0.5 text-xs ${
                     isActive
                       ? "bg-[var(--gb-elevated)] text-[var(--gb-fg)] ring-1 ring-[var(--gb-border)]"
                       : "text-[var(--gb-fg)]/85 hover:bg-[var(--gb-elevated)]/70"
@@ -509,11 +560,13 @@ export function RefsSidebar({
                   <button
                     type="button"
                     onClick={() => onSelectRef(refItem)}
-                    title={`${refItem.name} → ${refItem.target_oid.slice(0, 7)}`}
-                    className="flex min-w-0 flex-1 items-center gap-2 py-0.5 text-left"
+                    title={`${refItem.short_name} (${refItem.name}) → ${refItem.target_oid.slice(0, 7)}`}
+                    className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden py-0.5 text-left"
                   >
                     <Tag className="h-3 w-3 shrink-0 text-[var(--gb-amber)]/80" />
-                    <span className="truncate font-mono text-[11.5px]">{refItem.short_name}</span>
+                    <span className="min-w-0 flex-1 truncate font-mono text-[11.5px]">
+                      {refItem.short_name}
+                    </span>
                   </button>
                   {onCheckoutRef && (
                     <button
@@ -615,11 +668,13 @@ export function RefsSidebar({
                   <button
                     type="button"
                     onClick={() => onSelectRef(refItem)}
-                    className="flex w-full items-center gap-1.5 text-left text-xs text-[var(--gb-fg)]/90"
-                    title={`${refItem.name} → ${refItem.target_oid.slice(0, 7)}`}
+                    className="flex w-full min-w-0 items-center gap-1.5 overflow-hidden text-left text-xs text-[var(--gb-fg)]/90"
+                    title={`${refItem.short_name} (${refItem.name}) → ${refItem.target_oid.slice(0, 7)}`}
                   >
                     <Archive className="h-3 w-3 shrink-0 text-[var(--gb-purple)]" />
-                    <span className="truncate font-mono text-[11px]">{refItem.short_name}</span>
+                    <span className="min-w-0 flex-1 truncate font-mono text-[11px]">
+                      {refItem.short_name}
+                    </span>
                   </button>
 
                   {(onStashApply || onStashDrop) && (
@@ -691,46 +746,183 @@ export function RefsSidebar({
         <SectionBlock
           sectionKey="worktrees"
           title="WORKTREES"
-          count={grouped.worktrees.length}
+          count={worktreesLoading && !worktrees ? undefined : worktreeEntries.length}
           icon={<Folder className="h-3.5 w-3.5" />}
           collapsed={collapsedSections.worktrees}
           onToggle={onToggleSection}
+          headerAction={
+            onOpenWorktreeCleanup ? (
+              <button
+                type="button"
+                onClick={onOpenWorktreeCleanup}
+                aria-label="Worktree 一括掃除 / Prune"
+                title="不要な Worktree を一括掃除 / Prune"
+                className="flex items-center gap-1 rounded border border-[var(--gb-border)]/70 bg-[var(--gb-elevated)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--gb-fg)] hover:border-[var(--gb-primary)]"
+              >
+                <Trash2 className="h-2.5 w-2.5 text-[var(--gb-muted)]" />
+                <span>掃除</span>
+              </button>
+            ) : undefined
+          }
         >
-          {grouped.worktrees.length === 0 ? (
+          {worktreesLoading && worktreeEntries.length === 0 ? (
+            <div className="flex items-center gap-1.5 px-2 py-1 text-[11px] text-[var(--gb-muted)]">
+              <Loader2 className="h-3 w-3 animate-spin text-[var(--gb-primary)]" />
+              <span>Worktree を読み込み中...</span>
+            </div>
+          ) : worktreeEntries.length === 0 ? (
             <div className="px-2 py-1 text-[11px] text-[var(--gb-muted)]">Worktree なし</div>
           ) : (
-            grouped.worktrees.map((refItem) => {
-              const isCurrent = refItem.is_head;
+            worktreeEntries.map((entry) => {
+              const protectedEntry = isWorktreeProtected(entry);
+              const guardReason = getWorktreeDeleteGuardReason(entry);
+              const badges = getWorktreeStatusBadges(entry);
+              const isConfirmingDelete =
+                !protectedEntry && confirmDeleteWorktreePath === entry.path;
+              const fallbackRef = grouped.worktrees.find((r) => r.name === entry.path);
+              const displayLabel = entry.branch || entry.name;
+              const fullTooltip = `${entry.name}${entry.branch ? ` [${entry.branch}]` : ""} — ${entry.path}${guardReason ? ` (${guardReason})` : ""}`;
+
               return (
-                <button
-                  key={refItem.name}
-                  type="button"
-                  onClick={() => {
-                    if (!isCurrent && onSwitchWorktree) {
-                      void onSwitchWorktree(refItem.name);
-                    } else {
-                      onSelectRef(refItem);
-                    }
-                  }}
-                  title={
-                    isCurrent
-                      ? `現在のワークツリー: ${refItem.name}`
-                      : `ワークツリーへ切り替え: ${refItem.name}`
-                  }
-                  className={`flex w-full items-center justify-between gap-2 rounded-md px-2 py-1 text-left text-xs transition-colors ${
-                    isCurrent
-                      ? "bg-[var(--gb-elevated)] text-[var(--gb-fg)] ring-1 ring-[var(--gb-teal)]/40"
-                      : "text-[var(--gb-fg)]/85 hover:bg-[var(--gb-elevated)]/70 hover:text-[var(--gb-fg)]"
-                  }`}
-                >
-                  <span className="flex min-w-0 items-center gap-2">
-                    <Folder className="h-3 w-3 shrink-0 text-[var(--gb-teal)]" />
-                    <span className="truncate font-mono text-[11.5px]">{refItem.short_name}</span>
-                  </span>
-                  <span className="shrink-0 rounded border border-[var(--gb-border)] bg-[var(--gb-bg)] px-1.5 py-0.5 font-mono text-[9.5px] text-[var(--gb-muted)]">
-                    {isCurrent ? "現在" : "切替"}
-                  </span>
-                </button>
+                <div key={entry.path} className="min-w-0 space-y-1">
+                  <div
+                    className={`flex min-w-0 items-center justify-between gap-1 rounded-md px-1.5 py-1 text-xs transition-colors ${
+                      entry.is_current
+                        ? "bg-[var(--gb-elevated)] text-[var(--gb-fg)] ring-1 ring-[var(--gb-teal)]/40"
+                        : "text-[var(--gb-fg)]/85 hover:bg-[var(--gb-elevated)]/70 hover:text-[var(--gb-fg)]"
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!entry.is_current && !entry.is_prunable && onSwitchWorktree) {
+                          void onSwitchWorktree(entry.path);
+                        } else if (fallbackRef) {
+                          onSelectRef(fallbackRef);
+                        }
+                      }}
+                      title={fullTooltip}
+                      className="flex min-w-0 flex-1 flex-col gap-0.5 overflow-hidden text-left"
+                    >
+                      <span className="flex min-w-0 items-center gap-1.5">
+                        <Folder className="h-3 w-3 shrink-0 text-[var(--gb-teal)]" />
+                        <span className="min-w-0 flex-1 truncate font-mono text-[11.5px]">
+                          {displayLabel}
+                        </span>
+                      </span>
+                      {badges.length > 0 && (
+                        <span className="flex min-w-0 flex-wrap items-center gap-1 pl-4">
+                          {badges.map((badge) => (
+                            <span
+                              key={badge.key}
+                              title={badge.tooltip}
+                              className="shrink-0 rounded border border-[var(--gb-border)] bg-[var(--gb-bg)] px-1 py-0.2 font-mono text-[9.5px] text-[var(--gb-muted)]"
+                            >
+                              {badge.label}
+                            </span>
+                          ))}
+                        </span>
+                      )}
+                    </button>
+
+                    <div className="flex shrink-0 items-center gap-1">
+                      {!entry.is_current && !entry.is_prunable && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (onSwitchWorktree) {
+                              void onSwitchWorktree(entry.path);
+                            } else if (fallbackRef) {
+                              onSelectRef(fallbackRef);
+                            }
+                          }}
+                          title={`ワークツリーへ切り替え: ${entry.path}`}
+                          className="rounded border border-[var(--gb-border)] bg-[var(--gb-bg)] px-1.5 py-0.5 font-mono text-[9.5px] text-[var(--gb-muted)] hover:border-[var(--gb-teal)] hover:text-[var(--gb-fg)]"
+                        >
+                          切替
+                        </button>
+                      )}
+
+                      {onRemoveWorktree &&
+                        (protectedEntry ? (
+                          <button
+                            type="button"
+                            disabled
+                            title={guardReason ?? "削除不可"}
+                            aria-label={`削除不可: ${guardReason ?? entry.name}`}
+                            className="cursor-not-allowed rounded border border-[var(--gb-border)]/50 bg-[var(--gb-bg)]/50 p-1 text-[var(--gb-muted)]/50"
+                          >
+                            <Lock className="h-3 w-3" />
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={mutationBusy}
+                            onClick={() => {
+                              setDeleteWorktreeBranch(false);
+                              setConfirmDeleteWorktreePath(isConfirmingDelete ? null : entry.path);
+                            }}
+                            aria-label={`Worktree 削除 ${entry.name}`}
+                            title={
+                              entry.is_dirty
+                                ? "Dirty 状態のため強制確認ステップを開きます"
+                                : `${entry.name} を削除`
+                            }
+                            className="rounded p-1 text-[var(--gb-muted)] opacity-75 hover:bg-[var(--gb-error)]/15 hover:text-[var(--gb-error)] hover:opacity-100 disabled:opacity-40"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        ))}
+                    </div>
+                  </div>
+
+                  {isConfirmingDelete && onRemoveWorktree && (
+                    <div className="space-y-1 rounded border border-[var(--gb-border)] bg-[var(--gb-bg)] px-2 py-1.5 text-[10.5px]">
+                      <div className="text-[var(--gb-fg)]">
+                        {entry.is_dirty
+                          ? "Dirty (未コミット変更あり): 強制削除しますか？"
+                          : `${entry.name} を削除しますか？`}
+                      </div>
+                      {entry.branch && (
+                        <label className="flex items-center gap-1.5 text-[10px] text-[var(--gb-muted)]">
+                          <input
+                            type="checkbox"
+                            checked={deleteWorktreeBranch}
+                            onChange={(e) => setDeleteWorktreeBranch(e.target.checked)}
+                            className="accent-[var(--gb-primary)]"
+                          />
+                          <span className="truncate">ブランチ ({entry.branch}) も削除</span>
+                        </label>
+                      )}
+                      <div className="flex items-center justify-end gap-1">
+                        <button
+                          type="button"
+                          disabled={mutationBusy}
+                          onClick={async () => {
+                            const ok = await onRemoveWorktree(
+                              entry.path,
+                              entry.is_dirty,
+                              deleteWorktreeBranch,
+                            );
+                            if (ok !== false) {
+                              setConfirmDeleteWorktreePath(null);
+                            }
+                          }}
+                          className="rounded bg-[var(--gb-error)] px-1.5 py-0.5 font-medium text-white hover:opacity-90 disabled:opacity-50"
+                        >
+                          {entry.is_dirty ? "強制削除" : "削除"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteWorktreePath(null)}
+                          className="rounded px-1.5 py-0.5 text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
+                        >
+                          取消
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
               );
             })
           )}

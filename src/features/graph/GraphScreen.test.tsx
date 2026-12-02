@@ -1,13 +1,16 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import {
+  type CleanupWorktreesResult,
   type CommitDetail_Serialize,
   commands,
   type DiffTarget,
   type WorkingTreeStatus_Serialize,
+  type WorktreeStatusEntry_Serialize,
 } from "../../generated/bindings";
 import {
   checkoutRef,
+  cleanupWorktrees,
   cloneRepository,
   createBranch,
   createTag,
@@ -22,14 +25,16 @@ import {
   gitPull,
   gitPush,
   isTauriRuntime,
+  listWorktrees,
   openRepository,
+  removeWorktree,
   resolvePrDiffTarget,
   stashApply,
   stashDrop,
   stashSave,
 } from "./api";
 import { CommitInspector } from "./CommitInspector";
-import { GraphScreen } from "./GraphScreen";
+import { dispatchGraphMutationRefresh, GraphScreen } from "./GraphScreen";
 import {
   buildPreviewCommitDetail,
   buildPreviewRangeDetail,
@@ -38,6 +43,7 @@ import {
 import { RefsSidebar } from "./RefsSidebar";
 import type { PrIssueItem, RecentRepoEntry } from "./types";
 import { WelcomeRepoHub } from "./WelcomeRepoHub";
+import { WorktreeCleanupModal } from "./WorktreeCleanupModal";
 
 describe("GraphScreen & subcomponents", () => {
   it("renders WelcomeRepoHub when repo/snapshot is null and never leaks dummy commits", () => {
@@ -657,5 +663,299 @@ describe("GraphScreen & subcomponents", () => {
     expect(renderedButtons).toBeGreaterThan(5);
     expect(renderedButtons).toBeLessThan(35);
     expect(horizontalHtml.length).toBeLessThan(40_000);
+  });
+
+  it("truncates 131-char branch names, renders +N overflow in Vertical/Horizontal/RefsSidebar, and keeps PR refresh decoupled", () => {
+    const longBranch = `feat/${"very-long-segment-".repeat(7)}end`;
+    expect(longBranch.length).toBeGreaterThanOrEqual(131);
+
+    const crowdedCommits = Array.from({ length: 6 }, (_, idx) => {
+      const oid = `crowded_${String(idx).padStart(4, "0")}`;
+      const parentOid = idx < 5 ? `crowded_${String(idx + 1).padStart(4, "0")}` : null;
+      return {
+        oid,
+        short_oid: oid.slice(0, 7),
+        message_subject: `feat: dense commit ${idx} ${"details ".repeat(8)}`,
+        message_body: "",
+        author_name: "m-horikawa",
+        author_email: "m@example.com",
+        committed_at: `2026-12-0${Math.max(1, 6 - idx)}T10:00:00Z`,
+        parent_oids: parentOid ? [parentOid] : [],
+        lane: idx === 0 ? 0 : 1,
+        additions: 12,
+        deletions: 3,
+        changed_files_count: 2,
+        refs:
+          idx === 0
+            ? [
+                {
+                  name: `refs/heads/${longBranch}`,
+                  short_name: longBranch,
+                  kind: "local_branch" as const,
+                  target_oid: oid,
+                  is_head: true,
+                  lane_hint: 0,
+                },
+                {
+                  name: "refs/heads/release/v0.2.0",
+                  short_name: "release/v0.2.0",
+                  kind: "local_branch" as const,
+                  target_oid: oid,
+                  is_head: false,
+                  lane_hint: 0,
+                },
+                {
+                  name: "refs/heads/hotfix/a",
+                  short_name: "hotfix/a",
+                  kind: "local_branch" as const,
+                  target_oid: oid,
+                  is_head: false,
+                  lane_hint: 0,
+                },
+                {
+                  name: "refs/tags/v0.2.0-rc1",
+                  short_name: "v0.2.0-rc1",
+                  kind: "tag" as const,
+                  target_oid: oid,
+                  is_head: false,
+                  lane_hint: 0,
+                },
+              ]
+            : [
+                {
+                  name: `refs/heads/side-${idx}-${longBranch.slice(0, 40)}`,
+                  short_name: `side-${idx}-${longBranch.slice(0, 40)}`,
+                  kind: "local_branch" as const,
+                  target_oid: oid,
+                  is_head: false,
+                  lane_hint: 1,
+                },
+              ],
+      };
+    });
+
+    const verticalLongHtml = renderToStaticMarkup(
+      <GraphScreen
+        repo={PREVIEW_GRAPH_SNAPSHOT.repo}
+        orientation="vertical"
+        sidebarOpen={true}
+        onToggleSidebar={vi.fn()}
+        onOpenDiff={vi.fn()}
+        onRefreshPrIssues={vi.fn()}
+        prIssuesOverride={[
+          {
+            number: 101,
+            title: `Long PR ${longBranch}`,
+            branch: longBranch,
+            kind: "pull_request",
+            baseRef: "main",
+            url: "https://github.com/gitbrief-dev/gitbrief/pull/101",
+          },
+        ]}
+        snapshotOverride={{
+          repo: PREVIEW_GRAPH_SNAPSHOT.repo,
+          refs: crowdedCommits.flatMap((c) => c.refs),
+          commits: crowdedCommits,
+          has_more: false,
+        }}
+      />,
+    );
+
+    expect(verticalLongHtml).toContain("max-w-[155px]");
+    expect(verticalLongHtml).toContain("flex-nowrap");
+    expect(verticalLongHtml).toContain(`title="${longBranch}"`);
+    expect(verticalLongHtml).toContain('data-testid="ref-overflow-badge"');
+    expect(verticalLongHtml).toContain(">+2<");
+    expect(verticalLongHtml).toContain('aria-label="PR / Issue を再読込"');
+    expect(verticalLongHtml).toContain(`aria-label="チェックアウト side-1-`);
+    expect(verticalLongHtml).toContain('aria-label="#101 を GitHub で開く"');
+
+    const horizontalLongHtml = renderToStaticMarkup(
+      <GraphScreen
+        repo={PREVIEW_GRAPH_SNAPSHOT.repo}
+        orientation="horizontal"
+        sidebarOpen={false}
+        onToggleSidebar={vi.fn()}
+        onOpenDiff={vi.fn()}
+        snapshotOverride={{
+          repo: PREVIEW_GRAPH_SNAPSHOT.repo,
+          refs: crowdedCommits.flatMap((c) => c.refs),
+          commits: crowdedCommits,
+          has_more: false,
+        }}
+      />,
+    );
+
+    expect(horizontalLongHtml).toContain("max-w-[145px]");
+    expect(horizontalLongHtml).toContain("z-20");
+    expect(horizontalLongHtml).toContain(`title="${longBranch}"`);
+    // Adjacent secondary branch tip badges spaced by ~64-80px (< 165px) are culled
+    expect(horizontalLongHtml).not.toContain("crowded_0004");
+  });
+
+  it("renders WORKTREES badges, Main/Current delete guards, WorktreeCleanupModal, and wraps worktree IPC commands", async () => {
+    const worktrees: WorktreeStatusEntry_Serialize[] = [
+      {
+        path: "/repo/gitbrief",
+        name: "gitbrief",
+        branch: "main",
+        head_oid: "aaa1111",
+        is_main: true,
+        is_current: true,
+        is_dirty: false,
+        is_prunable: false,
+        is_merged: false,
+        can_delete: false,
+      },
+      {
+        path: "/repo/worktrees/merged-branch",
+        name: "merged-branch",
+        branch: "feat/merged-branch",
+        head_oid: "bbb2222",
+        is_main: false,
+        is_current: false,
+        is_dirty: false,
+        is_prunable: false,
+        is_merged: true,
+        can_delete: true,
+      },
+      {
+        path: "/repo/worktrees/dirty-branch",
+        name: "dirty-branch",
+        branch: "feat/dirty-branch",
+        head_oid: "ccc3333",
+        is_main: false,
+        is_current: false,
+        is_dirty: true,
+        is_prunable: false,
+        is_merged: false,
+        can_delete: true,
+      },
+      {
+        path: "/repo/worktrees/prunable-branch",
+        name: "prunable-branch",
+        branch: "feat/prunable",
+        head_oid: "ddd4444",
+        is_main: false,
+        is_current: false,
+        is_dirty: false,
+        is_prunable: true,
+        is_merged: false,
+        can_delete: true,
+      },
+    ];
+
+    const sidebarHtml = renderToStaticMarkup(
+      <RefsSidebar
+        sidebarOpen={true}
+        onToggleSidebar={vi.fn()}
+        refs={PREVIEW_GRAPH_SNAPSHOT.refs}
+        isDirty={false}
+        selectedCommitOid={null}
+        activeRefName={null}
+        commitLaneByOid={{}}
+        prIssues={[]}
+        collapsedSections={{
+          local: true,
+          remote: true,
+          pr_issues: true,
+          tags: true,
+          stashes: true,
+          worktrees: false,
+        }}
+        onToggleSection={vi.fn()}
+        onSelectRef={vi.fn()}
+        onOpenWorkingTreeDiff={vi.fn()}
+        worktrees={worktrees}
+        onRemoveWorktree={vi.fn()}
+        onOpenWorktreeCleanup={vi.fn()}
+      />,
+    );
+
+    expect(sidebarHtml).toContain("WORKTREES (4)");
+    expect(sidebarHtml).toContain('aria-label="Worktree 一括掃除 / Prune"');
+    expect(sidebarHtml).toContain(">Main<");
+    expect(sidebarHtml).toContain(">現在<");
+    expect(sidebarHtml).toContain(">Merged<");
+    expect(sidebarHtml).toContain(">Dirty<");
+    expect(sidebarHtml).toContain(">Prunable<");
+    expect(sidebarHtml).toContain(
+      'aria-label="削除不可: メインかつ現在開いているワークツリーのため削除できません"',
+    );
+    expect(sidebarHtml).toContain('aria-label="Worktree 削除 merged-branch"');
+    expect(sidebarHtml).toContain('aria-label="Worktree 削除 dirty-branch"');
+
+    const modalHtml = renderToStaticMarkup(
+      <WorktreeCleanupModal
+        isOpen={true}
+        onClose={vi.fn()}
+        repoPath="/repo/gitbrief"
+        worktrees={worktrees}
+        initialBranchFilter="feat/dirty-branch"
+      />,
+    );
+
+    expect(modalHtml).toContain('data-testid="worktree-cleanup-modal"');
+    expect(modalHtml).toContain("Worktree 一括掃除 / Prune");
+    expect(modalHtml).toContain("feat/dirty-branch");
+    expect(modalHtml).toContain("prune のみ実行");
+    expect(modalHtml).toContain("紐づくローカルブランチも同時に削除");
+    expect(modalHtml).toContain("未コミット変更 (Dirty) を含む 1 件も強制削除する");
+    expect(modalHtml).toContain('disabled="" aria-label="選択: gitbrief"');
+    expect(modalHtml).toContain('aria-label="個別削除: merged-branch"');
+    expect(`${sidebarHtml}${modalHtml}`).not.toMatch(/whisper/i);
+
+    const cleanupRes: CleanupWorktreesResult = {
+      removed_paths: ["/repo/worktrees/merged-branch"],
+      pruned_count: 1,
+      deleted_branches: ["feat/merged-branch"],
+      skipped: [],
+      summary: "1件のワークツリーを削除しました",
+    };
+    const listSpy = vi.spyOn(commands, "listWorktrees").mockResolvedValue(worktrees);
+    const removeSpy = vi.spyOn(commands, "removeWorktree").mockResolvedValue(cleanupRes);
+    const cleanupSpy = vi.spyOn(commands, "cleanupWorktrees").mockResolvedValue(cleanupRes);
+
+    await expect(listWorktrees("/repo/gitbrief")).resolves.toEqual(worktrees);
+    await expect(
+      removeWorktree("/repo/gitbrief", "/repo/worktrees/merged-branch", false, true),
+    ).resolves.toEqual(cleanupRes);
+    await expect(
+      cleanupWorktrees({
+        repo_path: "/repo/gitbrief",
+        worktree_paths: ["/repo/worktrees/merged-branch"],
+        prune_only: false,
+        force: false,
+        delete_branches: true,
+      }),
+    ).resolves.toEqual(cleanupRes);
+
+    expect(listSpy).toHaveBeenCalledWith("/repo/gitbrief");
+    expect(removeSpy).toHaveBeenCalledWith(
+      "/repo/gitbrief",
+      "/repo/worktrees/merged-branch",
+      false,
+      true,
+    );
+    expect(cleanupSpy).toHaveBeenCalledTimes(1);
+    vi.restoreAllMocks();
+  });
+
+  it("triggers graph/worktree reload without waiting on hanging gh PR refresh in dispatchGraphMutationRefresh", () => {
+    const clearCaches = vi.fn();
+    const bumpReloadNonce = vi.fn();
+    // Simulate a hanging background PR/gh fetch that never resolves
+    const neverResolvingMutation = vi.fn(() => new Promise<void>(() => {}));
+
+    dispatchGraphMutationRefresh({
+      summary: PREVIEW_GRAPH_SNAPSHOT.repo,
+      clearCaches,
+      bumpReloadNonce,
+      onRepoMutated: neverResolvingMutation,
+    });
+
+    expect(clearCaches).toHaveBeenCalledTimes(1);
+    expect(bumpReloadNonce).toHaveBeenCalledTimes(1);
+    expect(neverResolvingMutation).toHaveBeenCalledWith(PREVIEW_GRAPH_SNAPSHOT.repo);
   });
 });

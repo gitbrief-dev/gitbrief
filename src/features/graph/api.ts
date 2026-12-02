@@ -1,4 +1,6 @@
 import {
+  type CleanupWorktreesRequest,
+  type CleanupWorktreesResult,
   type CloneRequest_Deserialize,
   type CommitDetail,
   commands,
@@ -9,6 +11,7 @@ import {
   type RangeDetail,
   type RepoSummary,
   type WorkingTreeStatus,
+  type WorktreeStatusEntry,
 } from "../../generated/bindings";
 
 export function isTauriRuntime(): boolean {
@@ -122,4 +125,23 @@ export async function fetchPrIssues(repoPath: string): Promise<GhContextItem[]> 
 
 export async function resolvePrDiffTarget(repoPath: string, prNumber: number): Promise<DiffTarget> {
   return commands.resolvePrDiffTarget(repoPath, prNumber);
+}
+
+export async function listWorktrees(repoPath: string): Promise<WorktreeStatusEntry[]> {
+  return commands.listWorktrees(repoPath);
+}
+
+export async function removeWorktree(
+  repoPath: string,
+  worktreePath: string,
+  force: boolean,
+  deleteBranch: boolean,
+): Promise<CleanupWorktreesResult> {
+  return commands.removeWorktree(repoPath, worktreePath, force, deleteBranch);
+}
+
+export async function cleanupWorktrees(
+  request: CleanupWorktreesRequest,
+): Promise<CleanupWorktreesResult> {
+  return commands.cleanupWorktrees(request);
 }
