@@ -52,6 +52,7 @@ import {
   markCurrentTourStepReviewed,
   navigateTourStep,
   resolveProviderSelection,
+  resolveWalkthroughSession,
   selectTourStep,
   setCommitWalkthroughLoading,
   setFileWalkthroughLoading,
@@ -138,7 +139,14 @@ export function App() {
   const [loadingProviders, setLoadingProviders] = useState(false);
   const [provider, setProvider] = useState<AiProviderKind>("agy");
   const [modelId, setModelId] = useState<string>("gemini-2.5-pro");
-  const [effort, setEffort] = useState<EffortLevel>("high");
+  const [preferredEffort, setEffort] = useState<EffortLevel>("high");
+  const supportedEfforts = providers
+    .find((p) => p.provider === provider)
+    ?.models.find((m) => m.id === modelId)?.supported_efforts;
+  const effort =
+    supportedEfforts?.length && !supportedEfforts.includes(preferredEffort)
+      ? supportedEfforts[0]
+      : preferredEffort;
 
   const [repoPathInput, setRepoPathInput] = useState("");
   const [repoPickerOpen, setRepoPickerOpen] = useState(false);
@@ -634,7 +642,7 @@ export function App() {
       };
 
       const existing = threadsByKey[key];
-      const currentSessionId = existing?.sessionId ?? null;
+      const currentSessionId = existing?.sessions[provider] ?? null;
 
       setThreadsByKey((prev) => {
         const opened = toggleOrFocusInlineThread(prev, resolvedAnchor, activeSourceLabel, {
@@ -678,7 +686,9 @@ export function App() {
             ...prev,
             [key]: {
               ...cur,
-              sessionId: reply.session_id ?? cur.sessionId,
+              sessions: reply.session_id
+                ? { ...cur.sessions, [provider]: reply.session_id }
+                : cur.sessions,
               messages: [...cur.messages, assistantMsg],
             },
           };
@@ -798,7 +808,7 @@ export function App() {
           include_hunk_walkthrough: snapshotTour.scope.include_hunk_walkthrough,
           pr_goal_context: buildPrGoalContext(snapshotTour.overview),
           reviewed_commits: formatReviewedCommitsForRequest(snapshotTour, commitOid),
-          session_id: entry.walkthrough?.session_id ?? snapshotTour.overview?.session_id ?? null,
+          session_id: resolveWalkthroughSession(provider, entry.walkthrough, snapshotTour.overview),
           provider,
           model_id: modelId,
           effort,
@@ -888,11 +898,12 @@ export function App() {
           include_hunk_walkthrough: includeHunkWalkthrough,
           pr_goal_context: prGoalContext,
           reviewed_contexts: buildReviewedContexts(snapshotTour, filePath, resolvedCommitOid),
-          session_id:
-            entry.walkthrough?.session_id ??
-            commitWalkthrough?.session_id ??
-            snapshotTour.overview?.session_id ??
-            null,
+          session_id: resolveWalkthroughSession(
+            provider,
+            entry.walkthrough,
+            commitWalkthrough,
+            snapshotTour.overview,
+          ),
           provider,
           model_id: modelId,
           effort,
@@ -1411,7 +1422,7 @@ export function App() {
                 availableModelIds={activeAvailableModelIds}
                 effort={effort}
                 messages={thread.messages}
-                sessionId={thread.sessionId}
+                sessionId={thread.sessions[provider]}
                 repoPath={repo?.path ?? null}
                 target={diffTarget}
                 fixInstruction={thread.fixInstruction}
@@ -1444,7 +1455,9 @@ export function App() {
                       ...prev,
                       [thread.key]: {
                         ...cur,
-                        sessionId: nextSessionId ?? cur.sessionId,
+                        sessions: nextSessionId
+                          ? { ...cur.sessions, [provider]: nextSessionId }
+                          : cur.sessions,
                         messages: [...cur.messages, msg],
                       },
                     };

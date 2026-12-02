@@ -47,3 +47,12 @@ GitBrief は **「Graph 画面」と「Diff 画面」を別画面に分離** し
 - **Shared Topbar & Agent Bot 設定モーダル (`AgentBotSetupModal`)**: 右上 `Bot 設定` / `<app_slug>` ピル（狭い解像度では折返し・クリップ無しで表示）。1 クリック GitHub App Manifest 作成・手動 App ID/PEM 登録・All repositories 導入確認・3 大 AI CLI（`agy`・Swarm・Teamwork / `claude` / `codex`）の `PreToolUse` 一括/個別導入＆ポリシー切替（`auto_rewrite` 推奨 / `block_ai_push`）・生トークン非露出のリポジトリ疎通テスト（期限到来時・数日間の長期タスク中自動再発行明示）
 - **Bot PR 作成モーダル (`CreateBotPrModal`)**: Graph ツールバー（`Bot Push` / `Bot PR作成`）および Diff 右サイドバー `WorkingTreePanel` から起動。Bot/人間役割分離バナー、Head/Base ブランチ候補選択、PR タイトル／Markdown 本文の `VoiceDictateButton`（`kind="pr_description"`）音声整形、作成後の Diff＋`Brief Me` レビュー遷移
 - **PR 完了モーダル自己 PR ガード (`PrCompletionModal`)**: Bot 作成 PR は「Approve 可（Bot 作成 PR）」として `LGTM (Approve)` を有効化、人間自己 PR は `Approve` を無効化し「自己 PR 検知（Approve 不可）」警告＋「確認済みコメントを投稿して Merge」＋ Agent Bot 設定導線を表示（モーダル再オープン／PR 切替時に前回の結果・エラー・下書きを自動リセット）
+
+
+### 外部リンクと AI 設定
+
+Bot 設定で「All repositories 導入・確認」を押すと既定ブラウザで GitHub の対象ページを開く。GitHub 側で導入範囲と権限を確認できる。
+
+AI 設定の Refresh は公式 CLI の状態とモデル一覧を読み直す。agy はモデル ID が指定する推論強度を表示する。Claude は Claude Code の初期化応答、Codex は `codex debug models` が返す一覧を使う。Claude の認証には、アプリが実行する CLI の `claude auth login` を使う。読み取り用の agy ブリーフィングには取得済みの差分を渡す。
+
+案内・行コメントの途中で AI を切り替えた場合、選択先の CLI が発行した会話 ID だけを再利用する。ファイル案内には、それまでに生成した全体説明と確認済みの文脈を渡す。

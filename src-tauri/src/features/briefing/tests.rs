@@ -4199,3 +4199,41 @@ fn commit_walkthrough_supports_merge_pr_unit_target_range_and_unit_label() {
         assert!(!sys.contains(forbidden) && !captured[0].prompt.contains(forbidden));
     }
 }
+
+/// Exercises the same structured request and parser as Brief Me against a disposable diff.
+#[test]
+#[ignore = "uses a local authenticated CLI; set GITBRIEF_TEST_PROVIDER and GITBRIEF_TEST_MODEL"]
+fn live_briefing_from_local_cli() {
+    let provider_id = std::env::var("GITBRIEF_TEST_PROVIDER").expect("provider");
+    let kind =
+        serde_json::from_value(serde_json::Value::String(provider_id)).expect("unknown provider");
+    let provider = crate::features::ai_providers::create_provider(kind);
+    let model_id = std::env::var("GITBRIEF_TEST_MODEL").expect("model");
+    let status = provider.check_status().expect("CLI status");
+    assert_eq!(status.status, crate::contracts::ProviderAuthStatus::Ready);
+    let model = status
+        .models
+        .iter()
+        .find(|m| m.id == model_id)
+        .expect("model in CLI catalog");
+    let temp = create_temp_repo_with_working_change();
+    let result = generate_briefing_with_provider(
+        BriefingRequest {
+            repo_path: temp.path().to_string_lossy().into_owned(),
+            target: DiffTarget::WorkingTree,
+            issue_number: None,
+            pr_number: None,
+            provider: kind,
+            model_id,
+            effort: model
+                .supported_efforts
+                .first()
+                .copied()
+                .unwrap_or(EffortLevel::Medium),
+        },
+        provider.as_ref(),
+    )
+    .expect("structured briefing");
+    assert!(!result.goal.trim().is_empty());
+    assert!(!result.key_changes.is_empty());
+}

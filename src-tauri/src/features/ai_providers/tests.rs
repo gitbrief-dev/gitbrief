@@ -120,16 +120,7 @@ claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)\n";
     assert_eq!(models.len(), 3);
     assert_eq!(models[0].id, "gemini-4-neon-high");
     assert_eq!(models[0].label, "Gemini 4 Neon (High)");
-    assert_eq!(
-        models[0].supported_efforts,
-        vec![
-            EffortLevel::Low,
-            EffortLevel::Medium,
-            EffortLevel::High,
-            EffortLevel::XHigh,
-            EffortLevel::Max,
-        ]
-    );
+    assert_eq!(models[0].supported_efforts, vec![EffortLevel::High]);
     assert_eq!(models[1].id, "gemini-4-neon-xhigh");
     assert_eq!(models[2].id, "claude-sonnet-5-5-medium");
 }
@@ -252,17 +243,15 @@ fn builds_expected_cli_args_for_all_providers() {
         vec![
             "--output-format",
             "stream-json",
-            "--effort",
-            "xhigh",
-            "--mode",
-            "plan",
+            "--disable-slash-commands",
+            "--sandbox",
             "--model",
             "gemini-4-neon-high",
             "--json-schema",
             r#"{"type":"object"}"#,
             "-r",
             "conv-1",
-            "-p=System rule\n\nExplain this diff",
+            "-p=Use only the supplied review context. Answer directly without tools, shell commands, or workspace exploration. Identify any missing information in your answer.\n\nSystem rule\n\nExplain this diff",
         ]
     );
 
@@ -320,7 +309,7 @@ fn builds_expected_cli_args_for_all_providers() {
             "-c",
             "model=\"gpt-5.4\"",
             "-c",
-            "model_reasoning_effort=\"xhigh\"",
+            "model_reasoning_effort=\"max\"",
             "--skip-git-repo-check",
             "-C",
             &temp.to_string_lossy(),
@@ -334,7 +323,7 @@ fn builds_expected_cli_args_for_all_providers() {
 
     codex_req.allow_edits = true;
     let codex_edit_args = build_codex_args(&codex_req, None);
-    assert!(codex_edit_args.iter().any(|a| a == "--full-auto"));
+    assert!(codex_edit_args.iter().any(|a| a == "workspace-write"));
 
     codex_req.session_id = Some("codex-thread-77".to_string());
     let codex_resume_args = build_codex_args(&codex_req, Some(schema_path));
@@ -352,7 +341,7 @@ fn builds_expected_cli_args_for_all_providers() {
             "-c",
             "model=\"gpt-5.4\"",
             "-c",
-            "model_reasoning_effort=\"xhigh\"",
+            "model_reasoning_effort=\"max\"",
             "--output-schema",
             "/tmp/schema.json",
             "codex-thread-77",
@@ -398,6 +387,9 @@ fn list_ai_providers_orders_providers_and_reports_auth_states() {
                 stderr: String::new(),
             }),
         ),
+        ((AiProviderKind::Claude, "models"), Ok(CliOutput {
+            exit_code: Some(0), stdout: r#"{"response":{"request_id":"catalog","response":{"models":[{"value":"opus","resolvedModel":"claude-opus-5-5","displayName":"Opus","supportedEffortLevels":["high"]}]}}}"#.into(), stderr: String::new(),
+        })),
         // codex --version -> CliNotFound
         (
             (AiProviderKind::Codex, "version"),
@@ -513,6 +505,11 @@ impl CommandRunner for ParallelRendezvousRunner {
             (AiProviderKind::Codex, "auth_status") => Ok(CliOutput {
                 exit_code: Some(0),
                 stdout: "Logged in using ChatGPT\n".to_string(),
+                stderr: String::new(),
+            }),
+            (_, "models") => Ok(CliOutput {
+                exit_code: Some(0),
+                stdout: String::new(),
                 stderr: String::new(),
             }),
             other => panic!("unexpected command invocation: {other:?}"),

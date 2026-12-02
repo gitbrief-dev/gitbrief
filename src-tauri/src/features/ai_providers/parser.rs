@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::contracts::{AppError, ModelOption};
+use crate::contracts::{AppError, EffortLevel, ModelOption};
 
 use super::cli_runner::{all_efforts, looks_like_auth_error, sanitize_error_snippet};
 use super::ProviderPromptResponse;
@@ -12,6 +12,20 @@ use super::ProviderPromptResponse;
 struct ClaudeAuthStatusPayload {
     #[serde(rename = "loggedIn")]
     logged_in: Option<bool>,
+}
+
+pub(crate) fn parse_efforts(value: Option<&Value>) -> Vec<EffortLevel> {
+    value
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| serde_json::from_value(item.get("effort").unwrap_or(item).clone()).ok())
+        .collect()
+}
+
+pub(crate) fn agy_model_effort(id: &str) -> Option<EffortLevel> {
+    let (_, suffix) = id.rsplit_once('-')?;
+    serde_json::from_value(Value::String(suffix.into())).ok()
 }
 
 /// Parse `agy models` output (`<id>\t<Display Name>`) into `ModelOption` entries.
@@ -38,7 +52,9 @@ pub(crate) fn parse_agy_models(stdout: &str) -> Vec<ModelOption> {
             models.push(ModelOption {
                 id: id.to_string(),
                 label: label.to_string(),
-                supported_efforts: efforts.clone(),
+                supported_efforts: agy_model_effort(id)
+                    .map(|level| vec![level])
+                    .unwrap_or_else(|| efforts.clone()),
             });
         }
     }

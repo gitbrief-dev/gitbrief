@@ -182,6 +182,15 @@ export function resolveProviderStatus(
   );
 }
 
+export function resolveWalkthroughSession(
+  provider: AiProviderKind,
+  ...sources: ({ provider: AiProviderKind; session_id?: string | null } | null | undefined)[]
+): string | null {
+  return (
+    sources.find((source) => source?.provider === provider && source.session_id)?.session_id ?? null
+  );
+}
+
 export function resolveModelId(providerStatus: ProviderStatus, currentModelId?: string): string {
   if (currentModelId && providerStatus.models.some((m) => m.id === currentModelId)) {
     return currentModelId;
@@ -195,11 +204,7 @@ export function resolveModelId(providerStatus: ProviderStatus, currentModelId?: 
   if (providerStatus.models.length > 0) {
     return providerStatus.models[0].id;
   }
-  if (currentModelId) {
-    return currentModelId;
-  }
-  const fallback = FALLBACK_PROVIDERS.find((p) => p.provider === providerStatus.provider);
-  return fallback?.default_model_id ?? "default";
+  return "";
 }
 
 export function resolveModelOption(

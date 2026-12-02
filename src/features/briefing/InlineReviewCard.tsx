@@ -135,7 +135,9 @@ export function InlineReviewCard({
   const [error, setError] = useState<string | null>(null);
   const [fixResult, setFixResult] = useState<SendFixResult | null>(null);
   const [localMessages, setLocalMessages] = useState<InlineReviewMessage[]>([]);
-  const [localSessionId, setLocalSessionId] = useState<string | null>(sessionId);
+  const [localSessions, setLocalSessions] = useState<
+    Partial<Record<AiProviderKind, string | null>>
+  >({});
   const [localDismissed, setLocalDismissed] = useState(false);
 
   const [selectedPrNumber, setSelectedPrNumber] = useState<number | null>(activePrNumber ?? null);
@@ -159,7 +161,7 @@ export function InlineReviewCard({
   const ghTextareaRef = useRef<HTMLTextAreaElement>(null);
 
   const effectiveModelId = modelId?.trim() || "default";
-  const effectiveSessionId = sessionId ?? localSessionId;
+  const effectiveSessionId = sessionId ?? localSessions[provider] ?? null;
   const displayedMessages = [...messages, ...localMessages];
   const lineRange = formatCodeAnchorLines(anchor);
   const providerShort = PROVIDER_SHORT_NAMES[provider];
@@ -271,7 +273,7 @@ export function InlineReviewCard({
 
   function pushMessage(message: InlineReviewMessage, nextSessionId?: string | null) {
     if (nextSessionId !== undefined) {
-      setLocalSessionId(nextSessionId);
+      setLocalSessions((prev) => ({ ...prev, [provider]: nextSessionId }));
     }
     if (onAppendMessage) {
       onAppendMessage(message, nextSessionId);
@@ -368,7 +370,7 @@ export function InlineReviewCard({
 
       setFixResult(result);
       if (result.session_id) {
-        setLocalSessionId(result.session_id);
+        setLocalSessions((prev) => ({ ...prev, [provider]: result.session_id }));
       }
       if (result.applied) {
         onFixApplied?.(result);
