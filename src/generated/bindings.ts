@@ -54,6 +54,7 @@ export const commands = {
 	mergePullRequest: (request: MergePrRequest, options?: InvokeOptions) => __TAURI_INVOKE<PrActionResult_Serialize>("merge_pull_request", { request }, options),
 	closePullRequest: (request: ClosePrRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<PrActionResult_Serialize>("close_pull_request", { request }, options),
 	postPrInlineComment: (request: PostPrInlineCommentRequest, options?: InvokeOptions) => __TAURI_INVOKE<PostPrInlineCommentResult_Serialize>("post_pr_inline_comment", { request }, options),
+	refineVoiceDraft: (request: RefineVoiceDraftRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<RefineVoiceDraftResult>("refine_voice_draft", { request }, options),
 	/**  Inspect local voice recognition model availability in app data directory. */
 	getVoiceModelStatus: (options?: InvokeOptions) => __TAURI_INVOKE<VoiceModelStatus_Serialize>("get_voice_model_status", undefined, options),
 	/**  Download the quantized voice recognition model on demand with progress events. */
@@ -665,6 +666,36 @@ export type RefItem_Serialize = {
 
 export type RefKind = "local_branch" | "remote_branch" | "tag" | "stash" | "worktree";
 
+export type RefineVoiceDraftRequest = RefineVoiceDraftRequest_Serialize | RefineVoiceDraftRequest_Deserialize;
+
+export type RefineVoiceDraftRequest_Deserialize = {
+	repo_path: string,
+	raw_text: string,
+	kind: VoiceDraftKind,
+	file_path?: string | null,
+	anchor?: CodeAnchor | null,
+	provider: AiProviderKind,
+	model_id: string,
+	available_model_ids: string[],
+};
+
+export type RefineVoiceDraftRequest_Serialize = {
+	repo_path: string,
+	raw_text: string,
+	kind: VoiceDraftKind,
+	file_path: string | null,
+	anchor: CodeAnchor | null,
+	provider: AiProviderKind,
+	model_id: string,
+	available_model_ids: string[],
+};
+
+export type RefineVoiceDraftResult = {
+	refined_text: string,
+	used_model_id: string,
+	used_effort: EffortLevel,
+};
+
 export type RepoSummary = RepoSummary_Serialize | RepoSummary_Deserialize;
 
 export type RepoSummary_Deserialize = {
@@ -794,6 +825,8 @@ export type TranscriptionResult_Serialize = {
 	language: string | null,
 	duration_ms: number,
 };
+
+export type VoiceDraftKind = "code_comment" | "pr_reply" | "ai_question" | "commit_message";
 
 export type VoiceModelState = "ready" | "downloading" | "not_downloaded" | "error";
 

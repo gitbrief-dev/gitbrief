@@ -13,8 +13,8 @@ use crate::contracts::{
     AppError, BriefingRequest, ClosePrRequest, DiffRequest, DiffTarget, FileWalkthroughBriefing,
     FileWalkthroughRequest, GhContextItem, MergePrRequest, ModuleDiffStream,
     PostPrInlineCommentRequest, PostPrInlineCommentResult, PrActionResult, PrOverviewBriefing,
-    PrOverviewRequest, ReviewBriefing, SendFixRequest, SendFixResult, SubmitPrReviewRequest,
-    VoiceReviewReply, VoiceReviewRequest,
+    PrOverviewRequest, RefineVoiceDraftRequest, RefineVoiceDraftResult, ReviewBriefing,
+    SendFixRequest, SendFixResult, SubmitPrReviewRequest, VoiceReviewReply, VoiceReviewRequest,
 };
 use crate::features::ai_providers::{create_provider, AiProvider, ProviderPromptRequest};
 use crate::features::diff_engine::get_module_diff_sync;
@@ -319,6 +319,44 @@ pub(crate) fn post_pr_inline_comment_with_runner(
     let _ = validate_post_pr_inline_comment_request(&request)?;
     let repo_root = resolve_repo_root(&request.repo_path)?;
     execute_post_pr_inline_comment(&repo_root, &request, gh_runner)
+}
+
+#[tauri::command]
+#[specta::specta]
+#[tracing::instrument(
+    skip_all,
+    fields(
+        kind = ?request.kind,
+        provider = ?request.provider,
+        raw_chars = request.raw_text.trim().chars().count(),
+        has_anchor = request.anchor.is_some(),
+        used_model_id = tracing::field::Empty,
+        refined_chars = tracing::field::Empty
+    )
+)]
+pub async fn refine_voice_draft(
+    request: RefineVoiceDraftRequest,
+) -> Result<RefineVoiceDraftResult, AppError> {
+    crate::run_blocking(move || refine_voice_draft_sync(request)).await
+}
+
+pub(crate) fn refine_voice_draft_sync(
+    request: RefineVoiceDraftRequest,
+) -> Result<RefineVoiceDraftResult, AppError> {
+    let trimmed = request.raw_text.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::IoError(
+            "整形する音声テキストが空です。".to_string(),
+        ));
+    }
+    let (_fast_model, _fast_effort) = crate::features::ai_providers::resolve_fast_refinement_model(
+        request.provider,
+        &request.model_id,
+        &request.available_model_ids,
+    );
+    Err(AppError::NotImplemented(
+        "refine_voice_draft pending implementation".to_string(),
+    ))
 }
 
 pub(crate) fn generate_pr_overview_with_deps(

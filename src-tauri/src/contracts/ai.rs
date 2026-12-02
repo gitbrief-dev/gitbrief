@@ -370,3 +370,31 @@ pub struct PostPrInlineCommentResult {
     pub url: Option<String>,
     pub summary: String,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceDraftKind {
+    CodeComment,
+    PrReply,
+    AiQuestion,
+    CommitMessage,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct RefineVoiceDraftRequest {
+    pub repo_path: String,
+    pub raw_text: String,
+    pub kind: VoiceDraftKind,
+    pub file_path: Option<String>,
+    pub anchor: Option<CodeAnchor>,
+    pub provider: AiProviderKind,
+    pub model_id: String,
+    pub available_model_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct RefineVoiceDraftResult {
+    pub refined_text: String,
+    pub used_model_id: String,
+    pub used_effort: EffortLevel,
+}

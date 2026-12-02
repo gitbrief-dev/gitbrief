@@ -111,3 +111,68 @@ pub(crate) fn list_ai_providers_with_runner(
     tracing::Span::current().record("providers_count", statuses.len());
     Ok(statuses)
 }
+
+/// Select the lightest/lowest-cost model and `EffortLevel::Low` for quick text refinement
+/// (e.g. cleaning speech-to-text output into code review comments or PR replies)
+/// without triggering another slow CLI model-listing call.
+pub(crate) fn resolve_fast_refinement_model(
+    provider: AiProviderKind,
+    fallback_model_id: &str,
+    available_model_ids: &[String],
+) -> (String, EffortLevel) {
+    let find_matching = |patterns: &[&str]| -> Option<String> {
+        for pat in patterns {
+            if let Some(found) = available_model_ids.iter().find(|id| {
+                let lower = id.to_ascii_lowercase();
+                lower.contains(pat)
+            }) {
+                let trimmed = found.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+        None
+    };
+
+    let fallback = fallback_model_id.trim();
+    let model_id = match provider {
+        AiProviderKind::Agy => find_matching(&[
+            "gemini-4-hydrogen-low",
+            "hydrogen-low",
+            "hydrogen-medium",
+            "hydrogen",
+            "flash-lite",
+            "flash",
+            "lite",
+            "-low",
+        ])
+        .unwrap_or_else(|| {
+            if fallback.is_empty() {
+                "gemini-4-hydrogen-low".to_string()
+            } else {
+                fallback.to_string()
+            }
+        }),
+        AiProviderKind::Claude => {
+            find_matching(&["haiku", "-low", "sonnet"]).unwrap_or_else(|| {
+                if available_model_ids.is_empty() || fallback.is_empty() {
+                    "haiku".to_string()
+                } else {
+                    fallback.to_string()
+                }
+            })
+        }
+        AiProviderKind::Codex => {
+            find_matching(&["mini", "nano", "codex", "-low"]).unwrap_or_else(|| {
+                if fallback.is_empty() {
+                    "codex".to_string()
+                } else {
+                    fallback.to_string()
+                }
+            })
+        }
+    };
+
+    (model_id, EffortLevel::Low)
+}
