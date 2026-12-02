@@ -4,9 +4,10 @@ use std::time::Instant;
 
 use git2::{IndexAddOption, Repository, Signature};
 use gitbrief_lib::contracts::{DiffRequest, DiffTarget};
+use gitbrief_lib::features::ai_providers::list_ai_providers;
 use gitbrief_lib::features::diff_engine::get_module_diff_sync;
 use gitbrief_lib::features::repo_graph::{
-    get_commit_detail_sync, get_graph_snapshot_sync, open_repository_sync,
+    get_commit_detail_sync, get_graph_snapshot_sync, get_working_tree_status, open_repository_sync,
 };
 use gitbrief_lib::observability;
 
@@ -155,7 +156,7 @@ fn generate_synthetic_repo(root: &Path) -> (String, String) {
     (root.to_string_lossy().into_owned(), head_oid.to_string())
 }
 
-fn measure<F, T>(label: &str, f: F)
+fn measure<F, T>(label: &str, f: F) -> Option<T>
 where
     F: FnOnce() -> Result<T, gitbrief_lib::contracts::AppError>,
 {
@@ -163,13 +164,96 @@ where
     let res = f();
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
     match res {
-        Ok(_) => println!("{label}: {elapsed_ms:.2} ms [OK]"),
-        Err(err) => println!("{label}: {elapsed_ms:.2} ms [ERR: {err}]"),
+        Ok(val) => {
+            println!("{label}: {elapsed_ms:.2} ms [OK]");
+            Some(val)
+        }
+        Err(err) => {
+            println!("{label}: {elapsed_ms:.2} ms [ERR: {err}]");
+            None
+        }
+    }
+}
+
+fn run_real_repo_benchmark(repo_path: &str) {
+    println!("real_repo_target: {repo_path}");
+    let summary = measure("open_repository", || {
+        open_repository_sync(repo_path.to_string())
+    });
+    measure("get_working_tree_status", || {
+        tauri::async_runtime::block_on(get_working_tree_status(repo_path.to_string()))
+    });
+    let snapshot = measure("get_graph_snapshot(500)", || {
+        get_graph_snapshot_sync(repo_path.to_string(), 500)
+    });
+    measure("list_ai_providers", || {
+        tauri::async_runtime::block_on(list_ai_providers())
+    });
+
+    if let Some(snap) = snapshot.as_ref() {
+        println!(
+            "snapshot_stats: commits={}, refs={}, has_more={}",
+            snap.commits.len(),
+            snap.refs.len(),
+            snap.has_more
+        );
+    }
+
+    let head_oid = snapshot
+        .as_ref()
+        .and_then(|snap| snap.commits.first().map(|c| c.oid.clone()))
+        .or_else(|| summary.as_ref().map(|_| "HEAD".to_string()));
+
+    if let Some(oid) = head_oid {
+        let detail = measure("get_commit_detail(head)", || {
+            get_commit_detail_sync(repo_path.to_string(), oid.clone())
+        });
+        if let Some(detail) = detail {
+            if let Some(first_mod) = detail.modules.first() {
+                let first_file = first_mod.files.first().map(|f| f.path.clone());
+                let mod_key = first_mod.module_path.clone();
+                measure(&format!("get_module_diff(module:{mod_key})"), || {
+                    get_module_diff_sync(DiffRequest {
+                        repo_path: repo_path.to_string(),
+                        target: DiffTarget::Commit { oid: oid.clone() },
+                        module_filter: Some(mod_key.clone()),
+                        file_filter: None,
+                        ignore_whitespace: false,
+                    })
+                });
+                if let Some(file_path) = first_file {
+                    measure(&format!("get_module_diff(single_file:{file_path})"), || {
+                        get_module_diff_sync(DiffRequest {
+                            repo_path: repo_path.to_string(),
+                            target: DiffTarget::Commit { oid: oid.clone() },
+                            module_filter: None,
+                            file_filter: Some(file_path),
+                            ignore_whitespace: false,
+                        })
+                    });
+                }
+            }
+        }
     }
 }
 
 fn main() {
+    let init_start = Instant::now();
     let guard = observability::init(None, "gitbrief-perf-bench");
+    let init_ms = init_start.elapsed().as_secs_f64() * 1000.0;
+
+    let mut args = std::env::args().skip(1);
+    if let Some(flag) = args.next() {
+        if flag == "--repo" {
+            if let Some(repo_path) = args.next() {
+                println!("observability_init: {init_ms:.2} ms");
+                run_real_repo_benchmark(&repo_path);
+                guard.flush();
+                return;
+            }
+        }
+    }
+
     let bench_dir =
         std::env::temp_dir().join(format!("gitbrief-perf-bench-{}", std::process::id()));
     let _cleanup = TempDirGuard(bench_dir.clone());
