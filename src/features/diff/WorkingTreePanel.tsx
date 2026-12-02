@@ -13,7 +13,8 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useState } from "react";
-import type { WorkingTreeFile, WorkingTreeStatus } from "../../generated/bindings";
+import type { AiProviderKind, WorkingTreeFile, WorkingTreeStatus } from "../../generated/bindings";
+import { mergeDictatedText, VoiceDictateButton } from "../voice/VoiceDictateButton";
 import { getFileStatusMeta } from "./diffModel";
 import {
   canSubmitCommit,
@@ -22,10 +23,18 @@ import {
   summarizeWorkingTreeCounts,
 } from "./workingTreeModel";
 
+export type WorkingTreePanelVariant = "top" | "sidebar";
+
 export interface WorkingTreePanelProps {
   status: WorkingTreeStatus;
   activeFilePath?: string | null;
   collapsed?: boolean;
+  variant?: WorkingTreePanelVariant;
+  repoPath?: string | null;
+  provider?: AiProviderKind;
+  modelId?: string;
+  availableModelIds?: readonly string[];
+  onClose?: () => void;
   onToggleCollapse?: () => void;
   onJumpToFile?: (filePath: string) => void;
   onStageFile?: (path: string) => void | Promise<void>;
@@ -39,12 +48,18 @@ export interface WorkingTreePanelProps {
 
 /**
  * Compact Working Tree staging, 2-step discard confirmation, commit, and stash panel
- * displayed above the Diff viewport when `workingTreeStatus` is provided.
+ * displayed either above the Diff viewport (`variant="top"`) or in a right sidebar (`variant="sidebar"`).
  */
 export function WorkingTreePanel({
   status,
   activeFilePath = null,
   collapsed = false,
+  variant = "top",
+  repoPath = null,
+  provider = "agy",
+  modelId = "",
+  availableModelIds = [],
+  onClose,
   onToggleCollapse,
   onJumpToFile,
   onStageFile,
@@ -66,6 +81,8 @@ export function WorkingTreePanel({
   const counts = summarizeWorkingTreeCounts(status);
   const isBusy = busyAction !== null;
   const commitReady = canSubmitCommit(status, commitMessage, amend);
+  const isSidebar = variant === "sidebar";
+  const effectiveRepoPath = repoPath ?? status.repo_path ?? null;
 
   // Clear pending discard confirmation if the target file is no longer in the list.
   useEffect(() => {
@@ -118,12 +135,21 @@ export function WorkingTreePanel({
   return (
     <section
       data-testid="working-tree-panel"
+      data-variant={variant}
       aria-label="変更ファイル・ステージング＆コミット"
-      className="shrink-0 border-b border-[var(--gb-border)] bg-[var(--gb-surface)]/95 text-xs"
+      className={
+        isSidebar
+          ? "flex h-full min-h-0 w-full flex-col border-l border-[var(--gb-border)] bg-[var(--gb-surface)]/95 text-xs"
+          : "shrink-0 border-b border-[var(--gb-border)] bg-[var(--gb-surface)]/95 text-xs"
+      }
     >
       {/* Panel Header */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--gb-border)]/70 px-3 py-1.5">
-        <div className="flex min-w-0 items-center gap-2">
+      <div
+        className={`flex flex-wrap items-center justify-between gap-2 border-b border-[var(--gb-border)]/70 ${
+          isSidebar ? "px-2.5 py-2" : "px-3 py-1.5"
+        }`}
+      >
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
           <span className="font-semibold text-[11px] tracking-wider text-[var(--gb-fg)] uppercase">
             Working Tree
           </span>
@@ -165,7 +191,7 @@ export function WorkingTreePanel({
             <Minus className="h-3 w-3" />
             <span>全てアンステージ</span>
           </button>
-          {onToggleCollapse && (
+          {!isSidebar && onToggleCollapse && (
             <button
               type="button"
               onClick={onToggleCollapse}
@@ -181,13 +207,36 @@ export function WorkingTreePanel({
               )}
             </button>
           )}
+          {(isSidebar || onClose) && (
+            <button
+              type="button"
+              onClick={onClose ?? onToggleCollapse}
+              disabled={!onClose && !onToggleCollapse}
+              aria-label="Working Tree パネルを閉じる"
+              title="閉じる"
+              data-testid="wt-close-btn"
+              className="rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] p-0.5 text-[var(--gb-muted)] hover:text-[var(--gb-fg)] disabled:opacity-40"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
         </div>
       </div>
 
       {!collapsed && (
-        <div className="grid grid-cols-1 gap-3 p-2.5 lg:grid-cols-[minmax(0,1fr)_20rem]">
+        <div
+          className={
+            isSidebar
+              ? "flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto p-2.5"
+              : "grid grid-cols-1 gap-3 p-2.5 lg:grid-cols-[minmax(0,1fr)_20rem]"
+          }
+        >
           {/* Changed Files List */}
-          <div className="flex min-w-0 flex-col gap-1.5">
+          <div
+            className={
+              isSidebar ? "flex min-h-0 flex-1 flex-col gap-1.5" : "flex min-w-0 flex-col gap-1.5"
+            }
+          >
             {opError && (
               <div
                 data-testid="wt-error-banner"
@@ -256,7 +305,11 @@ export function WorkingTreePanel({
             ) : (
               <ul
                 aria-label="作業ツリーの変更ファイル一覧"
-                className="max-h-40 space-y-1 overflow-y-auto pr-1"
+                className={
+                  isSidebar
+                    ? "min-h-0 max-h-72 flex-1 space-y-1 overflow-y-auto pr-1"
+                    : "max-h-40 space-y-1 overflow-y-auto pr-1"
+                }
               >
                 {status.files.map((file) => (
                   <WorkingTreeFileRow
@@ -284,7 +337,13 @@ export function WorkingTreePanel({
           </div>
 
           {/* Commit & Stash Controls */}
-          <div className="flex flex-col gap-2 rounded-lg border border-[var(--gb-border)] bg-[var(--gb-bg)]/70 p-2">
+          <div
+            className={
+              isSidebar
+                ? "flex shrink-0 flex-col gap-2 rounded-lg border border-[var(--gb-border)] bg-[var(--gb-bg)]/70 p-2"
+                : "flex flex-col gap-2 rounded-lg border border-[var(--gb-border)] bg-[var(--gb-bg)]/70 p-2"
+            }
+          >
             <form
               className="flex flex-col gap-1.5"
               onSubmit={(e) => {
@@ -292,8 +351,24 @@ export function WorkingTreePanel({
                 handleCommitSubmit();
               }}
             >
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <span className="font-medium text-[11px] text-[var(--gb-muted)]">
+                  コミットメッセージ
+                </span>
+                <VoiceDictateButton
+                  kind="commit_message"
+                  repoPath={effectiveRepoPath}
+                  provider={provider}
+                  modelId={modelId}
+                  availableModelIds={availableModelIds}
+                  filePath={activeFilePath}
+                  disabled={isBusy}
+                  label="音声でコミット文"
+                  onApplyText={(text) => setCommitMessage((prev) => mergeDictatedText(prev, text))}
+                />
+              </div>
               <textarea
-                rows={2}
+                rows={isSidebar ? 3 : 2}
                 value={commitMessage}
                 onChange={(e) => setCommitMessage(e.target.value)}
                 onKeyDown={(e) => {
@@ -343,7 +418,7 @@ export function WorkingTreePanel({
             </form>
 
             {/* Stash Save Bar */}
-            <div className="flex items-center gap-1.5 border-t border-[var(--gb-border)]/70 pt-1.5">
+            <div className="flex flex-wrap items-center gap-1.5 border-t border-[var(--gb-border)]/70 pt-1.5">
               <input
                 type="text"
                 value={stashMessage}

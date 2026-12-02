@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import type {
+  AiProviderKind,
   ClosePrRequest,
   GhContextItem,
   MergePrMethod,
@@ -23,6 +24,7 @@ import type {
   PrReviewVerdict,
   SubmitPrReviewRequest,
 } from "../../generated/bindings";
+import { mergeDictatedText, VoiceDictateButton } from "../voice/VoiceDictateButton";
 import {
   type ActiveReviewThreadSummary,
   buildLgtmReviewRequest,
@@ -47,6 +49,9 @@ export interface PrCompletionModalProps {
   onClose: () => void;
   repoPath: string | null;
   prItem: GhContextItem | null;
+  provider?: AiProviderKind;
+  modelId?: string;
+  availableModelIds?: readonly string[];
   activeThreads?: readonly ActiveReviewThreadSummary[];
   linkedWorktreePath?: string | null;
   onRequestWorktreeCleanup?: (headRef: string | null) => void;
@@ -69,6 +74,9 @@ export function PrCompletionModal({
   onClose,
   repoPath,
   prItem,
+  provider = "agy",
+  modelId = "",
+  availableModelIds = [],
   activeThreads = [],
   linkedWorktreePath = null,
   onRequestWorktreeCleanup,
@@ -357,24 +365,36 @@ export function PrCompletionModal({
           <section className="space-y-2.5 rounded-lg border border-[var(--gb-border)] bg-[var(--gb-bg)]/70 p-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="font-semibold text-xs text-[var(--gb-fg)]">詳細レビューを提出</h3>
-              <button
-                type="button"
-                disabled={activeThreads.length === 0}
-                onClick={handleInsertThreadQuotes}
-                data-testid="pr-insert-quote-btn"
-                title={
-                  activeThreads.length > 0
-                    ? "アクティブな確認スレッドの質問・回答を Markdown 引用として挿入"
-                    : "引用できる確認スレッドがまだありません"
-                }
-                className="inline-flex items-center gap-1 rounded-md border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2.5 py-1 text-[11px] text-[var(--gb-fg)] hover:border-[var(--gb-primary)] disabled:opacity-40"
-              >
-                <MessageSquareQuote className="h-3.5 w-3.5 text-[var(--gb-teal)]" />
-                <span>
-                  確認スレッドから引用を挿入
-                  {activeThreads.length > 0 ? ` (${activeThreads.length}件)` : ""}
-                </span>
-              </button>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <VoiceDictateButton
+                  kind="pr_reply"
+                  repoPath={repoPath}
+                  provider={provider}
+                  modelId={modelId}
+                  availableModelIds={availableModelIds}
+                  disabled={isBusy}
+                  label="音声でレビュー入力"
+                  onApplyText={(text) => setReviewBody((prev) => mergeDictatedText(prev, text))}
+                />
+                <button
+                  type="button"
+                  disabled={activeThreads.length === 0}
+                  onClick={handleInsertThreadQuotes}
+                  data-testid="pr-insert-quote-btn"
+                  title={
+                    activeThreads.length > 0
+                      ? "アクティブな確認スレッドの質問・回答を Markdown 引用として挿入"
+                      : "引用できる確認スレッドがまだありません"
+                  }
+                  className="inline-flex items-center gap-1 rounded-md border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2.5 py-1 text-[11px] text-[var(--gb-fg)] hover:border-[var(--gb-primary)] disabled:opacity-40"
+                >
+                  <MessageSquareQuote className="h-3.5 w-3.5 text-[var(--gb-teal)]" />
+                  <span>
+                    確認スレッドから引用を挿入
+                    {activeThreads.length > 0 ? ` (${activeThreads.length}件)` : ""}
+                  </span>
+                </button>
+              </div>
             </div>
 
             <div className="flex flex-wrap gap-1.5">
@@ -487,10 +507,24 @@ export function PrCompletionModal({
 
             {/* Close PR */}
             <section className="space-y-2.5 rounded-lg border border-[var(--gb-border)] bg-[var(--gb-bg)]/70 p-3">
-              <h3 className="flex items-center gap-1.5 font-semibold text-xs text-[var(--gb-fg)]">
-                <Archive className="h-3.5 w-3.5 text-[var(--gb-error)]" />
-                <span>Close PR</span>
-              </h3>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="flex items-center gap-1.5 font-semibold text-xs text-[var(--gb-fg)]">
+                  <Archive className="h-3.5 w-3.5 text-[var(--gb-error)]" />
+                  <span>Close PR</span>
+                </h3>
+                <VoiceDictateButton
+                  kind="pr_reply"
+                  repoPath={repoPath}
+                  provider={provider}
+                  modelId={modelId}
+                  availableModelIds={availableModelIds}
+                  disabled={isBusy}
+                  label="音声入力"
+                  onApplyText={(text) =>
+                    setCloseComment((prev) => mergeDictatedText(prev, text, true))
+                  }
+                />
+              </div>
 
               <input
                 type="text"

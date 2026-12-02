@@ -4,10 +4,26 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   type CodeAnchor,
   commands,
+  type GhContextItem,
+  type RefineVoiceDraftRequest,
+  type RefineVoiceDraftResult,
   type TranscriptionResult_Serialize,
   type VoiceModelStatus,
   type VoiceRecordingStartResult_Serialize,
+  type WorkingTreeStatus,
 } from "../../generated/bindings";
+import { PrCompletionModal } from "../briefing/PrCompletionModal";
+import { WorkingTreePanel } from "../diff/WorkingTreePanel";
+import {
+  buildRefineVoiceDraftRequest,
+  completeVoiceDictationCapture,
+  mergeDictatedText,
+  refineSpokenDraftWithFallback,
+  startVoiceDictationCapture,
+  VoiceDictateButton,
+  type VoiceDictateNotice,
+  type VoiceDictatePhase,
+} from "./VoiceDictateButton";
 import { VoiceDock } from "./VoiceDock";
 import {
   clampProgressPct,
@@ -369,5 +385,396 @@ describe("VoiceDock rendering", () => {
     );
     expect(errorHtml).toContain("音声認識を再取得");
     assertCleanVoiceUi(errorHtml);
+  });
+});
+
+describe("VoiceDictateButton: state transitions, refineVoiceDraft, fallback & integration", () => {
+  it("builds RefineVoiceDraftRequest payloads and merges dictated text for multiline and single-line fields", () => {
+    const anchor: CodeAnchor = {
+      file_path: "src/features/diff/DiffScreen.tsx",
+      start_line: 40,
+      end_line: 45,
+    };
+    const req = buildRefineVoiceDraftRequest({
+      rawText: "えーとここのガード節を整理してください",
+      kind: "code_comment",
+      repoPath: "/repo/gitbrief",
+      anchor,
+      provider: "agy",
+      modelId: "gemini-4-neon-high",
+      availableModelIds: ["gemini-4-hydrogen-low", "gemini-4-neon-high"],
+    });
+
+    expect(req).toEqual({
+      repo_path: "/repo/gitbrief",
+      raw_text: "えーとここのガード節を整理してください",
+      kind: "code_comment",
+      file_path: "src/features/diff/DiffScreen.tsx",
+      anchor,
+      provider: "agy",
+      model_id: "gemini-4-neon-high",
+      available_model_ids: ["gemini-4-hydrogen-low", "gemini-4-neon-high"],
+    });
+
+    const defaultsReq = buildRefineVoiceDraftRequest({
+      rawText: "修正完了",
+      kind: "commit_message",
+    });
+    expect(defaultsReq).toEqual({
+      repo_path: "",
+      raw_text: "修正完了",
+      kind: "commit_message",
+      file_path: null,
+      anchor: null,
+      provider: "agy",
+      model_id: "",
+      available_model_ids: [],
+    });
+
+    expect(mergeDictatedText("", "  feat: 音声入力を追加  ")).toBe("feat: 音声入力を追加");
+    expect(mergeDictatedText("既存メモ", "追記行")).toBe("既存メモ\n追記行");
+    expect(mergeDictatedText("既存メモ", "   ")).toBe("既存メモ");
+    expect(mergeDictatedText("既存理由", "一行目\n二行目", true)).toBe("既存理由 一行目 二行目");
+  });
+
+  it("runs Tauri capture -> transcription -> refineVoiceDraft -> onApplyText across phase transitions", async () => {
+    (globalThis as { window?: unknown }).window = { __TAURI_INTERNALS__: {} };
+
+    const startMock: VoiceRecordingStartResult_Serialize = {
+      recording_id: "rec-dictate-1",
+      device_name: "Built-in Mic",
+      sample_rate: 48_000,
+      channels: 1,
+    };
+    const transcriptMock: TranscriptionResult_Serialize = {
+      text: "えーと不要な再レンダリングを防ぐためにメモ化を追加しました",
+      language: "ja",
+      duration_ms: 1900,
+    };
+    const refinedMock: RefineVoiceDraftResult = {
+      refined_text: "perf: 不要な再レンダリング防止のためメモ化を追加",
+      used_model_id: "gemini-4-hydrogen-low",
+      used_effort: "low",
+    };
+
+    const startSpy = vi.spyOn(commands, "startVoiceRecording").mockResolvedValue(startMock);
+    const stopSpy = vi.spyOn(commands, "stopAndTranscribeVoice").mockResolvedValue(transcriptMock);
+    const refineSpy = vi.spyOn(commands, "refineVoiceDraft").mockResolvedValue(refinedMock);
+
+    const phases: VoiceDictatePhase[] = [];
+    const notices: Array<VoiceDictateNotice | null> = [];
+    const applied: string[] = [];
+
+    const capture = await startVoiceDictationCapture({
+      hasCustomTranscribe: false,
+      onPhaseChange: (p) => phases.push(p),
+      onNoticeChange: (n) => notices.push(n),
+    });
+
+    expect(startSpy).toHaveBeenCalledTimes(1);
+    expect(capture).toEqual({ kind: "native", nativeRecordingId: "rec-dictate-1" });
+    expect(phases).toEqual(["recording"]);
+    if (!capture) throw new Error("capture must be non-null");
+
+    await completeVoiceDictationCapture({
+      capture,
+      kind: "commit_message",
+      repoPath: "/repo/gitbrief",
+      filePath: "src/features/diff/WorkingTreePanel.tsx",
+      provider: "agy",
+      modelId: "gemini-4-neon-high",
+      availableModelIds: ["gemini-4-hydrogen-low", "gemini-4-neon-high"],
+      onPhaseChange: (p) => phases.push(p),
+      onNoticeChange: (n) => notices.push(n),
+      onApplyText: (text) => applied.push(text),
+    });
+
+    expect(stopSpy).toHaveBeenCalledWith(
+      "rec-dictate-1",
+      "Code review context: src/features/diff/WorkingTreePanel.tsx, WorkingTreePanel.tsx",
+    );
+    expect(refineSpy).toHaveBeenCalledWith({
+      repo_path: "/repo/gitbrief",
+      raw_text: "えーと不要な再レンダリングを防ぐためにメモ化を追加しました",
+      kind: "commit_message",
+      file_path: "src/features/diff/WorkingTreePanel.tsx",
+      anchor: null,
+      provider: "agy",
+      model_id: "gemini-4-neon-high",
+      available_model_ids: ["gemini-4-hydrogen-low", "gemini-4-neon-high"],
+    });
+    expect(phases).toEqual(["recording", "transcribing", "refining", "idle"]);
+    expect(applied).toEqual(["perf: 不要な再レンダリング防止のためメモ化を追加"]);
+    expect(notices.at(-1)).toBeNull();
+  });
+
+  it("uses custom onRefineDraft mock and falls back to raw_text when AI refinement fails", async () => {
+    (globalThis as { window?: unknown }).window = { __TAURI_INTERNALS__: {} };
+
+    const receivedRequests: RefineVoiceDraftRequest[] = [];
+    const customRefine = vi.fn(async (req: RefineVoiceDraftRequest) => {
+      receivedRequests.push(req);
+      return {
+        refined_text: "指摘箇所の null チェックを追加してください。",
+        used_model_id: "claude-haiku-4-5",
+        used_effort: "low" as const,
+      };
+    });
+
+    const successOutcome = await refineSpokenDraftWithFallback({
+      rawText: "  あのーぬるチェック足してほしいです  ",
+      kind: "code_comment",
+      repoPath: "/repo/gitbrief",
+      filePath: "src/App.tsx",
+      anchor: { file_path: "src/App.tsx", start_line: 12, end_line: 15 },
+      provider: "claude",
+      modelId: "claude-sonnet-4-5",
+      availableModelIds: ["claude-haiku-4-5", "claude-sonnet-4-5"],
+      onRefineDraft: customRefine,
+    });
+
+    expect(customRefine).toHaveBeenCalledTimes(1);
+    expect(receivedRequests[0]?.kind).toBe("code_comment");
+    expect(successOutcome).toEqual({
+      appliedText: "指摘箇所の null チェックを追加してください。",
+      refined: true,
+      notice: null,
+      usedModelId: "claude-haiku-4-5",
+      usedEffort: "low",
+    });
+
+    // AI error fallback: keeps raw_text and emits gentle notice without Whisper label
+    vi.spyOn(commands, "startVoiceRecording").mockResolvedValue({
+      recording_id: "rec-fallback-1",
+      device_name: null,
+      sample_rate: 16_000,
+      channels: 1,
+    });
+    vi.spyOn(commands, "stopAndTranscribeVoice").mockResolvedValue({
+      text: "ここはまだ未ログインでもそのまま生テキストを入れたい",
+      language: "ja",
+      duration_ms: 1400,
+    });
+    const failingRefine = vi
+      .fn()
+      .mockRejectedValue(new Error("login_required: Whisper/AI ログインが必要です"));
+
+    const phases: VoiceDictatePhase[] = [];
+    const notices: Array<VoiceDictateNotice | null> = [];
+    const applied: string[] = [];
+
+    const capture = await startVoiceDictationCapture({
+      hasCustomTranscribe: false,
+      onPhaseChange: (p) => phases.push(p),
+      onNoticeChange: (n) => notices.push(n),
+    });
+    if (!capture) throw new Error("capture must be non-null");
+
+    await completeVoiceDictationCapture({
+      capture,
+      kind: "pr_reply",
+      repoPath: "/repo/gitbrief",
+      onPhaseChange: (p) => phases.push(p),
+      onNoticeChange: (n) => notices.push(n),
+      onApplyText: (text) => applied.push(text),
+      onRefineDraft: failingRefine,
+    });
+
+    expect(phases).toEqual(["recording", "transcribing", "refining", "idle"]);
+    expect(applied).toEqual(["ここはまだ未ログインでもそのまま生テキストを入れたい"]);
+    const lastNotice = notices.at(-1);
+    expect(lastNotice?.tone).toBe("warning");
+    expect(lastNotice?.text).toBe("生テキストを入力しました（整形スキップ）");
+    expect(lastNotice?.detail ?? "").not.toMatch(/whisper/i);
+  });
+
+  it("handles empty transcription and non-Tauri preview mode gracefully without crashing", async () => {
+    const phases: VoiceDictatePhase[] = [];
+    const notices: Array<VoiceDictateNotice | null> = [];
+
+    const previewCapture = await startVoiceDictationCapture({
+      hasCustomTranscribe: false,
+      onPhaseChange: (p) => phases.push(p),
+      onNoticeChange: (n) => notices.push(n),
+    });
+
+    expect(previewCapture).toBeNull();
+    expect(phases).toEqual(["error"]);
+    expect(notices.at(-1)?.text).toContain("Tauri デスクトップ起動時");
+
+    // Empty speech should skip refinement and keep existing text untouched
+    const refineMock = vi.fn();
+    const emptyOutcome = await refineSpokenDraftWithFallback({
+      rawText: "   ",
+      kind: "pr_reply",
+      onRefineDraft: refineMock,
+    });
+    expect(refineMock).not.toHaveBeenCalled();
+    expect(emptyOutcome.appliedText).toBeNull();
+    expect(emptyOutcome.notice?.tone).toBe("info");
+
+    // Web Audio fallback path when `onTranscribe` + `onRefineDraft` are supplied
+    const webPhases: VoiceDictatePhase[] = [];
+    const webApplied: string[] = [];
+    const onTranscribe = vi.fn().mockResolvedValue({
+      text: "えーと確認ありがとうございますマージして問題ないです",
+      language: "ja",
+      duration_ms: 1200,
+    });
+    const onRefineWeb = vi.fn().mockResolvedValue({
+      refined_text: "ご確認ありがとうございます。このままマージして問題ありません。",
+      used_model_id: "gemini-4-hydrogen-low",
+      used_effort: "low" as const,
+    });
+    await completeVoiceDictationCapture({
+      capture: {
+        kind: "web",
+        webRecorder: {
+          stop: async () => ({ wavBase64: "UklGRg==", sampleCount: 1600, durationMs: 100 }),
+          abort: async () => {},
+        },
+      },
+      kind: "pr_reply",
+      repoPath: "/repo/gitbrief",
+      onPhaseChange: (p) => webPhases.push(p),
+      onNoticeChange: vi.fn(),
+      onApplyText: (t) => webApplied.push(t),
+      onTranscribe,
+      onRefineDraft: onRefineWeb,
+    });
+    expect(onTranscribe).toHaveBeenCalledWith("UklGRg==", null);
+    expect(webPhases).toEqual(["transcribing", "refining", "idle"]);
+    expect(webApplied).toEqual(["ご確認ありがとうございます。このままマージして問題ありません。"]);
+  });
+
+  it("renders VoiceDictateButton across idle, recording, transcribing, refining, notice states and inside WorkingTreePanel & PrCompletionModal", () => {
+    const idleHtml = renderToStaticMarkup(
+      createElement(VoiceDictateButton, {
+        kind: "commit_message",
+        label: "音声でコミット文",
+        onApplyText: vi.fn(),
+      }),
+    );
+    expect(idleHtml).toContain('data-testid="voice-dictate-btn"');
+    expect(idleHtml).toContain("音声でコミット文");
+    assertCleanVoiceUi(idleHtml);
+
+    const recordingHtml = renderToStaticMarkup(
+      createElement(VoiceDictateButton, {
+        kind: "code_comment",
+        initialPhase: "recording",
+        onApplyText: vi.fn(),
+      }),
+    );
+    expect(recordingHtml).toContain('data-testid="voice-dictate-btn"');
+    expect(recordingHtml).toContain('data-testid="voice-dictate-cancel-btn"');
+    expect(recordingHtml).toContain('aria-pressed="true"');
+    expect(recordingHtml).toContain("bg-red-500");
+    expect(recordingHtml).toContain("音声認識中...");
+    assertCleanVoiceUi(recordingHtml);
+
+    const transcribingHtml = renderToStaticMarkup(
+      createElement(VoiceDictateButton, {
+        kind: "pr_reply",
+        initialPhase: "transcribing",
+        onApplyText: vi.fn(),
+      }),
+    );
+    expect(transcribingHtml).toContain("音声認識中...");
+    expect(transcribingHtml).toContain("disabled");
+    assertCleanVoiceUi(transcribingHtml);
+
+    const refiningHtml = renderToStaticMarkup(
+      createElement(VoiceDictateButton, {
+        kind: "pr_reply",
+        initialPhase: "refining",
+        initialNotice: {
+          tone: "warning",
+          text: "生テキストを入力しました（整形スキップ）",
+        },
+        onApplyText: vi.fn(),
+      }),
+    );
+    expect(refiningHtml).toContain("整形中 (Low)...");
+    expect(refiningHtml).toContain('data-testid="voice-dictate-notice"');
+    expect(refiningHtml).toContain("生テキストを入力しました（整形スキップ）");
+    assertCleanVoiceUi(refiningHtml);
+
+    const wtStatus: WorkingTreeStatus = {
+      repo_path: "/repo/gitbrief",
+      head_branch: "swarm/voice-dictate-ui",
+      ahead: 0,
+      behind: 0,
+      remote_name: "origin",
+      remote_url: "https://github.com/gitbrief-dev/gitbrief.git",
+      staged_count: 1,
+      unstaged_count: 0,
+      files: [
+        {
+          path: "src/features/voice/VoiceDictateButton.tsx",
+          old_path: null,
+          status: "added",
+          staged: true,
+          unstaged: false,
+          untracked: false,
+          is_binary: false,
+        },
+      ],
+    };
+
+    const topWtHtml = renderToStaticMarkup(
+      createElement(WorkingTreePanel, {
+        status: wtStatus,
+      }),
+    );
+    expect(topWtHtml).toContain('data-variant="top"');
+    expect(topWtHtml).toContain('data-testid="voice-dictate-btn"');
+    expect(topWtHtml).not.toContain('data-testid="wt-close-btn"');
+    assertCleanVoiceUi(topWtHtml);
+
+    const sidebarWtHtml = renderToStaticMarkup(
+      createElement(WorkingTreePanel, {
+        status: wtStatus,
+        variant: "sidebar",
+        provider: "agy",
+        modelId: "gemini-4-neon-high",
+        availableModelIds: ["gemini-4-hydrogen-low"],
+        onClose: vi.fn(),
+      }),
+    );
+    expect(sidebarWtHtml).toContain('data-variant="sidebar"');
+    expect(sidebarWtHtml).toContain("flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto p-2.5");
+    expect(sidebarWtHtml).toContain('data-testid="wt-close-btn"');
+    expect(sidebarWtHtml).toContain('data-testid="wt-commit-message"');
+    expect(sidebarWtHtml).toContain('data-testid="voice-dictate-btn"');
+    expect(sidebarWtHtml).toContain("音声でコミット文");
+    assertCleanVoiceUi(sidebarWtHtml);
+
+    const prItem: GhContextItem = {
+      kind: "pull_request",
+      number: 8,
+      title: "音声入力とPRレビューフロー改善",
+      state: "open",
+      head_ref: "issue-8",
+      base_ref: "main",
+      url: "https://github.com/gitbrief-dev/gitbrief/pull/8",
+    };
+
+    const prModalHtml = renderToStaticMarkup(
+      createElement(PrCompletionModal, {
+        isOpen: true,
+        onClose: vi.fn(),
+        repoPath: "/repo/gitbrief",
+        prItem,
+        provider: "agy",
+        modelId: "gemini-4-neon-high",
+        availableModelIds: ["gemini-4-hydrogen-low"],
+      }),
+    );
+    const dictateBtnMatches = prModalHtml.match(/data-testid="voice-dictate-btn"/g) ?? [];
+    expect(dictateBtnMatches).toHaveLength(2);
+    expect(prModalHtml).toContain("音声でレビュー入力");
+    expect(prModalHtml).toContain("音声入力");
+    assertCleanVoiceUi(prModalHtml);
   });
 });
