@@ -20,10 +20,11 @@ use crate::features::ai_providers::{create_provider, AiProvider, ProviderPromptR
 use crate::features::diff_engine::get_module_diff_sync;
 
 use self::gh::{
-    execute_close_pull_request, execute_merge_pull_request, execute_submit_pr_review,
-    fetch_issue_detail, fetch_issue_detail_with_runner, fetch_pr_and_issues, fetch_pr_detail,
-    fetch_pr_detail_with_runner, fetch_pr_view, validate_pr_number, GhCliFailure, GhPrView,
-    GhRunner, SystemGhRunner,
+    execute_close_pull_request, execute_merge_pull_request, execute_post_pr_inline_comment,
+    execute_submit_pr_review, fetch_issue_detail, fetch_issue_detail_with_runner,
+    fetch_pr_and_issues, fetch_pr_detail, fetch_pr_detail_with_runner, fetch_pr_view,
+    validate_post_pr_inline_comment_request, validate_pr_number, GhCliFailure, GhPrView, GhRunner,
+    SystemGhRunner,
 };
 use self::prompt::{
     briefing_json_schema, build_briefing_prompts, build_file_walkthrough_prompts,
@@ -313,13 +314,11 @@ pub(crate) fn post_pr_inline_comment_sync(
 
 pub(crate) fn post_pr_inline_comment_with_runner(
     request: PostPrInlineCommentRequest,
-    _gh_runner: &dyn GhRunner,
+    gh_runner: &dyn GhRunner,
 ) -> Result<PostPrInlineCommentResult, AppError> {
-    validate_pr_number(request.pr_number)?;
-    let _repo_root = resolve_repo_root(&request.repo_path)?;
-    Err(AppError::NotImplemented(
-        "post_pr_inline_comment handler pending backend implementation".to_string(),
-    ))
+    let _ = validate_post_pr_inline_comment_request(&request)?;
+    let repo_root = resolve_repo_root(&request.repo_path)?;
+    execute_post_pr_inline_comment(&repo_root, &request, gh_runner)
 }
 
 pub(crate) fn generate_pr_overview_with_deps(

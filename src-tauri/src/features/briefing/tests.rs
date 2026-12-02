@@ -9,15 +9,15 @@ use crate::contracts::{
     AiProviderKind, AppError, BriefingGenerationMode, BriefingRequest, BriefingScopeOptions,
     ClosePrRequest, CodeAnchor, DiffRowKind, DiffTarget, EffortLevel, FileChangeStatus,
     FileStepPriority, FileWalkthroughContextSummary, FileWalkthroughRequest, FullFileDiff,
-    GhItemKind, MergePrMethod, MergePrRequest, MinimapMarker, ModuleDiffStream, PrOverviewRequest,
-    PrReviewVerdict, ProviderStatus, SendFixRequest, SplitDiffRow, SubmitPrReviewRequest,
-    VoiceReviewRequest,
+    GhDiffSide, GhItemKind, MergePrMethod, MergePrRequest, MinimapMarker, ModuleDiffStream,
+    PostPrInlineCommentRequest, PrOverviewRequest, PrReviewVerdict, ProviderStatus, SendFixRequest,
+    SplitDiffRow, SubmitPrReviewRequest, VoiceReviewRequest,
 };
 use crate::features::ai_providers::{AiProvider, ProviderPromptRequest, ProviderPromptResponse};
 
 use super::gh::{
-    parse_gh_issue_list, parse_gh_item_detail, parse_gh_pr_list, parse_gh_pr_view, GhCliFailure,
-    GhPrView, GhRunner,
+    classify_gh_failure, merge_gh_error_output, parse_gh_issue_list, parse_gh_item_detail,
+    parse_gh_pr_list, parse_gh_pr_view, GhCliFailure, GhPrView, GhRunner,
 };
 use super::prompt::{
     briefing_json_schema, build_briefing_prompts, build_file_walkthrough_prompts,
@@ -30,7 +30,8 @@ use super::{
     ask_review_question_with_provider, close_pull_request, close_pull_request_with_runner,
     generate_briefing_with_provider, generate_file_walkthrough,
     generate_file_walkthrough_with_deps, generate_pr_overview, generate_pr_overview_with_deps,
-    merge_pull_request, merge_pull_request_with_runner, resolve_pr_diff_target_sync,
+    merge_pull_request, merge_pull_request_with_runner, post_pr_inline_comment,
+    post_pr_inline_comment_with_runner, resolve_pr_diff_target_sync,
     resolve_pr_diff_target_with_gh, send_fix_to_agent_with_provider, submit_pr_review,
     submit_pr_review_with_runner,
 };
@@ -793,6 +794,7 @@ fn resolve_pr_diff_target_returns_clear_japanese_errors_when_unresolvable() {
 struct RecordedGhCall {
     repo_path: PathBuf,
     args: Vec<String>,
+    stdin: Option<String>,
 }
 
 struct MockGhRunner {
@@ -814,22 +816,41 @@ impl MockGhRunner {
             .expect("gh mock calls lock poisoned")
             .clone()
     }
-}
 
-impl GhRunner for MockGhRunner {
-    fn run(&self, repo_path: &Path, args: &[&str]) -> Result<String, GhCliFailure> {
+    fn record_and_pop(
+        &self,
+        repo_path: &Path,
+        args: &[&str],
+        stdin: Option<&str>,
+    ) -> Result<String, GhCliFailure> {
         self.calls
             .lock()
             .expect("gh mock calls lock poisoned")
             .push(RecordedGhCall {
                 repo_path: repo_path.to_path_buf(),
                 args: args.iter().map(|s| (*s).to_string()).collect(),
+                stdin: stdin.map(str::to_string),
             });
         self.responses
             .lock()
             .expect("gh mock responses lock poisoned")
             .pop_front()
             .unwrap_or(Err(GhCliFailure::NotFound))
+    }
+}
+
+impl GhRunner for MockGhRunner {
+    fn run(&self, repo_path: &Path, args: &[&str]) -> Result<String, GhCliFailure> {
+        self.record_and_pop(repo_path, args, None)
+    }
+
+    fn run_with_stdin(
+        &self,
+        repo_path: &Path,
+        args: &[&str],
+        stdin_data: &str,
+    ) -> Result<String, GhCliFailure> {
+        self.record_and_pop(repo_path, args, Some(stdin_data))
     }
 }
 
@@ -1852,4 +1873,392 @@ fn pr_actions_return_clear_japanese_errors_and_async_wrappers_validate_inputs() 
     }))
     .expect_err("pr 0 rejected");
     assert!(matches!(async_close_err, AppError::InvalidRevision(_)));
+
+    let async_inline_err =
+        tauri::async_runtime::block_on(post_pr_inline_comment(PostPrInlineCommentRequest {
+            repo_path: "/nonexistent".into(),
+            pr_number: 0,
+            file_path: "src/auth.rs".into(),
+            start_line: 1,
+            end_line: 1,
+            side: GhDiffSide::Right,
+            body: "コメント".into(),
+        }))
+        .expect_err("pr 0 rejected");
+    assert!(matches!(async_inline_err, AppError::InvalidRevision(_)));
+}
+
+#[test]
+fn post_pr_inline_comment_single_line_right_normalizes_path_and_omits_start_line() {
+    let temp = create_temp_repo_with_working_change();
+    let repo_path = temp.path().to_string_lossy().to_string();
+
+    let runner = MockGhRunner::new(vec![
+        Ok(r#"{"number": 42, "headRefOid": "abc1234567890def"}"#.into()),
+        Ok(
+            r#"{"id": 987654321, "html_url": "https://github.com/org/repo/pull/42#discussion_r987654321"}"#
+                .into(),
+        ),
+    ]);
+
+    let result = post_pr_inline_comment_with_runner(
+        PostPrInlineCommentRequest {
+            repo_path: repo_path.clone(),
+            pr_number: 42,
+            file_path: "./src/auth.rs".into(),
+            start_line: 3,
+            end_line: 3,
+            side: GhDiffSide::Right,
+            body: "  境界チェックを確認してください  ".into(),
+        },
+        &runner,
+    )
+    .expect("single line inline comment succeeds");
+
+    assert_eq!(result.comment_id.as_deref(), Some("987654321"));
+    assert_eq!(result.pr_number, 42);
+    assert_eq!(
+        result.url.as_deref(),
+        Some("https://github.com/org/repo/pull/42#discussion_r987654321")
+    );
+    assert!(result.summary.contains("src/auth.rs:L3"));
+    assert!(result.summary.contains("インラインコメント"));
+
+    let calls = runner.calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        calls[0].repo_path,
+        fs::canonicalize(temp.path()).expect("canonical temp path")
+    );
+    assert_eq!(
+        calls[0].args,
+        vec![
+            "pr",
+            "view",
+            "42",
+            "--json",
+            "number,headRefName,baseRefName,headRefOid,baseRefOid"
+        ]
+    );
+    assert_eq!(calls[0].stdin, None);
+
+    assert_eq!(
+        calls[1].args,
+        vec![
+            "api",
+            "-X",
+            "POST",
+            "repos/{owner}/{repo}/pulls/42/comments",
+            "--input",
+            "-"
+        ]
+    );
+    let payload_str = calls[1].stdin.as_deref().expect("stdin payload recorded");
+    let payload: serde_json::Value = serde_json::from_str(payload_str).expect("valid json payload");
+    assert_eq!(payload["body"], "境界チェックを確認してください");
+    assert_eq!(payload["commit_id"], "abc1234567890def");
+    assert_eq!(payload["path"], "src/auth.rs");
+    assert_eq!(payload["line"], 3);
+    assert_eq!(payload["side"], "RIGHT");
+    assert!(payload.get("start_line").is_none());
+    assert!(payload.get("start_side").is_none());
+
+    // Leading slash path, string comment id, and minimal JSON response also work cleanly.
+    let runner_str_id = MockGhRunner::new(vec![
+        Ok(r#"{"number": 43, "headRefOid": "111222333"}"#.into()),
+        Ok(r#"{"id": "comment-str-1", "html_url": ""}"#.into()),
+    ]);
+    let res2 = post_pr_inline_comment_with_runner(
+        PostPrInlineCommentRequest {
+            repo_path,
+            pr_number: 43,
+            file_path: "/src/auth.rs".into(),
+            start_line: 1,
+            end_line: 1,
+            side: GhDiffSide::Right,
+            body: "確認OK".into(),
+        },
+        &runner_str_id,
+    )
+    .expect("string id and leading slash succeed");
+    assert_eq!(res2.comment_id.as_deref(), Some("comment-str-1"));
+    assert_eq!(res2.url, None);
+    let payload2: serde_json::Value =
+        serde_json::from_str(runner_str_id.calls()[1].stdin.as_deref().expect("stdin"))
+            .expect("json");
+    assert_eq!(payload2["path"], "src/auth.rs");
+}
+
+#[test]
+fn post_pr_inline_comment_supports_multiline_left_and_suggestion_with_leading_at() {
+    let temp = create_temp_repo_with_working_change();
+    let repo_path = temp.path().to_string_lossy().to_string();
+
+    let suggestion_body = "@alice\nこちらへ置き換えると簡潔です。\n```suggestion\nlet trimmed = token.trim();\n!trimmed.is_empty()\n```";
+    let runner = MockGhRunner::new(vec![
+        Ok(r#"{"number": 77, "headRefOid": "feedface1234"}"#.into()),
+        Ok(
+            r#"{"id": 555, "html_url": "https://github.com/org/repo/pull/77#discussion_r555"}"#
+                .into(),
+        ),
+    ]);
+
+    let result = post_pr_inline_comment_with_runner(
+        PostPrInlineCommentRequest {
+            repo_path: repo_path.clone(),
+            pr_number: 77,
+            file_path: "src/auth.rs".into(),
+            start_line: 10,
+            end_line: 14,
+            side: GhDiffSide::Left,
+            body: suggestion_body.into(),
+        },
+        &runner,
+    )
+    .expect("multiline suggestion comment succeeds");
+
+    assert_eq!(result.comment_id.as_deref(), Some("555"));
+    assert!(result.summary.contains("src/auth.rs:L10-L14"));
+    assert!(result.summary.contains("修正提案（Suggestion）"));
+
+    let calls = runner.calls();
+    assert_eq!(calls.len(), 2);
+    // Ensure body with leading `@` and newlines is passed only on stdin, never as CLI args.
+    assert!(!calls[1].args.iter().any(|arg| arg.contains("@alice")));
+    assert!(!calls[1].args.iter().any(|arg| arg.contains("suggestion")));
+
+    let payload: serde_json::Value =
+        serde_json::from_str(calls[1].stdin.as_deref().expect("stdin")).expect("json");
+    assert_eq!(payload["body"], suggestion_body);
+    assert_eq!(payload["commit_id"], "feedface1234");
+    assert_eq!(payload["path"], "src/auth.rs");
+    assert_eq!(payload["line"], 14);
+    assert_eq!(payload["side"], "LEFT");
+    assert_eq!(payload["start_line"], 10);
+    assert_eq!(payload["start_side"], "LEFT");
+
+    // Multiline RIGHT side also populates start_side = "RIGHT".
+    let runner_right = MockGhRunner::new(vec![
+        Ok(r#"{"number": 78, "headRefOid": "deadbeef"}"#.into()),
+        Ok(r#"{}"#.into()),
+    ]);
+    let res_right = post_pr_inline_comment_with_runner(
+        PostPrInlineCommentRequest {
+            repo_path,
+            pr_number: 78,
+            file_path: "src/auth.rs".into(),
+            start_line: 2,
+            end_line: 5,
+            side: GhDiffSide::Right,
+            body: "複数行コメント".into(),
+        },
+        &runner_right,
+    )
+    .expect("multiline right succeeds");
+    assert_eq!(res_right.comment_id, None);
+    assert_eq!(res_right.url, None);
+    let payload_right: serde_json::Value =
+        serde_json::from_str(runner_right.calls()[1].stdin.as_deref().expect("stdin"))
+            .expect("json");
+    assert_eq!(payload_right["line"], 5);
+    assert_eq!(payload_right["side"], "RIGHT");
+    assert_eq!(payload_right["start_line"], 2);
+    assert_eq!(payload_right["start_side"], "RIGHT");
+}
+
+#[test]
+fn post_pr_inline_comment_rejects_invalid_inputs_and_missing_head_oid() {
+    let temp = create_temp_repo_with_working_change();
+    let repo_path = temp.path().to_string_lossy().to_string();
+    let empty_runner = MockGhRunner::new(vec![]);
+
+    let zero_pr = post_pr_inline_comment_with_runner(
+        PostPrInlineCommentRequest {
+            repo_path: repo_path.clone(),
+            pr_number: 0,
+            file_path: "src/auth.rs".into(),
+            start_line: 1,
+            end_line: 1,
+            side: GhDiffSide::Right,
+            body: "ok".into(),
+        },
+        &empty_runner,
+    )
+    .expect_err("pr 0 rejected");
+    assert!(matches!(zero_pr, AppError::InvalidRevision(_)));
+
+    for bad_path in ["", "   ", "./", "/"] {
+        let err = post_pr_inline_comment_with_runner(
+            PostPrInlineCommentRequest {
+                repo_path: repo_path.clone(),
+                pr_number: 42,
+                file_path: bad_path.into(),
+                start_line: 1,
+                end_line: 1,
+                side: GhDiffSide::Right,
+                body: "ok".into(),
+            },
+            &empty_runner,
+        )
+        .expect_err("empty file path rejected");
+        assert!(matches!(err, AppError::InvalidRevision(_)));
+    }
+
+    let zero_start = post_pr_inline_comment_with_runner(
+        PostPrInlineCommentRequest {
+            repo_path: repo_path.clone(),
+            pr_number: 42,
+            file_path: "src/auth.rs".into(),
+            start_line: 0,
+            end_line: 2,
+            side: GhDiffSide::Right,
+            body: "ok".into(),
+        },
+        &empty_runner,
+    )
+    .expect_err("start_line 0 rejected");
+    assert!(matches!(zero_start, AppError::InvalidRevision(_)));
+
+    let inverted_range = post_pr_inline_comment_with_runner(
+        PostPrInlineCommentRequest {
+            repo_path: repo_path.clone(),
+            pr_number: 42,
+            file_path: "src/auth.rs".into(),
+            start_line: 5,
+            end_line: 3,
+            side: GhDiffSide::Right,
+            body: "ok".into(),
+        },
+        &empty_runner,
+    )
+    .expect_err("end_line < start_line rejected");
+    assert!(matches!(inverted_range, AppError::InvalidRevision(_)));
+
+    let empty_body = post_pr_inline_comment_with_runner(
+        PostPrInlineCommentRequest {
+            repo_path: repo_path.clone(),
+            pr_number: 42,
+            file_path: "src/auth.rs".into(),
+            start_line: 1,
+            end_line: 1,
+            side: GhDiffSide::Right,
+            body: "  \n\t ".into(),
+        },
+        &empty_runner,
+    )
+    .expect_err("empty body rejected");
+    assert!(matches!(empty_body, AppError::GitError(_)));
+    assert!(empty_runner.calls().is_empty());
+
+    let missing_oid_runner =
+        MockGhRunner::new(vec![Ok(r#"{"number": 42, "headRefOid": ""}"#.into())]);
+    let missing_oid_err = post_pr_inline_comment_with_runner(
+        PostPrInlineCommentRequest {
+            repo_path,
+            pr_number: 42,
+            file_path: "src/auth.rs".into(),
+            start_line: 1,
+            end_line: 1,
+            side: GhDiffSide::Right,
+            body: "ok".into(),
+        },
+        &missing_oid_runner,
+    )
+    .expect_err("missing headRefOid rejected");
+    assert!(matches!(missing_oid_err, AppError::GitError(msg) if msg.contains("headRefOid")));
+    assert_eq!(missing_oid_runner.calls().len(), 1);
+}
+
+#[test]
+fn post_pr_inline_comment_maps_422_and_gh_failures_to_japanese_errors() {
+    let temp = create_temp_repo_with_working_change();
+    let repo_path = temp.path().to_string_lossy().to_string();
+
+    for (raw_reason, expected_fragment) in [
+        (
+            "gh: Unprocessable Entity (HTTP 422): Line could not be resolved",
+            "差分に含まれていません",
+        ),
+        (
+            "pull_request_review_thread.line must be part of the diff",
+            "差分に含まれていません",
+        ),
+        (
+            "Path could not be resolved",
+            "ファイルが PR の差分に含まれていません",
+        ),
+        ("gh: Validation Failed (HTTP 422)", "HTTP 422"),
+    ] {
+        let runner = MockGhRunner::new(vec![
+            Ok(r#"{"number": 42, "headRefOid": "abc123"}"#.into()),
+            Err(GhCliFailure::CommandFailed {
+                exit_code: Some(1),
+                reason: raw_reason.into(),
+            }),
+        ]);
+        let err = post_pr_inline_comment_with_runner(
+            PostPrInlineCommentRequest {
+                repo_path: repo_path.clone(),
+                pr_number: 42,
+                file_path: "src/auth.rs".into(),
+                start_line: 1,
+                end_line: 1,
+                side: GhDiffSide::Right,
+                body: "確認してください".into(),
+            },
+            &runner,
+        )
+        .expect_err("422 failure should map to clear Japanese error");
+        assert!(
+            matches!(&err, AppError::GitError(msg) if msg.contains(expected_fragment)),
+            "unexpected error for `{raw_reason}`: {err}"
+        );
+    }
+
+    // Verify stderr+stdout combination and 422 classification end-to-end.
+    let combined = merge_gh_error_output(
+        "gh: Unprocessable Entity (HTTP 422)",
+        r#"{"message":"Validation Failed","errors":[{"resource":"PullRequestReviewComment","field":"line","code":"custom","message":"Line could not be resolved (not found in diff)"}]}"#,
+    );
+    let classified = classify_gh_failure(Some(1), &combined, &combined.to_lowercase());
+    assert!(matches!(
+        &classified,
+        GhCliFailure::CommandFailed { reason, .. } if reason.contains("Line could not be resolved")
+    ));
+    let runner_classified = MockGhRunner::new(vec![
+        Ok(r#"{"number": 42, "headRefOid": "abc123"}"#.into()),
+        Err(classified),
+    ]);
+    let err_classified = post_pr_inline_comment_with_runner(
+        PostPrInlineCommentRequest {
+            repo_path: repo_path.clone(),
+            pr_number: 42,
+            file_path: "src/auth.rs".into(),
+            start_line: 999,
+            end_line: 999,
+            side: GhDiffSide::Right,
+            body: "行チェック".into(),
+        },
+        &runner_classified,
+    )
+    .expect_err("classified 422 converts cleanly");
+    assert!(err_classified
+        .to_string()
+        .contains("差分に含まれていません"));
+
+    let unauth_runner = MockGhRunner::new(vec![Err(GhCliFailure::NotAuthenticated)]);
+    let unauth_err = post_pr_inline_comment_with_runner(
+        PostPrInlineCommentRequest {
+            repo_path,
+            pr_number: 42,
+            file_path: "src/auth.rs".into(),
+            start_line: 1,
+            end_line: 1,
+            side: GhDiffSide::Right,
+            body: "ok".into(),
+        },
+        &unauth_runner,
+    )
+    .expect_err("unauth error");
+    assert!(unauth_err.to_string().contains("gh auth login"));
 }

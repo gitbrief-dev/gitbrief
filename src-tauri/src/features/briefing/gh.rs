@@ -1,16 +1,27 @@
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::contracts::{
-    AppError, ClosePrRequest, GhContextItem, GhItemKind, MergePrMethod, MergePrRequest,
-    PrActionResult, PrReviewVerdict, SubmitPrReviewRequest,
+    AppError, ClosePrRequest, GhContextItem, GhDiffSide, GhItemKind, MergePrMethod, MergePrRequest,
+    PostPrInlineCommentRequest, PostPrInlineCommentResult, PrActionResult, PrReviewVerdict,
+    SubmitPrReviewRequest,
 };
 
 pub(crate) trait GhRunner: Send + Sync {
     fn run(&self, repo_path: &Path, args: &[&str]) -> Result<String, GhCliFailure>;
+
+    fn run_with_stdin(
+        &self,
+        repo_path: &Path,
+        args: &[&str],
+        stdin_data: &str,
+    ) -> Result<String, GhCliFailure> {
+        let _ = stdin_data;
+        self.run(repo_path, args)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -19,6 +30,15 @@ pub(crate) struct SystemGhRunner;
 impl GhRunner for SystemGhRunner {
     fn run(&self, repo_path: &Path, args: &[&str]) -> Result<String, GhCliFailure> {
         run_gh_command_detailed(repo_path, args)
+    }
+
+    fn run_with_stdin(
+        &self,
+        repo_path: &Path,
+        args: &[&str],
+        stdin_data: &str,
+    ) -> Result<String, GhCliFailure> {
+        run_gh_command_with_input(repo_path, args, Some(stdin_data))
     }
 }
 
@@ -120,6 +140,42 @@ struct RawGhPrActionMeta {
     head_ref_name: Option<String>,
     #[serde(default)]
     url: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct GhCreatePrInlineCommentPayload<'a> {
+    body: &'a str,
+    commit_id: &'a str,
+    path: &'a str,
+    line: u32,
+    side: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start_line: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start_side: Option<&'static str>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawGhInlineCommentResponse {
+    #[serde(default, deserialize_with = "deserialize_optional_id_string")]
+    id: Option<String>,
+    #[serde(default)]
+    html_url: Option<String>,
+}
+
+fn deserialize_optional_id_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value: Option<serde_json::Value> = Option::deserialize(deserializer)?;
+    match value {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Number(num)) => Ok(Some(num.to_string())),
+        Some(serde_json::Value::String(s)) => Ok(normalize_non_empty(Some(s))),
+        Some(other) => Err(serde::de::Error::custom(format!(
+            "unexpected comment id JSON type: {other}"
+        ))),
+    }
 }
 
 #[derive(Debug)]
@@ -261,8 +317,17 @@ pub(crate) fn fetch_issue_detail_with_runner(
 
 #[tracing::instrument(skip_all, fields(pr_number = pr_number, found = tracing::field::Empty))]
 pub(crate) fn fetch_pr_view(repo_path: &Path, pr_number: u32) -> Result<GhPrView, GhCliFailure> {
+    fetch_pr_view_with_runner(repo_path, pr_number, &SystemGhRunner)
+}
+
+#[tracing::instrument(skip_all, fields(pr_number = pr_number, found = tracing::field::Empty))]
+pub(crate) fn fetch_pr_view_with_runner(
+    repo_path: &Path,
+    pr_number: u32,
+    runner: &dyn GhRunner,
+) -> Result<GhPrView, GhCliFailure> {
     let num_str = pr_number.to_string();
-    let json = run_gh_command_detailed(
+    let json = runner.run(
         repo_path,
         &[
             "pr",
@@ -557,6 +622,203 @@ pub(crate) fn execute_close_pull_request(
     )
 }
 
+/// Validate inline comment parameters and normalize repo-relative file path and body.
+pub(crate) fn validate_post_pr_inline_comment_request(
+    request: &PostPrInlineCommentRequest,
+) -> Result<(String, String), AppError> {
+    validate_pr_number(request.pr_number)?;
+
+    if request.file_path.trim().is_empty() {
+        return Err(AppError::InvalidRevision(
+            "コメント対象のファイルパスを指定してください。".to_string(),
+        ));
+    }
+    let normalized_path = normalize_repo_relative_path(&request.file_path);
+    if normalized_path.is_empty() || normalized_path == "." {
+        return Err(AppError::InvalidRevision(
+            "コメント対象のファイルパスを指定してください。".to_string(),
+        ));
+    }
+
+    if request.start_line == 0 || request.end_line < request.start_line {
+        return Err(AppError::InvalidRevision(
+            "行番号の範囲が不正です（開始行は1以上、終了行は開始行以上を指定してください）。"
+                .to_string(),
+        ));
+    }
+
+    let body = request.body.trim();
+    if body.is_empty() {
+        return Err(AppError::GitError(
+            "インラインコメント本文を入力してください。".to_string(),
+        ));
+    }
+
+    Ok((normalized_path, body.to_string()))
+}
+
+fn normalize_repo_relative_path(path: &str) -> String {
+    let mut normalized = path.trim().replace('\\', "/");
+    while let Some(stripped) = normalized
+        .strip_prefix("./")
+        .or_else(|| normalized.strip_prefix('/'))
+    {
+        normalized = stripped.to_string();
+    }
+    normalized
+}
+
+/// Post a GitHub PR inline review comment (or `suggestion` block) via `gh api --input -`.
+#[tracing::instrument(
+    skip_all,
+    fields(
+        pr_number = request.pr_number,
+        start_line = request.start_line,
+        end_line = request.end_line,
+        is_multiline = request.end_line > request.start_line,
+        side = ?request.side,
+        has_suggestion = request.body.contains("```suggestion"),
+        body_chars = request.body.trim().chars().count()
+    )
+)]
+pub(crate) fn execute_post_pr_inline_comment(
+    repo_path: &Path,
+    request: &PostPrInlineCommentRequest,
+    runner: &dyn GhRunner,
+) -> Result<PostPrInlineCommentResult, AppError> {
+    let (normalized_path, body) = validate_post_pr_inline_comment_request(request)?;
+
+    let pr_view =
+        fetch_pr_view_with_runner(repo_path, request.pr_number, runner).map_err(|failure| {
+            format_gh_action_error("インラインコメント投稿", request.pr_number, &failure)
+        })?;
+    let commit_id = pr_view.head_ref_oid.ok_or_else(|| {
+        AppError::GitError(format!(
+            "PR #{} の最新コミット SHA（headRefOid）を取得できませんでした。PR の状態を確認してください。",
+            request.pr_number
+        ))
+    })?;
+
+    let side = match request.side {
+        GhDiffSide::Left => "LEFT",
+        GhDiffSide::Right => "RIGHT",
+    };
+    let (start_line, start_side) = if request.start_line < request.end_line {
+        (Some(request.start_line), Some(side))
+    } else {
+        (None, None)
+    };
+    let payload = GhCreatePrInlineCommentPayload {
+        body: &body,
+        commit_id: &commit_id,
+        path: &normalized_path,
+        line: request.end_line,
+        side,
+        start_line,
+        start_side,
+    };
+    let stdin_json = serde_json::to_string(&payload).map_err(|err| {
+        AppError::IoError(format!(
+            "PR #{} のインラインコメント JSON 生成に失敗しました: {err}",
+            request.pr_number
+        ))
+    })?;
+
+    let endpoint = format!(
+        "repos/{{owner}}/{{repo}}/pulls/{}/comments",
+        request.pr_number
+    );
+    let stdout = runner
+        .run_with_stdin(
+            repo_path,
+            &["api", "-X", "POST", &endpoint, "--input", "-"],
+            &stdin_json,
+        )
+        .map_err(|failure| format_inline_comment_error(request.pr_number, &failure))?;
+
+    let parsed: RawGhInlineCommentResponse = serde_json::from_str(&stdout).map_err(|err| {
+        AppError::GitError(format!(
+            "PR #{} のインラインコメント投稿応答を解析できませんでした: {err}",
+            request.pr_number
+        ))
+    })?;
+    let url = normalize_non_empty(parsed.html_url);
+    let summary = build_inline_comment_summary(
+        request.pr_number,
+        &normalized_path,
+        request.start_line,
+        request.end_line,
+        &body,
+    );
+
+    Ok(PostPrInlineCommentResult {
+        comment_id: parsed.id,
+        pr_number: request.pr_number,
+        url,
+        summary,
+    })
+}
+
+fn build_inline_comment_summary(
+    pr_number: u32,
+    normalized_path: &str,
+    start_line: u32,
+    end_line: u32,
+    body: &str,
+) -> String {
+    let has_suggestion = body.contains("```suggestion");
+    let line_label = if start_line < end_line {
+        format!("L{start_line}-L{end_line}")
+    } else {
+        format!("L{end_line}")
+    };
+    if has_suggestion {
+        format!(
+            "PR #{pr_number} ({normalized_path}:{line_label}) に修正提案（Suggestion）を投稿しました。"
+        )
+    } else {
+        format!(
+            "PR #{pr_number} ({normalized_path}:{line_label}) にインラインコメントを投稿しました。"
+        )
+    }
+}
+
+fn format_inline_comment_error(pr_number: u32, failure: &GhCliFailure) -> AppError {
+    if let GhCliFailure::CommandFailed { reason, .. } = failure {
+        let reason_lower = reason.to_lowercase();
+        if reason_lower.contains("part of the diff")
+            || reason_lower.contains("line could not be resolved")
+            || reason_lower.contains("start_line")
+        {
+            return AppError::GitError(format!(
+                "PR #{pr_number} にインラインコメントを投稿できませんでした（指定行が PR の差分に含まれていません。対象の行番号・側（LEFT/RIGHT）・PR が最新状態か確認してください）。"
+            ));
+        }
+        if reason_lower.contains("path could not be resolved") {
+            return AppError::GitError(format!(
+                "PR #{pr_number} にインラインコメントを投稿できませんでした（指定したファイルが PR の差分に含まれていません）。PR 情報を再読み込みしてから再度お試しください。"
+            ));
+        }
+        if reason_lower.contains("422")
+            || reason_lower.contains("unprocessable")
+            || reason_lower.contains("validation failed")
+        {
+            return AppError::GitError(format!(
+                "PR #{pr_number} にインラインコメントを投稿できませんでした（GitHub が指定行または入力内容を受理できませんでした: HTTP 422）。PR を最新状態に更新し、対象の行が PR の差分範囲内か確認してください。"
+            ));
+        }
+        if reason_lower.contains("403")
+            || reason_lower.contains("forbidden")
+            || reason_lower.contains("resource not accessible")
+        {
+            return AppError::GitError(format!(
+                "PR #{pr_number} にインラインコメントを投稿できませんでした（リポジトリへの書き込み権限が不足しています）。`gh auth status` で権限を確認してください。"
+            ));
+        }
+    }
+    format_gh_action_error("インラインコメント投稿", pr_number, failure)
+}
+
 fn fetch_pr_action_meta(
     repo_path: &Path,
     pr_number: u32,
@@ -611,50 +873,77 @@ fn format_gh_action_error(action_label: &str, pr_number: u32, failure: &GhCliFai
     AppError::GitError(msg)
 }
 
+fn run_gh_command_detailed(repo_path: &Path, args: &[&str]) -> Result<String, GhCliFailure> {
+    run_gh_command_with_input(repo_path, args, None)
+}
+
 #[tracing::instrument(
     skip_all,
     fields(
         subcommand = args.first().copied().unwrap_or(""),
+        has_stdin = stdin_data.is_some(),
         success = tracing::field::Empty,
         failure_kind = tracing::field::Empty
     )
 )]
-fn run_gh_command_detailed(repo_path: &Path, args: &[&str]) -> Result<String, GhCliFailure> {
+fn run_gh_command_with_input(
+    repo_path: &Path,
+    args: &[&str],
+    stdin_data: Option<&str>,
+) -> Result<String, GhCliFailure> {
     let span = tracing::Span::current();
-    let output = match Command::new("gh")
-        .args(args)
+    let mut cmd = Command::new("gh");
+    cmd.args(args)
         .current_dir(repo_path)
         .env("GH_PROMPT_DISABLED", "1")
-        .output()
-    {
-        Ok(output) => output,
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            tracing::debug!("gh CLI not found in PATH");
-            span.record("success", false);
-            span.record("failure_kind", "not_found");
-            return Err(GhCliFailure::NotFound);
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut stdin_write_err: Option<std::io::Error> = None;
+    let output = match stdin_data {
+        Some(input) => {
+            cmd.stdin(Stdio::piped());
+            let mut child = match cmd.spawn() {
+                Ok(child) => child,
+                Err(err) => return Err(map_gh_spawn_error(&span, err)),
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                if let Err(err) = stdin.write_all(input.as_bytes()) {
+                    stdin_write_err = Some(err);
+                }
+            }
+            match child.wait_with_output() {
+                Ok(output) => output,
+                Err(err) => return Err(map_gh_spawn_error(&span, err)),
+            }
         }
-        Err(err) => {
-            tracing::warn!(error = %err, "failed to spawn gh CLI");
-            span.record("success", false);
-            span.record("failure_kind", "spawn_failed");
-            return Err(GhCliFailure::CommandFailed {
-                exit_code: None,
-                reason: err.to_string(),
-            });
-        }
+        None => match cmd.stdin(Stdio::null()).output() {
+            Ok(output) => output,
+            Err(err) => return Err(map_gh_spawn_error(&span, err)),
+        },
     };
 
-    if !output.status.success() {
+    if output.status.success() {
+        if let Some(err) = stdin_write_err {
+            tracing::warn!(error = %err, "failed to write gh stdin");
+            span.record("success", false);
+            span.record("failure_kind", "stdin_write_failed");
+            return Err(GhCliFailure::CommandFailed {
+                exit_code: output.status.code(),
+                reason: format!("failed to write gh stdin: {err}"),
+            });
+        }
+    } else {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let err_text = if stderr.trim().is_empty() {
-            stdout.as_ref()
-        } else {
-            stderr.as_ref()
-        };
+        let mut err_text = merge_gh_error_output(stderr.as_ref(), stdout.as_ref());
+        if err_text.is_empty() {
+            if let Some(err) = stdin_write_err {
+                err_text = format!("failed to write gh stdin: {err}");
+            }
+        }
         let err_lower = err_text.to_lowercase();
-        let failure = classify_gh_failure(output.status.code(), err_text, &err_lower);
+        let failure = classify_gh_failure(output.status.code(), &err_text, &err_lower);
         let reason_label = match &failure {
             GhCliFailure::NotAuthenticated => "gh_not_authenticated",
             GhCliFailure::NoRemote => "gh_no_remote",
@@ -687,7 +976,77 @@ fn run_gh_command_detailed(repo_path: &Path, args: &[&str]) -> Result<String, Gh
     }
 }
 
-fn classify_gh_failure(exit_code: Option<i32>, stderr: &str, stderr_lower: &str) -> GhCliFailure {
+fn map_gh_spawn_error(span: &tracing::Span, err: std::io::Error) -> GhCliFailure {
+    if err.kind() == ErrorKind::NotFound {
+        tracing::debug!("gh CLI not found in PATH");
+        span.record("success", false);
+        span.record("failure_kind", "not_found");
+        GhCliFailure::NotFound
+    } else {
+        tracing::warn!(error = %err, "failed to spawn gh CLI");
+        span.record("success", false);
+        span.record("failure_kind", "spawn_failed");
+        GhCliFailure::CommandFailed {
+            exit_code: None,
+            reason: err.to_string(),
+        }
+    }
+}
+
+pub(crate) fn merge_gh_error_output(stderr: &str, stdout: &str) -> String {
+    match (stderr.trim(), stdout.trim()) {
+        ("", "") => String::new(),
+        (err, "") => err.to_string(),
+        ("", out) => out.to_string(),
+        (err, out) => format!("{err}\n{out}"),
+    }
+}
+
+fn extract_github_api_error_detail(text: &str) -> Option<String> {
+    let val = text
+        .find('{')
+        .and_then(|idx| serde_json::from_str::<serde_json::Value>(&text[idx..]).ok())
+        .or_else(|| {
+            text.lines()
+                .map(str::trim)
+                .filter(|line| line.starts_with('{'))
+                .find_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        })?;
+
+    let top_msg = val
+        .get("message")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut details = Vec::new();
+    if let Some(errors) = val.get("errors").and_then(|v| v.as_array()) {
+        for item in errors {
+            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                details.push(s.to_string());
+            } else if let Some(s) = item
+                .get("message")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                details.push(s.to_string());
+            }
+        }
+    }
+
+    if !details.is_empty() {
+        Some(details.join("; "))
+    } else {
+        top_msg.map(str::to_string)
+    }
+}
+
+pub(crate) fn classify_gh_failure(
+    exit_code: Option<i32>,
+    stderr: &str,
+    stderr_lower: &str,
+) -> GhCliFailure {
     if stderr_lower.contains("auth login")
         || stderr_lower.contains("not logged")
         || stderr_lower.contains("gh_token")
@@ -701,23 +1060,35 @@ fn classify_gh_failure(exit_code: Option<i32>, stderr: &str, stderr_lower: &str)
     {
         return GhCliFailure::NoRemote;
     }
-    if stderr_lower.contains("could not resolve to a pullrequest")
-        || stderr_lower.contains("no pull requests found")
-        || stderr_lower.contains("not found")
+
+    let is_validation_422 = stderr_lower.contains("422")
+        || stderr_lower.contains("unprocessable")
+        || stderr_lower.contains("part of the diff")
+        || stderr_lower.contains("could not be resolved");
+    if !is_validation_422
+        && (stderr_lower.contains("could not resolve to a pullrequest")
+            || stderr_lower.contains("no pull requests found")
+            || stderr_lower.contains("not found"))
     {
         return GhCliFailure::PrNotFound;
     }
 
-    let summary = stderr
+    let first_line = stderr
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty())
-        .unwrap_or("unknown gh error")
-        .chars()
-        .take(200)
-        .collect();
+        .unwrap_or("unknown gh error");
+
+    let combined_reason = match extract_github_api_error_detail(stderr) {
+        Some(api_detail) if first_line.starts_with('{') => api_detail,
+        Some(api_detail) if !first_line.contains(&api_detail) => {
+            format!("{first_line}: {api_detail}")
+        }
+        _ => first_line.to_string(),
+    };
+
     GhCliFailure::CommandFailed {
         exit_code,
-        reason: summary,
+        reason: combined_reason.chars().take(300).collect(),
     }
 }
