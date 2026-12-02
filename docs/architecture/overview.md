@@ -25,13 +25,13 @@ gitbrief/
       error.rs                   # AppError
       repo.rs                    # RepoSummary, GraphSnapshot, CommitDetail, RangeDetail 等
       diff.rs                    # DiffRequest, FullFileDiff, ModuleDiffStream 等
-      ai.rs                      # AiProviderKind, EffortLevel, Briefing/Voice 等
+      ai.rs                      # AiProviderKind, EffortLevel, Briefing/SendFix/Voice 等
     features/
       repo_graph/                # Git リポジトリ読み込み・DAG・レーン計算
       diff_engine/               # 全行/単語 Diff・モジュール連続ストリーム・ミニマップ
       ai_providers/              # AiProvider トレイト + agy / claude / codex アダプター
-      briefing/                  # Issue/PR コンテキスト取得とレビュー説明生成
-      voice/                     # VoiceAdapter トレイト + ローカル whisper.cpp 連携
+      briefing/                  # gh Issue/PR 取得・Brief Me・対話・Send Fix
+      voice/                     # VoiceAdapter トレイト + whisper-rs + オンデマンドDL
   src/
     app/                         # テーマトークン・ErrorBoundary・共通レイアウト状態
     generated/bindings.ts        # just gen-types で自動生成 (手編集禁止)
@@ -39,7 +39,7 @@ gitbrief/
       graph/                     # Graph 画面 (縦/横ツリー + 開閉式左サイドバー)
       diff/                      # Diff 画面 (Split/Unified + 開閉式左サイドバー + ミニマップ)
       briefing/                  # AI セレクタ (Provider/Model/Effort) + Brief Me + インラインカード
-      voice/                     # 下端フローティング音声バー
+      voice/                     # 下端フローティング音声バー + 16kHz WAV エンコーダ
 ```
 
 ## AI プロバイダ & 音声認識の設計方針

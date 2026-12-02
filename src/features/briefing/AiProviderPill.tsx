@@ -158,7 +158,7 @@ export function AiProviderPill({
         aria-expanded={open}
         aria-label="AI プロバイダ・モデル・エフォート設定"
         data-testid="ai-provider-pill-trigger"
-        className="flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2.5 text-xs text-[var(--gb-fg)] transition-colors hover:border-[var(--gb-primary)]/70"
+        className="flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2 text-xs text-[var(--gb-fg)] transition-colors hover:border-[var(--gb-primary)]/70 xl:gap-1.5 xl:px-2.5"
       >
         <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--gb-primary)]" />
         <span className="font-medium">{PROVIDER_SHORT_NAMES[provider]}</span>
@@ -167,7 +167,9 @@ export function AiProviderPill({
           title={authMeta.label}
         />
         <span className="text-[var(--gb-border)]">|</span>
-        <span className="max-w-24 truncate text-[var(--gb-fg)]">{activeModelLabel}</span>
+        <span className="max-w-12 truncate text-[var(--gb-fg)] xl:max-w-28">
+          {activeModelLabel}
+        </span>
         <ChevronDown className="h-3 w-3 shrink-0 text-[var(--gb-muted)]" />
         <span className="text-[var(--gb-border)]">|</span>
         <Zap className="h-3.5 w-3.5 shrink-0 text-[var(--gb-amber)]" />

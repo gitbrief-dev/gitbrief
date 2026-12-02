@@ -395,8 +395,8 @@ export function App() {
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-[var(--gb-bg)] text-[var(--gb-fg)]">
       {/* Shared Top Toolbar */}
-      <header className="relative flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[var(--gb-border)] bg-[var(--gb-surface)] px-3">
-        <div className="flex min-w-0 shrink-0 items-center gap-2">
+      <header className="relative flex h-11 shrink-0 items-center justify-between gap-1.5 border-b border-[var(--gb-border)] bg-[var(--gb-surface)] px-2 xl:gap-2 xl:px-3">
+        <div className="flex min-w-0 shrink-0 items-center gap-1.5 xl:gap-2">
           <div className="flex shrink-0 items-center gap-1.5 whitespace-nowrap font-semibold text-sm">
             <GitFork className="h-4 w-4 text-[var(--gb-teal)]" />
             <span>GitBrief</span>
@@ -404,7 +404,7 @@ export function App() {
 
           {repo && (
             <span
-              className="hidden max-w-24 truncate rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2 py-0.5 font-mono text-[11px] text-[var(--gb-muted)] sm:inline-block xl:max-w-36"
+              className="hidden max-w-16 truncate rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--gb-muted)] sm:inline-block xl:max-w-36 xl:px-2"
               title={repo.path}
             >
               {repo.name}
@@ -524,7 +524,7 @@ export function App() {
         </div>
 
         {/* Contextual Center Controls */}
-        <div className="flex shrink-0 items-center gap-2 text-xs">
+        <div className="flex shrink-0 items-center gap-1.5 text-xs xl:gap-2">
           {screen === "graph" ? (
             <div className="flex shrink-0 items-center rounded-md border border-[var(--gb-border)] bg-[var(--gb-elevated)] p-0.5">
               <button
@@ -556,7 +556,7 @@ export function App() {
                 <button
                   type="button"
                   onClick={() => setDiffLayout("split")}
-                  className={`whitespace-nowrap rounded px-2.5 py-0.5 font-medium ${
+                  className={`whitespace-nowrap rounded px-2 py-0.5 font-medium xl:px-2.5 ${
                     diffLayout === "split"
                       ? "bg-[var(--gb-primary)] text-white"
                       : "text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
@@ -567,7 +567,7 @@ export function App() {
                 <button
                   type="button"
                   onClick={() => setDiffLayout("unified")}
-                  className={`whitespace-nowrap rounded px-2.5 py-0.5 font-medium ${
+                  className={`whitespace-nowrap rounded px-2 py-0.5 font-medium xl:px-2.5 ${
                     diffLayout === "unified"
                       ? "bg-[var(--gb-primary)] text-white"
                       : "text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
@@ -576,10 +576,10 @@ export function App() {
                   Unified
                 </button>
               </div>
-              <span className="shrink-0 whitespace-nowrap rounded-full border border-[var(--gb-success)]/40 bg-[var(--gb-success)]/15 px-2 py-0.5 font-medium text-[var(--gb-success)] xl:px-2.5">
+              <span className="shrink-0 whitespace-nowrap rounded-full border border-[var(--gb-success)]/40 bg-[var(--gb-success)]/15 px-2 py-0.5 text-[11px] font-medium text-[var(--gb-success)] xl:px-2.5 xl:text-xs">
                 <span className="hidden xl:inline">FULL MODULE · </span>0 LINES HIDDEN
               </span>
-              <div className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2 py-0.5 font-mono text-[11px] text-[var(--gb-fg)]">
+              <div className="flex shrink-0 items-center gap-0.5 whitespace-nowrap rounded-md border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--gb-fg)] xl:gap-1 xl:px-2">
                 <span>
                   {blockStatus.current} / {blockStatus.total}
                 </span>
@@ -609,7 +609,7 @@ export function App() {
         </div>
 
         {/* Right: AI Subscription Selector & Brief Me */}
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex shrink-0 items-center gap-1.5 xl:gap-2">
           <AiProviderPill
             provider={provider}
             modelId={modelId}
@@ -624,13 +624,15 @@ export function App() {
           <button
             type="button"
             onClick={() => setBriefingOpen((prev) => !prev)}
-            className="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md bg-[var(--gb-primary)] px-2.5 py-1 text-xs font-medium text-white hover:opacity-90"
+            className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md bg-[var(--gb-primary)] px-2 py-1 text-xs font-medium text-white hover:opacity-90 xl:gap-1.5 xl:px-2.5"
             title="Issue/PR と差分からレビュー提出用の説明を生成（Esc で閉じる）"
           >
             <Sparkles className="h-3.5 w-3.5" />
             <span>
               Brief Me
-              {primaryGhNumber !== undefined ? ` (#${primaryGhNumber})` : ""}
+              {primaryGhNumber !== undefined && (
+                <span className="hidden xl:inline"> (#{primaryGhNumber})</span>
+              )}
             </span>
           </button>
         </div>
