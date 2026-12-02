@@ -592,23 +592,19 @@ export function HorizontalGraphView({
                       />
                     )}
 
-                    {/* Top Ref & Range Endpoint Badges (FROM/TO, HEAD, tags, main) */}
-                    {(hasRangeEndpointBadge ||
-                      (showTopRefBadge &&
-                        (node.isHead ||
-                          tags.length > 0 ||
-                          (branches.length > 0 && commit.lane === 0)))) && (
+                    {/* Range Endpoint Badge (FROM / TO) below commit circle to avoid overlapping top ref pills */}
+                    {hasRangeEndpointBadge && (
                       <div
-                        style={{ left: node.x, top: node.y - 34 }}
-                        className={`pointer-events-none absolute flex -translate-x-1/2 items-center gap-1 ${badgeZClass}`}
+                        style={{ left: node.x, top: node.y + 13 }}
+                        className="pointer-events-none absolute z-20 flex -translate-x-1/2 items-center gap-1"
                       >
                         {(isBase || isAnchor) && (
                           <span
                             data-testid="graph-range-badge-from"
                             className={`shrink-0 rounded border px-1.5 py-0.5 font-mono text-[9.5px] font-bold tracking-wider shadow ${
                               isReleaseRange
-                                ? "border-[var(--gb-amber)]/70 bg-[var(--gb-amber)]/25 text-[#fde68a]"
-                                : "border-[var(--gb-teal)]/70 bg-[var(--gb-teal)]/25 text-[#99f6e4]"
+                                ? "border-[var(--gb-amber)]/75 bg-[var(--gb-surface)]/95 text-[#fde68a]"
+                                : "border-[var(--gb-teal)]/75 bg-[var(--gb-surface)]/95 text-[#99f6e4]"
                             }`}
                           >
                             FROM
@@ -619,20 +615,31 @@ export function HorizontalGraphView({
                             data-testid="graph-range-badge-to"
                             className={`shrink-0 rounded border px-1.5 py-0.5 font-mono text-[9.5px] font-bold tracking-wider shadow ${
                               isReleaseRange
-                                ? "border-[var(--gb-amber)]/80 bg-[var(--gb-amber)]/30 text-[#fef3c7]"
-                                : "border-[var(--gb-primary)]/80 bg-[var(--gb-primary)]/30 text-white"
+                                ? "border-[var(--gb-amber)]/80 bg-[var(--gb-surface)]/95 text-[#fef3c7]"
+                                : "border-[var(--gb-primary)]/80 bg-[var(--gb-surface)]/95 text-white"
                             }`}
                           >
                             TO
                           </span>
                         )}
-                        {showTopRefBadge && node.isHead && (
-                          <span className="shrink-0 rounded border border-[var(--gb-teal)]/50 bg-[var(--gb-elevated)] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[#e6edf3] shadow">
-                            HEAD
-                          </span>
-                        )}
-                        {showTopRefBadge &&
-                          branches
+                      </div>
+                    )}
+
+                    {/* Top Ref Badges (HEAD, tags, main) */}
+                    {showTopRefBadge &&
+                      (node.isHead ||
+                        tags.length > 0 ||
+                        (branches.length > 0 && commit.lane === 0)) && (
+                        <div
+                          style={{ left: node.x, top: node.y - 34 }}
+                          className={`pointer-events-none absolute flex -translate-x-1/2 items-center gap-1 ${badgeZClass}`}
+                        >
+                          {node.isHead && (
+                            <span className="shrink-0 rounded border border-[var(--gb-teal)]/50 bg-[var(--gb-elevated)] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[#e6edf3] shadow">
+                              HEAD
+                            </span>
+                          )}
+                          {branches
                             .filter(() => commit.lane === 0)
                             .slice(0, 1)
                             .map((b) => (
@@ -644,19 +651,19 @@ export function HorizontalGraphView({
                                 {b.short_name}
                               </span>
                             ))}
-                        {showTopRefBadge &&
-                          tags.slice(0, 1).map((tagRef) => (
-                            <span
-                              key={tagRef.name}
-                              title={tagRef.short_name}
-                              className="inline-flex max-w-[145px] shrink-0 items-center gap-1 overflow-hidden rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2 py-0.5 font-mono text-[10.5px] font-medium text-[var(--gb-fg)] shadow"
-                            >
-                              <Tag className="h-2.5 w-2.5 shrink-0 text-[var(--gb-amber)]" />
-                              <span className="truncate">{tagRef.short_name}</span>
-                            </span>
-                          ))}
-                      </div>
-                    )}
+                          {showTopRefBadge &&
+                            tags.slice(0, 1).map((tagRef) => (
+                              <span
+                                key={tagRef.name}
+                                title={tagRef.short_name}
+                                className="inline-flex max-w-[145px] shrink-0 items-center gap-1 overflow-hidden rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2 py-0.5 font-mono text-[10.5px] font-medium text-[var(--gb-fg)] shadow"
+                              >
+                                <Tag className="h-2.5 w-2.5 shrink-0 text-[var(--gb-amber)]" />
+                                <span className="truncate">{tagRef.short_name}</span>
+                              </span>
+                            ))}
+                        </div>
+                      )}
 
                     {/* Inline commit pill next to branch tip or HEAD */}
                     {node.isHead && (
