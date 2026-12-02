@@ -9,8 +9,9 @@ import {
   Send,
   Sparkles,
   Wrench,
+  X,
 } from "lucide-react";
-import { Fragment, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import {
   type AiProviderKind,
   type CodeAnchor,
@@ -29,6 +30,7 @@ import {
   formatCodeAnchorLines,
   getAlternativeProviders,
   type InlineReviewMessage,
+  isOverlayDismissKey,
   isTauriRuntime,
   PROVIDER_SHORT_NAMES,
 } from "./briefingModel";
@@ -47,8 +49,12 @@ export interface InlineReviewCardProps {
   target?: DiffTarget;
   fixInstruction?: string;
   collapsed?: boolean;
+  initialDraft?: string;
+  autoFocusInput?: boolean;
   onCollapse?: () => void;
   onExpand?: () => void;
+  onClose?: () => void;
+  onDraftChange?: (draft: string, hasContent: boolean) => void;
   onChangeProvider?: (provider: AiProviderKind) => void;
   onAppendMessage?: (message: InlineReviewMessage, nextSessionId?: string | null) => void;
   onFixApplied?: (result: SendFixResult) => void;
@@ -74,21 +80,28 @@ export function InlineReviewCard({
   target = DEFAULT_TARGET,
   fixInstruction,
   collapsed = false,
+  initialDraft = "",
+  autoFocusInput = false,
   onCollapse,
   onExpand,
+  onClose,
+  onDraftChange,
   onChangeProvider,
   onAppendMessage,
   onFixApplied,
   onAskQuestion,
   onSendFix,
 }: InlineReviewCardProps) {
-  const [followUpInput, setFollowUpInput] = useState("");
+  const [followUpInput, setFollowUpInput] = useState(initialDraft);
   const [asking, setAsking] = useState(false);
   const [sendingFix, setSendingFix] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [fixResult, setFixResult] = useState<SendFixResult | null>(null);
   const [localMessages, setLocalMessages] = useState<InlineReviewMessage[]>([]);
   const [localSessionId, setLocalSessionId] = useState<string | null>(sessionId);
+  const [localDismissed, setLocalDismissed] = useState(false);
+  const cardRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
 
   const effectiveModelId = modelId?.trim() || "default";
   const effectiveSessionId = sessionId ?? localSessionId;
@@ -96,6 +109,57 @@ export function InlineReviewCard({
   const lineRange = formatCodeAnchorLines(anchor);
   const providerShort = PROVIDER_SHORT_NAMES[provider];
   const alternativeProviders = getAlternativeProviders(provider);
+
+  const updateDraft = useCallback(
+    (nextDraft: string) => {
+      setFollowUpInput(nextDraft);
+      onDraftChange?.(nextDraft, nextDraft.trim().length > 0);
+    },
+    [onDraftChange],
+  );
+
+  const handleClose = useCallback(() => {
+    if (onClose) {
+      onClose();
+    } else {
+      setLocalDismissed(true);
+    }
+  }, [onClose]);
+
+  useEffect(() => {
+    if (autoFocusInput && !collapsed && !localDismissed) {
+      inputRef.current?.focus();
+    }
+  }, [autoFocusInput, collapsed, localDismissed]);
+
+  // Dismiss expanded inline card (or focused collapsed card) via Esc,
+  // unless a modal dialog is open above it.
+  useEffect(() => {
+    if (localDismissed || typeof window === "undefined") return;
+    const handleWindowKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || !isOverlayDismissKey(e.key)) return;
+      if (
+        typeof document !== "undefined" &&
+        document.querySelector('[role="dialog"][aria-modal="true"]')
+      ) {
+        return;
+      }
+      if (collapsed) {
+        const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+        if (!activeEl || !cardRef.current?.contains(activeEl)) {
+          return;
+        }
+      }
+      e.preventDefault();
+      handleClose();
+    };
+    window.addEventListener("keydown", handleWindowKeyDown);
+    return () => window.removeEventListener("keydown", handleWindowKeyDown);
+  }, [collapsed, localDismissed, handleClose]);
+
+  if (localDismissed && !onClose) {
+    return null;
+  }
 
   function pushMessage(message: InlineReviewMessage, nextSessionId?: string | null) {
     if (nextSessionId !== undefined) {
@@ -156,7 +220,7 @@ export function InlineReviewCard({
         },
         reply.session_id ?? effectiveSessionId,
       );
-      setFollowUpInput("");
+      updateDraft("");
     } catch (err) {
       setError(formatBriefingError(err));
     } finally {
@@ -211,6 +275,7 @@ export function InlineReviewCard({
   if (collapsed) {
     return (
       <div
+        ref={cardRef}
         data-testid="inline-review-card-collapsed"
         className="mx-3 my-1.5 flex items-center justify-between gap-3 rounded-lg border border-[var(--gb-primary)]/50 bg-[var(--gb-surface)]/95 px-3 py-1.5 text-xs shadow-sm"
       >
@@ -223,21 +288,34 @@ export function InlineReviewCard({
             ({displayedMessages.length} messages)
           </span>
         </div>
-        <button
-          type="button"
-          onClick={onExpand}
-          data-testid="inline-review-expand-btn"
-          className="inline-flex shrink-0 items-center gap-1 rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2 py-0.5 text-[11px] text-[var(--gb-fg)] hover:border-[var(--gb-primary)]"
-        >
-          <ChevronDown className="h-3 w-3" />
-          <span>Expand</span>
-        </button>
+        <div className="flex shrink-0 items-center gap-1.5">
+          <button
+            type="button"
+            onClick={onExpand}
+            data-testid="inline-review-expand-btn"
+            className="inline-flex shrink-0 items-center gap-1 rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2 py-0.5 text-[11px] text-[var(--gb-fg)] hover:border-[var(--gb-primary)]"
+          >
+            <ChevronDown className="h-3 w-3" />
+            <span>Expand</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleClose}
+            aria-label="インラインコメントを閉じる"
+            data-testid="inline-review-close-btn"
+            title="閉じる (Esc)"
+            className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] text-[var(--gb-muted)] transition-colors hover:border-[var(--gb-error)]/60 hover:text-[var(--gb-fg)]"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
       </div>
     );
   }
 
   return (
     <div
+      ref={cardRef}
       data-testid="inline-review-card"
       className="mx-3 my-2 rounded-xl border border-[var(--gb-primary)]/75 bg-[var(--gb-surface)] px-4 py-3 text-xs shadow-lg"
     >
@@ -250,15 +328,27 @@ export function InlineReviewCard({
           </span>
         </div>
 
-        <span
-          data-testid="inline-review-provider-pill"
-          className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--gb-primary)]/35 bg-[var(--gb-primary)]/15 px-2.5 py-0.5 font-mono text-[11px] text-blue-200"
-        >
-          <Sparkles className="h-3 w-3 text-[var(--gb-primary)]" />
-          <span>
-            {providerShort} {effectiveModelId} · {EFFORT_SHORT_LABELS[effort]}
+        <div className="flex shrink-0 items-center gap-1.5">
+          <span
+            data-testid="inline-review-provider-pill"
+            className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--gb-primary)]/35 bg-[var(--gb-primary)]/15 px-2.5 py-0.5 font-mono text-[11px] text-blue-200"
+          >
+            <Sparkles className="h-3 w-3 text-[var(--gb-primary)]" />
+            <span>
+              {providerShort} {effectiveModelId} · {EFFORT_SHORT_LABELS[effort]}
+            </span>
           </span>
-        </span>
+          <button
+            type="button"
+            onClick={handleClose}
+            aria-label="インラインコメントを閉じる"
+            data-testid="inline-review-close-btn"
+            title="閉じる (Esc)"
+            className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] text-[var(--gb-muted)] transition-colors hover:border-[var(--gb-error)]/60 hover:text-[var(--gb-fg)]"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
       </div>
 
       {/* Conversation Thread History */}
@@ -388,9 +478,17 @@ export function InlineReviewCard({
         }}
       >
         <input
+          ref={inputRef}
           type="text"
           value={followUpInput}
-          onChange={(e) => setFollowUpInput(e.target.value)}
+          onChange={(e) => updateDraft(e.target.value)}
+          onKeyDown={(e) => {
+            if (isOverlayDismissKey(e.key)) {
+              e.preventDefault();
+              e.stopPropagation();
+              handleClose();
+            }
+          }}
           placeholder="追加の質問や修正指示を入力..."
           aria-label="追加の質問を入力"
           className="min-w-0 flex-1 rounded-md border border-[var(--gb-border)] bg-[var(--gb-bg)] px-2.5 py-1 text-xs text-[var(--gb-fg)] placeholder:text-[var(--gb-muted)] outline-none focus:border-[var(--gb-primary)]"

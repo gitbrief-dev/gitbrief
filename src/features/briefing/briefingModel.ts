@@ -1,19 +1,34 @@
 import {
   type AiProviderKind,
+  type BriefingGenerationMode,
   type BriefingHighlight_Serialize,
   type BriefingRequest,
+  type BriefingScopeOptions,
+  type ClosePrRequest,
   type CodeAnchor,
   commands,
   type DiffTarget,
   type EffortLevel,
+  type FileStepPriority,
+  type FileWalkthroughBriefing,
+  type FileWalkthroughContextSummary,
+  type FileWalkthroughRequest,
   type GhContextItem,
+  type MergePrMethod,
+  type MergePrRequest,
   type ModelOption,
+  type PrActionResult,
+  type PrOverviewBriefing,
+  type PrOverviewRequest,
   type ProviderAuthStatus,
   type ProviderStatus,
+  type PrReviewVerdict,
+  type RecommendedFileStep,
   type ReviewBriefing,
   type ReviewBriefing_Serialize,
   type SendFixRequest,
   type SendFixResult,
+  type SubmitPrReviewRequest,
   type VoiceReviewReply,
   type VoiceReviewRequest,
 } from "../../generated/bindings";
@@ -370,4 +385,525 @@ export async function invokeAskReviewQuestion(
 
 export async function invokeSendFixToAgent(request: SendFixRequest): Promise<SendFixResult> {
   return commands.sendFixToAgent(request);
+}
+
+export const DEFAULT_BRIEFING_SCOPE: BriefingScopeOptions = {
+  include_pr_overview: true,
+  include_file_guide: true,
+  include_hunk_walkthrough: true,
+};
+
+export const DEFAULT_BRIEFING_MODE: BriefingGenerationMode = "on_demand";
+
+export interface FileStepPriorityMeta {
+  label: string;
+  badgeClass: string;
+}
+
+export const FILE_STEP_PRIORITY_META: Record<FileStepPriority, FileStepPriorityMeta> = {
+  must_review: {
+    label: "要確認",
+    badgeClass: "border-emerald-500/45 bg-emerald-500/15 text-emerald-300",
+  },
+  related: {
+    label: "関連",
+    badgeClass: "border-sky-500/45 bg-sky-500/15 text-sky-300",
+  },
+  skip_recommended: {
+    label: "定型・スキップ推奨",
+    badgeClass: "border-[var(--gb-border)] bg-[var(--gb-elevated)] text-[var(--gb-muted)]",
+  },
+};
+
+export const PR_REVIEW_VERDICT_LABELS: Record<PrReviewVerdict, string> = {
+  approve: "Approve",
+  request_changes: "Request Changes",
+  comment: "Comment",
+};
+
+export const MERGE_PR_METHOD_LABELS: Record<MergePrMethod, string> = {
+  merge: "Merge commit",
+  squash: "Squash",
+  rebase: "Rebase",
+};
+
+export type SelectedGhKey = "none" | `${"pull_request" | "issue"}:${number}`;
+
+export function ghItemToKey(item: GhContextItem): SelectedGhKey {
+  return `${item.kind}:${item.number}`;
+}
+
+export function findGhItemByKey(
+  items: readonly GhContextItem[],
+  key: string,
+): GhContextItem | null {
+  if (key === "none") return null;
+  return items.find((item) => ghItemToKey(item) === key) ?? null;
+}
+
+export function hasAnyBriefingScope(scope: BriefingScopeOptions): boolean {
+  return scope.include_pr_overview || scope.include_file_guide || scope.include_hunk_walkthrough;
+}
+
+export function canDiscardEmptyInlineDraft(
+  messages: readonly InlineReviewMessage[],
+  draft: string,
+): boolean {
+  return messages.length === 0 && draft.trim().length === 0;
+}
+
+export function formatShortStepFileName(filePath: string): string {
+  const parts = filePath.split("/").filter(Boolean);
+  if (parts.length <= 2) return filePath;
+  return `${parts[parts.length - 2]}/${parts[parts.length - 1]}`;
+}
+
+export interface WalkthroughFileEntry {
+  step: RecommendedFileStep;
+  skipped: boolean;
+  reviewed: boolean;
+  loading: boolean;
+  error: string | null;
+  walkthrough: FileWalkthroughBriefing | null;
+}
+
+export type ActiveTourStep =
+  | { kind: "overview" }
+  | { kind: "file"; filePath: string; activeHunkIndex: number };
+
+export interface BriefingTourState {
+  isOpen: boolean;
+  scope: BriefingScopeOptions;
+  mode: BriefingGenerationMode;
+  selectedGhItem: GhContextItem | null;
+  overview: PrOverviewBriefing | null;
+  overviewLoading: boolean;
+  overviewError: string | null;
+  overviewReviewed: boolean;
+  activeStep: ActiveTourStep;
+  filesByPath: Record<string, WalkthroughFileEntry>;
+  fileOrderPaths: string[];
+}
+
+export interface TourTrailStep {
+  id: string;
+  kind: "overview" | "file";
+  stepNumber: number;
+  title: string;
+  filePath?: string;
+  isCurrent: boolean;
+  reviewed: boolean;
+  skipped: boolean;
+  generated: boolean;
+  activeHunkIndex?: number;
+  totalHunks?: number;
+}
+
+export interface ModuleSidebarStepMeta {
+  stepIndex: number;
+  skipped: boolean;
+  reviewed: boolean;
+  priority: FileStepPriority;
+}
+
+export interface ActiveReviewThreadSummary {
+  anchor: CodeAnchor;
+  question: string;
+  answer?: string;
+}
+
+export function createInitialTourState(params: {
+  overview: PrOverviewBriefing;
+  scope?: BriefingScopeOptions;
+  mode?: BriefingGenerationMode;
+  selectedGhItem?: GhContextItem | null;
+  isOpen?: boolean;
+}): BriefingTourState {
+  const scope = params.scope ?? DEFAULT_BRIEFING_SCOPE;
+  const mode = params.mode ?? DEFAULT_BRIEFING_MODE;
+  const filesByPath: Record<string, WalkthroughFileEntry> = {};
+  const fileOrderPaths: string[] = [];
+
+  for (const step of params.overview.file_order) {
+    if (!filesByPath[step.file_path]) {
+      fileOrderPaths.push(step.file_path);
+    }
+    filesByPath[step.file_path] = {
+      step,
+      skipped: step.default_skip,
+      reviewed: false,
+      loading: false,
+      error: null,
+      walkthrough: null,
+    };
+  }
+
+  const firstActive =
+    fileOrderPaths.find((path) => !filesByPath[path]?.skipped) ?? fileOrderPaths[0] ?? null;
+
+  const activeStep: ActiveTourStep =
+    scope.include_pr_overview || !firstActive
+      ? { kind: "overview" }
+      : { kind: "file", filePath: firstActive, activeHunkIndex: 1 };
+
+  return {
+    isOpen: params.isOpen ?? true,
+    scope,
+    mode,
+    selectedGhItem: params.selectedGhItem ?? null,
+    overview: params.overview,
+    overviewLoading: false,
+    overviewError: null,
+    overviewReviewed: false,
+    activeStep,
+    filesByPath,
+    fileOrderPaths,
+  };
+}
+
+export function findFirstActiveFilePath(state: BriefingTourState): string | null {
+  return (
+    state.fileOrderPaths.find((path) => {
+      const entry = state.filesByPath[path];
+      return entry && !entry.skipped;
+    }) ?? null
+  );
+}
+
+export function buildTourTrailSteps(state: BriefingTourState): TourTrailStep[] {
+  const steps: TourTrailStep[] = [];
+  let nextStepNumber = 1;
+
+  if (state.scope.include_pr_overview) {
+    steps.push({
+      id: "overview",
+      kind: "overview",
+      stepNumber: nextStepNumber,
+      title: "PR全体",
+      isCurrent: state.activeStep.kind === "overview",
+      reviewed: state.overviewReviewed,
+      skipped: false,
+      generated: Boolean(state.overview),
+    });
+    nextStepNumber += 1;
+  }
+
+  for (const filePath of state.fileOrderPaths) {
+    const entry = state.filesByPath[filePath];
+    if (!entry) continue;
+    const isCurrent = state.activeStep.kind === "file" && state.activeStep.filePath === filePath;
+    const totalHunks = entry.walkthrough?.hunks.length ?? 0;
+    steps.push({
+      id: filePath,
+      kind: "file",
+      stepNumber: nextStepNumber,
+      title: formatShortStepFileName(filePath),
+      filePath,
+      isCurrent,
+      reviewed: entry.reviewed,
+      skipped: entry.skipped,
+      generated: Boolean(entry.walkthrough),
+      activeHunkIndex:
+        isCurrent && state.activeStep.kind === "file"
+          ? state.activeStep.activeHunkIndex
+          : undefined,
+      totalHunks: totalHunks > 0 ? totalHunks : undefined,
+    });
+    nextStepNumber += 1;
+  }
+
+  return steps;
+}
+
+export function toggleTourFileSkip(state: BriefingTourState, filePath: string): BriefingTourState {
+  const existing = state.filesByPath[filePath];
+  if (!existing) return state;
+  return {
+    ...state,
+    filesByPath: {
+      ...state.filesByPath,
+      [filePath]: {
+        ...existing,
+        skipped: !existing.skipped,
+      },
+    },
+  };
+}
+
+export function selectTourStep(
+  state: BriefingTourState,
+  target: { kind: "overview" } | { kind: "file"; filePath: string; hunkIndex?: number },
+): BriefingTourState {
+  if (target.kind === "overview") {
+    if (!state.scope.include_pr_overview) return state;
+    return {
+      ...state,
+      activeStep: { kind: "overview" },
+    };
+  }
+
+  const entry = state.filesByPath[target.filePath];
+  if (!entry) return state;
+  const firstHunkIndex = entry.walkthrough?.hunks[0]?.index ?? 1;
+  return {
+    ...state,
+    activeStep: {
+      kind: "file",
+      filePath: target.filePath,
+      activeHunkIndex: target.hunkIndex ?? firstHunkIndex,
+    },
+  };
+}
+
+export function markCurrentTourStepReviewed(state: BriefingTourState): BriefingTourState {
+  if (state.activeStep.kind === "overview") {
+    return {
+      ...state,
+      overviewReviewed: true,
+    };
+  }
+  const { filePath } = state.activeStep;
+  const entry = state.filesByPath[filePath];
+  if (!entry) return state;
+  return {
+    ...state,
+    filesByPath: {
+      ...state.filesByPath,
+      [filePath]: {
+        ...entry,
+        reviewed: true,
+      },
+    },
+  };
+}
+
+function findAdjacentActiveFilePath(
+  state: BriefingTourState,
+  currentFilePath: string,
+  direction: "prev" | "next",
+): string | null {
+  const currentIdx = state.fileOrderPaths.indexOf(currentFilePath);
+  if (currentIdx === -1) return null;
+  const delta = direction === "next" ? 1 : -1;
+  for (let i = currentIdx + delta; i >= 0 && i < state.fileOrderPaths.length; i += delta) {
+    const candidatePath = state.fileOrderPaths[i];
+    const entry = state.filesByPath[candidatePath];
+    if (entry && !entry.skipped) {
+      return candidatePath;
+    }
+  }
+  return null;
+}
+
+export function navigateTourStep(
+  state: BriefingTourState,
+  direction: "prev" | "next",
+): BriefingTourState {
+  if (state.activeStep.kind === "overview") {
+    if (direction === "prev") return state;
+    const firstFile = findFirstActiveFilePath(state);
+    if (!firstFile) return state;
+    return selectTourStep(state, { kind: "file", filePath: firstFile });
+  }
+
+  const adjacentFile = findAdjacentActiveFilePath(state, state.activeStep.filePath, direction);
+  if (adjacentFile) {
+    return selectTourStep(state, { kind: "file", filePath: adjacentFile });
+  }
+  if (direction === "prev" && state.scope.include_pr_overview) {
+    return selectTourStep(state, { kind: "overview" });
+  }
+  return state;
+}
+
+export function skipCurrentTourFileAndAdvance(state: BriefingTourState): BriefingTourState {
+  if (state.activeStep.kind !== "file") return state;
+  const currentPath = state.activeStep.filePath;
+  const entry = state.filesByPath[currentPath];
+  if (!entry) return state;
+
+  const updated: BriefingTourState = {
+    ...state,
+    filesByPath: {
+      ...state.filesByPath,
+      [currentPath]: {
+        ...entry,
+        skipped: true,
+      },
+    },
+  };
+  const nextFile = findAdjacentActiveFilePath(updated, currentPath, "next");
+  return nextFile ? selectTourStep(updated, { kind: "file", filePath: nextFile }) : updated;
+}
+
+export function confirmCurrentHunkAndAdvance(state: BriefingTourState): BriefingTourState {
+  if (state.activeStep.kind !== "file") {
+    const reviewed = markCurrentTourStepReviewed(state);
+    return navigateTourStep(reviewed, "next");
+  }
+
+  const { filePath, activeHunkIndex } = state.activeStep;
+  const entry = state.filesByPath[filePath];
+  const hunks = entry?.walkthrough?.hunks ?? [];
+  if (hunks.length > 0) {
+    const pos = hunks.findIndex((h) => h.index === activeHunkIndex);
+    if (pos >= 0 && pos + 1 < hunks.length) {
+      return {
+        ...state,
+        activeStep: {
+          kind: "file",
+          filePath,
+          activeHunkIndex: hunks[pos + 1].index,
+        },
+      };
+    }
+  }
+
+  const reviewed = markCurrentTourStepReviewed(state);
+  return navigateTourStep(reviewed, "next");
+}
+
+export function setFileWalkthroughLoading(
+  state: BriefingTourState,
+  filePath: string,
+  loading: boolean,
+  error: string | null = null,
+): BriefingTourState {
+  const entry = state.filesByPath[filePath];
+  if (!entry) return state;
+  return {
+    ...state,
+    filesByPath: {
+      ...state.filesByPath,
+      [filePath]: {
+        ...entry,
+        loading,
+        error,
+      },
+    },
+  };
+}
+
+export function applyFileWalkthroughResult(
+  state: BriefingTourState,
+  filePath: string,
+  walkthrough: FileWalkthroughBriefing,
+): BriefingTourState {
+  const entry = state.filesByPath[filePath];
+  if (!entry) return state;
+  const firstHunkIndex = walkthrough.hunks[0]?.index ?? 1;
+  const nextActiveStep =
+    state.activeStep.kind === "file" && state.activeStep.filePath === filePath
+      ? { kind: "file" as const, filePath, activeHunkIndex: firstHunkIndex }
+      : state.activeStep;
+
+  return {
+    ...state,
+    activeStep: nextActiveStep,
+    filesByPath: {
+      ...state.filesByPath,
+      [filePath]: {
+        ...entry,
+        loading: false,
+        error: null,
+        walkthrough,
+      },
+    },
+  };
+}
+
+export function buildPrGoalContext(overview: PrOverviewBriefing | null): string {
+  if (!overview) return "";
+  return [overview.title, overview.who_and_problem, overview.overall_approach]
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .join("\n");
+}
+
+export function buildReviewedContexts(
+  state: BriefingTourState,
+  excludeFilePath?: string,
+): FileWalkthroughContextSummary[] {
+  const summaries: FileWalkthroughContextSummary[] = [];
+  for (const filePath of state.fileOrderPaths) {
+    if (excludeFilePath && filePath === excludeFilePath) continue;
+    const entry = state.filesByPath[filePath];
+    const takeaway = entry?.walkthrough?.context_takeaway.trim();
+    if (takeaway) {
+      summaries.push({ file_path: filePath, summary: takeaway });
+    }
+  }
+  return summaries;
+}
+
+export function buildTourStepsByPath(
+  state: BriefingTourState,
+): Record<string, ModuleSidebarStepMeta> {
+  const map: Record<string, ModuleSidebarStepMeta> = {};
+  for (const filePath of state.fileOrderPaths) {
+    const entry = state.filesByPath[filePath];
+    if (!entry) continue;
+    map[filePath] = {
+      stepIndex: entry.step.step_index,
+      skipped: entry.skipped,
+      reviewed: entry.reviewed,
+      priority: entry.step.priority,
+    };
+  }
+  return map;
+}
+
+export function formatReviewThreadQuote(thread: ActiveReviewThreadSummary): string {
+  const chip = formatCodeAnchorChip(thread.anchor);
+  const lines = [`> **${chip}**`, `> Q: ${thread.question.trim()}`];
+  if (thread.answer?.trim()) {
+    lines.push(`> A: ${thread.answer.trim()}`);
+  }
+  return lines.join("\n");
+}
+
+export function buildLgtmReviewRequest(repoPath: string, prNumber: number): SubmitPrReviewRequest {
+  return {
+    repo_path: repoPath,
+    pr_number: prNumber,
+    verdict: "approve",
+    body: "LGTM",
+  };
+}
+
+export function isPrClosedOrMergedResult(result: PrActionResult | null | undefined): boolean {
+  if (!result) return false;
+  const normalized = result.action.trim().toLowerCase();
+  return (
+    normalized === "merge" ||
+    normalized === "merged" ||
+    normalized === "close" ||
+    normalized === "closed"
+  );
+}
+
+export async function invokeGeneratePrOverview(
+  request: PrOverviewRequest,
+): Promise<PrOverviewBriefing> {
+  return commands.generatePrOverview(request);
+}
+
+export async function invokeGenerateFileWalkthrough(
+  request: FileWalkthroughRequest,
+): Promise<FileWalkthroughBriefing> {
+  return commands.generateFileWalkthrough(request);
+}
+
+export async function invokeSubmitPrReview(
+  request: SubmitPrReviewRequest,
+): Promise<PrActionResult> {
+  return commands.submitPrReview(request);
+}
+
+export async function invokeMergePullRequest(request: MergePrRequest): Promise<PrActionResult> {
+  return commands.mergePullRequest(request);
+}
+
+export async function invokeClosePullRequest(request: ClosePrRequest): Promise<PrActionResult> {
+  return commands.closePullRequest(request);
 }
