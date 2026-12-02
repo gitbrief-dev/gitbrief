@@ -102,6 +102,12 @@ export interface DiffScreenProps {
   onDiscardFile?: (path: string) => void | Promise<void>;
   onCommit?: (message: string, amend: boolean) => void | Promise<void>;
   onStashSave?: (message: string | null, includeUntracked: boolean) => void | Promise<void>;
+  agentBotConfigured?: boolean;
+  botActorLogin?: string | null;
+  botActionBusy?: boolean;
+  onPushAsBot?: () => void | Promise<void>;
+  onOpenCreateBotPr?: () => void;
+  onOpenAgentBotSetup?: () => void;
   tourStepsByPath?: Record<string, ModuleTourStepMeta>;
   controlledSelection?: ModuleSelection;
   onSelectionChange?: (next: ModuleSelection) => void;
@@ -184,6 +190,12 @@ export function DiffScreen({
   onDiscardFile,
   onCommit,
   onStashSave,
+  agentBotConfigured,
+  botActorLogin,
+  botActionBusy,
+  onPushAsBot,
+  onOpenCreateBotPr,
+  onOpenAgentBotSetup,
   tourStepsByPath,
   controlledSelection,
   onSelectionChange,
@@ -1264,6 +1276,12 @@ export function DiffScreen({
             onDiscardFile={onDiscardFile}
             onCommit={onCommit}
             onStashSave={onStashSave}
+            agentBotConfigured={agentBotConfigured}
+            botActorLogin={botActorLogin}
+            botActionBusy={botActionBusy}
+            onPushAsBot={onPushAsBot}
+            onOpenCreateBotPr={onOpenCreateBotPr}
+            onOpenAgentBotSetup={onOpenAgentBotSetup}
           />
         </aside>
       )}

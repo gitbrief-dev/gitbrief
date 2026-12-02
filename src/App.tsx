@@ -3,6 +3,7 @@ import {
   ArrowDown,
   ArrowLeft,
   ArrowUp,
+  Bot,
   FolderOpen,
   GitPullRequest,
   Home,
@@ -18,6 +19,9 @@ import {
   toggleOrFocusInlineThread,
   updateInlineThreadDraft,
 } from "./app/inlineThreadPolicy";
+import { AgentBotSetupModal } from "./features/agent_auth/AgentBotSetupModal";
+import { resolveBotActorLogin } from "./features/agent_auth/agentAuthModel";
+import { CreateBotPrModal } from "./features/agent_auth/CreateBotPrModal";
 import { AiProviderPill } from "./features/briefing/AiProviderPill";
 import { BriefMePopover } from "./features/briefing/BriefMePopover";
 import {
@@ -78,6 +82,7 @@ import { hasGithubRemote, loadRecentRepos, recordRecentRepo } from "./features/g
 import type { GraphBriefingContext, PrIssueItem, RecentRepoEntry } from "./features/graph/types";
 import { VoiceDock } from "./features/voice/VoiceDock";
 import {
+  type AgentBotStatus,
   type AiProviderKind,
   type BriefingGenerationMode,
   type BriefingGranularity,
@@ -85,6 +90,7 @@ import {
   type BriefingScopeOptions,
   type CloneRequest_Deserialize,
   type CodeAnchor,
+  type CreateBotPullRequestResult,
   commands,
   type DiffTarget,
   type EffortLevel,
@@ -181,6 +187,10 @@ export function App() {
   const [diffOnlyFilePaths, setDiffOnlyFilePaths] = useState<ReadonlySet<string>>(() => new Set());
   const [prCompletionOpen, setPrCompletionOpen] = useState(false);
   const [prCompletionTargetPr, setPrCompletionTargetPr] = useState<GhContextItem | null>(null);
+  const [agentBotStatus, setAgentBotStatus] = useState<AgentBotStatus | null>(null);
+  const [agentBotModalOpen, setAgentBotModalOpen] = useState(false);
+  const [createBotPrModalOpen, setCreateBotPrModalOpen] = useState(false);
+  const [botSyncBusy, setBotSyncBusy] = useState(false);
 
   const [selectedAnchor, setSelectedAnchor] = useState<CodeAnchor | null>(null);
   const [selectedSide, setSelectedSide] = useState<DiffSelectionSide>("right");
@@ -224,6 +234,49 @@ export function App() {
   useEffect(() => {
     void refreshProviders();
   }, [refreshProviders]);
+
+  const refreshAgentBotStatus = useCallback(async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      const nextStatus = await commands.getAgentBotStatus();
+      setAgentBotStatus(nextStatus);
+    } catch {
+      // Non-fatal on initial startup before Agent Bot is configured.
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshAgentBotStatus();
+  }, [refreshAgentBotStatus]);
+
+  const agentBotConfigured = Boolean(agentBotStatus?.configured);
+  const botActorLogin = resolveBotActorLogin(agentBotStatus);
+
+  const headBranchCandidates = useMemo(() => {
+    const candidates = new Set<string>();
+    const wtHead = workingTreeStatus?.head_branch?.trim();
+    if (wtHead) candidates.add(wtHead);
+    const repoHead = repo?.head_branch?.trim();
+    if (repoHead) candidates.add(repoHead);
+    for (const wt of worktrees ?? []) {
+      const branch = wt.branch?.trim();
+      if (branch) candidates.add(branch);
+    }
+    for (const item of ghItems) {
+      const headRef = item.head_ref?.trim();
+      if (headRef) candidates.add(headRef);
+    }
+    return Array.from(candidates);
+  }, [workingTreeStatus?.head_branch, repo?.head_branch, worktrees, ghItems]);
+
+  const baseBranchCandidates = useMemo(() => {
+    const candidates = new Set<string>(["main", "develop", "master"]);
+    for (const item of ghItems) {
+      const baseRef = item.base_ref?.trim();
+      if (baseRef) candidates.add(baseRef);
+    }
+    return Array.from(candidates);
+  }, [ghItems]);
 
   const handleChangeProvider = useCallback(
     (nextProvider: AiProviderKind) => {
@@ -1126,6 +1179,83 @@ export function App() {
     [selectedGhItem, ghItems, repo],
   );
 
+  const handlePushAsBot = useCallback(async () => {
+    if (!repo || !isTauriRuntime()) {
+      throw new Error("Bot 名義の Push 操作は Tauri デスクトップ起動時に動作します。");
+    }
+    setBotSyncBusy(true);
+    try {
+      const result = await commands.pushBranchAsBot(repo.path);
+      await handleRepoMutated(repo);
+      setWorkingTreeStatus((prev) =>
+        prev ? { ...prev, ahead: result.ahead, behind: result.behind } : prev,
+      );
+      refreshPrIssuesBackground(repo.path);
+    } finally {
+      setBotSyncBusy(false);
+    }
+  }, [repo, handleRepoMutated, refreshPrIssuesBackground]);
+
+  const handleBotPrCreated = useCallback(
+    async (result: CreateBotPullRequestResult) => {
+      const activeRepo = repo;
+      if (!activeRepo || !isTauriRuntime()) return;
+      const optimisticPr: GhContextItem = {
+        number: result.pr_number,
+        kind: "pull_request",
+        title: result.title,
+        head_ref: result.head_branch,
+        base_ref: result.base_branch,
+        url: result.url,
+        state: "OPEN",
+        author_login: result.author_login,
+        is_bot_author: true,
+      };
+      setGhItems((prev) => [
+        optimisticPr,
+        ...prev.filter(
+          (item) => !(item.kind === "pull_request" && item.number === result.pr_number),
+        ),
+      ]);
+      setSelectedGhItem(optimisticPr);
+      await handleRepoMutated(activeRepo);
+      try {
+        const items = await commands.listPrIssues(activeRepo.path);
+        if (repoPathRef.current === activeRepo.path) {
+          setGhItems(items);
+          const syncedPr =
+            items.find(
+              (item) => item.kind === "pull_request" && item.number === result.pr_number,
+            ) ?? null;
+          if (syncedPr) {
+            setSelectedGhItem(syncedPr);
+          }
+        }
+      } catch {
+        refreshPrIssuesBackground(activeRepo.path);
+      }
+    },
+    [repo, handleRepoMutated, refreshPrIssuesBackground],
+  );
+
+  const handleBotPrProceedToReview = useCallback(
+    async (result: CreateBotPullRequestResult) => {
+      setCreateBotPrModalOpen(false);
+      const activeRepo = repo;
+      if (!activeRepo || !isTauriRuntime()) return;
+      setErrorMessage(null);
+      try {
+        const target = await commands.resolvePrDiffTarget(activeRepo.path, result.pr_number);
+        applyDiffTarget(target);
+        setScreen("diff");
+        setBriefingOpen(true);
+      } catch (err) {
+        setErrorMessage(formatBriefingError(err));
+      }
+    },
+    [repo, applyDiffTarget],
+  );
+
   const activeCompletionPr =
     prCompletionTargetPr ??
     (selectedGhItem?.kind === "pull_request" ? selectedGhItem : null) ??
@@ -1561,8 +1691,8 @@ export function App() {
   return (
     <div className="relative flex h-screen flex-col overflow-hidden bg-[var(--gb-bg)] text-[var(--gb-fg)]">
       {/* Shared Top Toolbar */}
-      <header className="relative flex h-11 shrink-0 items-center justify-between gap-1.5 border-b border-[var(--gb-border)] bg-[var(--gb-surface)] px-2 xl:gap-2 xl:px-3">
-        <div className="flex min-w-0 shrink-0 items-center gap-1.5 xl:gap-2">
+      <header className="relative flex min-h-11 shrink-0 flex-wrap items-center justify-between gap-x-1.5 gap-y-1 border-b border-[var(--gb-border)] bg-[var(--gb-surface)] px-2 py-1 2xl:h-11 2xl:flex-nowrap 2xl:gap-2 2xl:px-3 2xl:py-0">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5 xl:gap-2">
           <button
             type="button"
             onClick={() => setScreen("graph")}
@@ -1570,14 +1700,14 @@ export function App() {
             title="Graph ビューへ移動"
           >
             <GitBriefLogo className="h-5 w-5" />
-            <span>GitBrief</span>
+            <span className="hidden sm:inline">GitBrief</span>
           </button>
 
           {repo && (
             <button
               type="button"
               onClick={() => setRepoPickerOpen((prev) => !prev)}
-              className="hidden max-w-24 truncate rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--gb-muted)] hover:border-[var(--gb-primary)] hover:text-[var(--gb-fg)] sm:inline-block xl:max-w-40 xl:px-2"
+              className="hidden max-w-20 truncate rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--gb-muted)] hover:border-[var(--gb-primary)] hover:text-[var(--gb-fg)] sm:inline-block 2xl:max-w-40 xl:px-2"
               title={`${repo.path}（クリックでリポジトリ切替 / Welcome Hub）`}
             >
               {repo.name}
@@ -1660,7 +1790,7 @@ export function App() {
             aria-label="リポジトリを開く / 切替 / Clone"
           >
             <FolderOpen className="h-3.5 w-3.5 text-[var(--gb-teal)]" />
-            <span className="hidden xl:inline">{repo ? "切替" : "Open"}</span>
+            <span className="hidden 2xl:inline">{repo ? "切替" : "Open"}</span>
           </button>
 
           {repoPickerOpen && (
@@ -1742,7 +1872,7 @@ export function App() {
         </div>
 
         {/* Contextual Center Controls */}
-        <div className="flex shrink-0 items-center gap-1.5 text-xs xl:gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs xl:gap-2">
           {screen === "graph" ? (
             <div className="flex shrink-0 items-center rounded-md border border-[var(--gb-border)] bg-[var(--gb-elevated)] p-0.5">
               <button
@@ -1794,8 +1924,8 @@ export function App() {
                   Unified
                 </button>
               </div>
-              <span className="shrink-0 whitespace-nowrap rounded-full border border-[var(--gb-success)]/40 bg-[var(--gb-success)]/15 px-2 py-0.5 text-[11px] font-medium text-[var(--gb-success)] xl:px-2.5 xl:text-xs">
-                <span className="hidden xl:inline">FULL MODULE · </span>0 LINES HIDDEN
+              <span className="hidden shrink-0 whitespace-nowrap rounded-full border border-[var(--gb-success)]/40 bg-[var(--gb-success)]/15 px-2 py-0.5 text-[11px] font-medium text-[var(--gb-success)] sm:inline-block 2xl:px-2.5 2xl:text-xs">
+                <span className="hidden 2xl:inline">FULL MODULE · </span>0 LINES HIDDEN
               </span>
               <div className="flex shrink-0 items-center gap-0.5 whitespace-nowrap rounded-md border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--gb-fg)] xl:gap-1 xl:px-2">
                 <span>
@@ -1827,7 +1957,7 @@ export function App() {
         </div>
 
         {/* Right: AI Subscription Selector, PR Completion & Brief Me */}
-        <div className="flex shrink-0 items-center gap-1.5 xl:gap-2">
+        <div className="flex min-w-0 flex-wrap items-center justify-end gap-1.5 xl:gap-2">
           <AiProviderPill
             provider={provider}
             modelId={modelId}
@@ -1839,12 +1969,37 @@ export function App() {
             onChangeModelId={setModelId}
             onChangeEffort={setEffort}
           />
+          <button
+            type="button"
+            onClick={() => setAgentBotModalOpen(true)}
+            data-testid="topbar-agent-bot-btn"
+            className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-2 py-1 text-xs font-medium transition-colors ${
+              agentBotConfigured
+                ? "border-[var(--gb-teal)]/45 bg-[var(--gb-teal)]/15 text-teal-200 hover:bg-[var(--gb-teal)]/25"
+                : "border-[var(--gb-border)] bg-[var(--gb-elevated)] text-[var(--gb-fg)] hover:border-[var(--gb-teal)]/60"
+            }`}
+            title={
+              agentBotConfigured
+                ? `Agent Bot (${botActorLogin ?? "設定済み"}) の連携・3大CLIフック・トークン疎通を確認`
+                : "Agent Bot（個人 GitHub App Bot）・3大CLIフックを設定"
+            }
+          >
+            <Bot
+              className={`h-3.5 w-3.5 ${
+                agentBotConfigured ? "text-[var(--gb-teal)]" : "text-[var(--gb-muted)]"
+              }`}
+            />
+            <span className="hidden max-w-28 truncate md:inline">
+              {agentBotConfigured ? (agentBotStatus?.app_slug ?? "Bot 連携中") : "Bot 設定"}
+            </span>
+            <span className="md:hidden">Bot</span>
+          </button>
           {repo && primaryPrItem && (
             <button
               type="button"
               onClick={() => handleOpenPrCompletion(primaryPrItem)}
               data-testid="topbar-pr-completion-btn"
-              className="hidden shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--gb-teal)]/45 bg-[var(--gb-teal)]/15 px-2 py-1 text-xs font-medium text-teal-200 hover:bg-[var(--gb-teal)]/25 md:inline-flex"
+              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--gb-teal)]/45 bg-[var(--gb-teal)]/15 px-2 py-1 text-xs font-medium text-teal-200 hover:bg-[var(--gb-teal)]/25"
               title={`PR #${primaryPrItem.number} のレビュー提出・マージ・クローズ`}
             >
               <GitPullRequest className="h-3.5 w-3.5 text-[var(--gb-teal)]" />
@@ -1866,7 +2021,7 @@ export function App() {
             <span>
               {tourIsActive ? "Brief Me (案内中)" : "Brief Me"}
               {!tourIsActive && primaryGhNumber !== undefined && (
-                <span className="hidden xl:inline"> (#{primaryGhNumber})</span>
+                <span className="hidden 2xl:inline"> (#{primaryGhNumber})</span>
               )}
             </span>
           </button>
@@ -1940,6 +2095,11 @@ export function App() {
               if (repo) void refreshLocalRepoState(repo);
             }}
             onBriefMe={handleOpenBriefMe}
+            agentBotConfigured={agentBotConfigured}
+            botActorLogin={botActorLogin}
+            botSyncBusy={botSyncBusy}
+            onOpenCreateBotPr={() => setCreateBotPrModalOpen(true)}
+            onOpenAgentBotSetup={() => setAgentBotModalOpen(true)}
             onOpenDiff={(target) => {
               if (target) {
                 applyDiffTarget(target);
@@ -1984,6 +2144,12 @@ export function App() {
             onDiscardFile={handleDiscardFile}
             onCommit={handleCreateCommit}
             onStashSave={handleStashSave}
+            agentBotConfigured={agentBotConfigured}
+            botActorLogin={botActorLogin}
+            botActionBusy={botSyncBusy}
+            onPushAsBot={handlePushAsBot}
+            onOpenCreateBotPr={() => setCreateBotPrModalOpen(true)}
+            onOpenAgentBotSetup={() => setAgentBotModalOpen(true)}
             tourStepsByPath={tourStepsByPath}
             controlledSelection={controlledDiffSelection}
             onSelectionChange={(nextSelection) => {
@@ -2027,6 +2193,11 @@ export function App() {
         onClose={() => setPrCompletionOpen(false)}
         repoPath={repo?.path ?? null}
         prItem={activeCompletionPr}
+        agentBotStatus={agentBotStatus}
+        onOpenAgentBotSetup={() => {
+          setPrCompletionOpen(false);
+          setAgentBotModalOpen(true);
+        }}
         provider={provider}
         modelId={modelId}
         availableModelIds={activeAvailableModelIds}
@@ -2045,6 +2216,36 @@ export function App() {
             await handleRepoMutated(repo);
             refreshPrIssuesBackground(repo.path);
           }
+        }}
+      />
+
+      <AgentBotSetupModal
+        isOpen={agentBotModalOpen}
+        onClose={() => setAgentBotModalOpen(false)}
+        repoPath={repo?.path ?? null}
+        status={agentBotStatus}
+        onStatusChange={setAgentBotStatus}
+      />
+
+      <CreateBotPrModal
+        isOpen={createBotPrModalOpen}
+        onClose={() => setCreateBotPrModalOpen(false)}
+        repoPath={repo?.path ?? null}
+        agentBotStatus={agentBotStatus}
+        currentHeadBranch={workingTreeStatus?.head_branch ?? repo?.head_branch ?? null}
+        headBranchCandidates={headBranchCandidates}
+        baseBranchCandidates={baseBranchCandidates}
+        defaultBaseBranch={
+          baseBranchCandidates.includes("main") ? "main" : (baseBranchCandidates[0] ?? "main")
+        }
+        provider={provider}
+        modelId={modelId}
+        availableModelIds={activeAvailableModelIds}
+        onPrCreated={handleBotPrCreated}
+        onProceedToReview={(result) => void handleBotPrProceedToReview(result)}
+        onOpenAgentBotSetup={() => {
+          setCreateBotPrModalOpen(false);
+          setAgentBotModalOpen(true);
         }}
       />
     </div>

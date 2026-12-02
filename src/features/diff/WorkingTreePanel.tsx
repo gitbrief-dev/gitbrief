@@ -1,11 +1,14 @@
 import {
   AlertTriangle,
   Archive,
+  ArrowUpFromLine,
+  Bot,
   Check,
   ChevronDown,
   ChevronUp,
   GitBranch,
   GitCommitHorizontal,
+  GitPullRequest,
   Loader2,
   Minus,
   Plus,
@@ -34,6 +37,9 @@ export interface WorkingTreePanelProps {
   provider?: AiProviderKind;
   modelId?: string;
   availableModelIds?: readonly string[];
+  agentBotConfigured?: boolean;
+  botActorLogin?: string | null;
+  botActionBusy?: boolean;
   onClose?: () => void;
   onToggleCollapse?: () => void;
   onJumpToFile?: (filePath: string) => void;
@@ -44,6 +50,132 @@ export interface WorkingTreePanelProps {
   onDiscardFile?: (path: string) => void | Promise<void>;
   onCommit?: (message: string, amend: boolean) => void | Promise<void>;
   onStashSave?: (message: string | null, includeUntracked: boolean) => void | Promise<void>;
+  onPushAsBot?: () => void | Promise<void>;
+  onOpenCreateBotPr?: () => void;
+  onOpenAgentBotSetup?: () => void;
+}
+
+export interface WorkingTreeBotActionsProps {
+  agentBotConfigured: boolean;
+  botActorLogin?: string | null;
+  ahead?: number;
+  isBusy: boolean;
+  isBotPushBusy: boolean;
+  onPushAsBot?: () => void;
+  onOpenCreateBotPr?: () => void;
+  onOpenAgentBotSetup?: () => void;
+}
+
+/**
+ * Compact Agent Bot publish / PR entry bar displayed inside the Working Tree panel.
+ */
+export function WorkingTreeBotActions({
+  agentBotConfigured,
+  botActorLogin = null,
+  ahead = 0,
+  isBusy,
+  isBotPushBusy,
+  onPushAsBot,
+  onOpenCreateBotPr,
+  onOpenAgentBotSetup,
+}: WorkingTreeBotActionsProps) {
+  return (
+    <div
+      data-testid="wt-bot-actions"
+      className="flex flex-col gap-1.5 border-t border-[var(--gb-border)]/70 pt-2"
+    >
+      {agentBotConfigured ? (
+        <>
+          <div className="flex min-w-0 items-center justify-between gap-1.5 text-[10.5px] text-[var(--gb-muted)]">
+            <span className="flex min-w-0 items-center gap-1">
+              <Bot className="h-3 w-3 shrink-0 text-[var(--gb-teal)]" />
+              <span className="shrink-0 whitespace-nowrap font-medium text-[var(--gb-fg)]">
+                Bot 名義公開
+              </span>
+              {botActorLogin && (
+                <span
+                  className="min-w-0 truncate font-mono text-[10px] text-[var(--gb-teal)]"
+                  title={botActorLogin}
+                >
+                  {botActorLogin}
+                </span>
+              )}
+            </span>
+            {onOpenAgentBotSetup && (
+              <button
+                type="button"
+                data-testid="wt-bot-settings-link"
+                disabled={isBusy}
+                onClick={onOpenAgentBotSetup}
+                title="Agent Bot 設定を開く"
+                className="shrink-0 whitespace-nowrap text-[10px] text-[var(--gb-muted)] underline-offset-2 hover:text-[var(--gb-teal)] hover:underline disabled:opacity-40"
+              >
+                設定
+              </button>
+            )}
+          </div>
+
+          <button
+            type="button"
+            data-testid="wt-bot-push-btn"
+            disabled={isBusy || !onPushAsBot}
+            onClick={onPushAsBot}
+            title={
+              botActorLogin
+                ? `${botActorLogin} 名義で現在のブランチを Push（自己 PR を回避）`
+                : "Agent Bot 名義で現在のブランチを Push（自己 PR を回避）"
+            }
+            className="flex w-full shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded border border-[var(--gb-teal)]/50 bg-[var(--gb-teal)]/15 px-2.5 py-1.5 font-medium text-[11px] text-[var(--gb-teal)] transition-colors hover:bg-[var(--gb-teal)]/25 disabled:opacity-40"
+          >
+            {isBotPushBusy ? (
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+            ) : (
+              <ArrowUpFromLine className="h-3.5 w-3.5 shrink-0" />
+            )}
+            <span>Bot として Push</span>
+            {ahead > 0 && (
+              <span className="rounded bg-[var(--gb-teal)]/20 px-1 py-0.2 font-mono text-[10px] tabular-nums">
+                ↑{ahead}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            data-testid="wt-bot-pr-btn"
+            disabled={isBusy || !onOpenCreateBotPr}
+            onClick={onOpenCreateBotPr}
+            title={
+              botActorLogin
+                ? `${botActorLogin} 名義で Pull Request を作成（本人アカウントで Approve 可能）`
+                : "Agent Bot 名義で Pull Request を作成（本人アカウントで Approve 可能）"
+            }
+            className="flex w-full shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded border border-[var(--gb-primary)]/50 bg-[var(--gb-primary)]/15 px-2.5 py-1.5 font-medium text-[11px] text-[var(--gb-fg)] transition-colors hover:bg-[var(--gb-primary)]/25 disabled:opacity-40"
+          >
+            <GitPullRequest className="h-3.5 w-3.5 shrink-0 text-[var(--gb-primary)]" />
+            <span>Bot として PR 作成</span>
+          </button>
+        </>
+      ) : (
+        <button
+          type="button"
+          data-testid="wt-bot-setup-btn"
+          disabled={isBusy || !onOpenAgentBotSetup}
+          onClick={onOpenAgentBotSetup}
+          title="AI が本人名義で PR を出して自己 Approve 不可になるのを防ぐため、専用 Agent Bot を設定します"
+          className="flex w-full items-center justify-between gap-2 rounded border border-[var(--gb-border)] bg-[var(--gb-surface)] px-2.5 py-1.5 text-[11px] text-[var(--gb-fg)] transition-colors hover:border-[var(--gb-teal)]/60 disabled:opacity-50"
+        >
+          <span className="flex min-w-0 items-center gap-1.5">
+            <Bot className="h-3.5 w-3.5 shrink-0 text-[var(--gb-muted)]" />
+            <span className="truncate">Agent Bot 設定（自己PR回避）</span>
+          </span>
+          <span className="shrink-0 whitespace-nowrap rounded border border-[var(--gb-amber)]/40 bg-[var(--gb-amber)]/10 px-1.5 py-0.5 text-[10px] font-medium text-[var(--gb-amber)]">
+            未設定
+          </span>
+        </button>
+      )}
+    </div>
+  );
 }
 
 /**
@@ -59,6 +191,9 @@ export function WorkingTreePanel({
   provider = "agy",
   modelId = "",
   availableModelIds = [],
+  agentBotConfigured,
+  botActorLogin = null,
+  botActionBusy = false,
   onClose,
   onToggleCollapse,
   onJumpToFile,
@@ -69,6 +204,9 @@ export function WorkingTreePanel({
   onDiscardFile,
   onCommit,
   onStashSave,
+  onPushAsBot,
+  onOpenCreateBotPr,
+  onOpenAgentBotSetup,
 }: WorkingTreePanelProps) {
   const [commitMessage, setCommitMessage] = useState("");
   const [amend, setAmend] = useState(false);
@@ -79,7 +217,9 @@ export function WorkingTreePanel({
   const [opError, setOpError] = useState<string | null>(null);
 
   const counts = summarizeWorkingTreeCounts(status);
-  const isBusy = busyAction !== null;
+  const isBusy = busyAction !== null || botActionBusy;
+  const isBotPushBusy = busyAction === "bot-push" || botActionBusy;
+  const effectiveBotConfigured = agentBotConfigured ?? Boolean(botActorLogin);
   const commitReady = canSubmitCommit(status, commitMessage, amend);
   const isSidebar = variant === "sidebar";
   const effectiveRepoPath = repoPath ?? status.repo_path ?? null;
@@ -456,6 +596,19 @@ export function WorkingTreePanel({
                 <span>Stash 保存</span>
               </button>
             </div>
+
+            <WorkingTreeBotActions
+              agentBotConfigured={effectiveBotConfigured}
+              botActorLogin={botActorLogin}
+              ahead={status.ahead}
+              isBusy={isBusy}
+              isBotPushBusy={isBotPushBusy}
+              onPushAsBot={
+                onPushAsBot ? () => void runOp("bot-push", () => onPushAsBot()) : undefined
+              }
+              onOpenCreateBotPr={onOpenCreateBotPr}
+              onOpenAgentBotSetup={onOpenAgentBotSetup}
+            />
           </div>
         </div>
       )}

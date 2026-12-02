@@ -166,11 +166,11 @@ export function AiProviderPill({
           className={`h-2 w-2 shrink-0 rounded-full ${authMeta.dotClass}`}
           title={authMeta.label}
         />
-        <span className="text-[var(--gb-border)]">|</span>
-        <span className="max-w-12 truncate text-[var(--gb-fg)] xl:max-w-28">
+        <span className="hidden text-[var(--gb-border)] sm:inline">|</span>
+        <span className="hidden max-w-12 truncate text-[var(--gb-fg)] sm:inline-block xl:max-w-20 2xl:max-w-28">
           {activeModelLabel}
         </span>
-        <ChevronDown className="h-3 w-3 shrink-0 text-[var(--gb-muted)]" />
+        <ChevronDown className="hidden h-3 w-3 shrink-0 text-[var(--gb-muted)] sm:block" />
         <span className="text-[var(--gb-border)]">|</span>
         <Zap className="h-3.5 w-3.5 shrink-0 text-[var(--gb-amber)]" />
         <span className="font-medium">{EFFORT_SHORT_LABELS[effort]}</span>
@@ -182,7 +182,7 @@ export function AiProviderPill({
           role="dialog"
           aria-label="AI プロバイダ設定"
           data-testid="ai-provider-popover"
-          className="absolute top-full right-0 z-50 mt-1.5 w-80 rounded-xl border border-[var(--gb-border)] bg-[var(--gb-surface)] p-3 text-xs shadow-2xl"
+          className="absolute top-full right-0 z-50 mt-1.5 w-80 max-w-[calc(100vw-1rem)] rounded-xl border border-[var(--gb-border)] bg-[var(--gb-surface)] p-3 text-xs shadow-2xl"
         >
           <div className="mb-2.5 flex items-center justify-between">
             <span className="font-semibold text-[11px] tracking-wider text-[var(--gb-muted)] uppercase">

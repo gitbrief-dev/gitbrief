@@ -1,6 +1,6 @@
 [package]
 name = "gitbrief"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 description = "OSS Tauri Git client with vertical/horizontal graphs, full-module no-cut diffs, and AI review briefings"
@@ -30,6 +30,7 @@ git2 = "0.21"
 similar = "3.2"
 dirs = "6"
 base64 = "0.22"
+jsonwebtoken = "9.3"
 hound = "3.5"
 cpal = "0.15"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"] }
@@ -46,3 +47,6 @@ opentelemetry-appender-tracing = "0.33"
 
 [target.'cfg(unix)'.dependencies]
 pyroscope = { version = "2.1", features = ["backend-pprof-rs"], optional = true }
+
+[dev-dependencies]
+rsa = { version = "0.9", features = ["pem"] }

@@ -2,11 +2,13 @@ import {
   AlertCircle,
   ArrowDownToLine,
   ArrowUpFromLine,
+  Bot,
   CheckCircle2,
   Crosshair,
   FileDiff,
   GitBranchPlus,
   GitCompareArrows,
+  GitPullRequest,
   Loader2,
   RefreshCw,
   Search,
@@ -18,6 +20,7 @@ import { type FormEvent, useEffect, useState } from "react";
 import type { TreeOrientation } from "./types";
 
 export type InlineGraphFormKind = "branch" | "tag" | null;
+export type GraphSyncBusyAction = "fetch" | "pull" | "push" | "push_bot" | null;
 
 export interface GraphToolbarProps {
   headBranch: string | null;
@@ -41,13 +44,19 @@ export interface GraphToolbarProps {
   ahead: number;
   behind: number;
   remoteName: string | null;
-  syncBusyAction: "fetch" | "pull" | "push" | null;
+  syncBusyAction: GraphSyncBusyAction;
+  botSyncBusy?: boolean;
+  agentBotConfigured?: boolean;
+  botActorLogin?: string | null;
   syncStatusMessage: string | null;
   syncErrorMessage: string | null;
   onDismissSyncMessage: () => void;
   onGitFetch: () => void;
   onGitPull: () => void;
   onGitPush: () => void;
+  onGitPushAsBot?: () => void;
+  onOpenCreateBotPr?: () => void;
+  onOpenAgentBotSetup?: () => void;
   onOpenWorkingTreeDiff: () => void;
   onCreateBranch: (
     branchName: string,
@@ -64,6 +73,83 @@ export interface GraphToolbarProps {
   activeInlineForm: InlineGraphFormKind;
   onChangeActiveInlineForm: (form: InlineGraphFormKind) => void;
   mutationBusy: boolean;
+}
+
+export interface GraphToolbarBotControlsProps {
+  agentBotConfigured: boolean;
+  botActorLogin?: string | null;
+  isBotPushBusy: boolean;
+  disabled: boolean;
+  onGitPushAsBot?: () => void;
+  onOpenCreateBotPr?: () => void;
+  onOpenAgentBotSetup?: () => void;
+}
+
+export function GraphToolbarBotControls({
+  agentBotConfigured,
+  botActorLogin = null,
+  isBotPushBusy,
+  disabled,
+  onGitPushAsBot,
+  onOpenCreateBotPr,
+  onOpenAgentBotSetup,
+}: GraphToolbarBotControlsProps) {
+  return (
+    <>
+      <span aria-hidden="true" className="mx-0.5 h-4 w-px shrink-0 bg-[var(--gb-border)]/80" />
+      {agentBotConfigured ? (
+        <>
+          <button
+            type="button"
+            data-testid="graph-bot-push-btn"
+            onClick={onGitPushAsBot}
+            disabled={disabled || !onGitPushAsBot}
+            title={
+              botActorLogin
+                ? `${botActorLogin} 名義で現在のブランチを Push（自己 PR を回避）`
+                : "Agent Bot 名義で現在のブランチを Push（自己 PR を回避）"
+            }
+            className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded border border-[var(--gb-teal)]/50 bg-[var(--gb-teal)]/15 px-2 py-1 text-xs font-medium text-[var(--gb-teal)] transition-colors hover:bg-[var(--gb-teal)]/25 disabled:opacity-50"
+          >
+            {isBotPushBusy ? (
+              <Loader2 className="h-3 w-3 shrink-0 animate-spin text-[var(--gb-teal)]" />
+            ) : (
+              <Bot className="h-3 w-3 shrink-0 text-[var(--gb-teal)]" />
+            )}
+            <span>Bot Push</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="graph-bot-pr-btn"
+            onClick={onOpenCreateBotPr}
+            disabled={disabled || !onOpenCreateBotPr}
+            title={
+              botActorLogin
+                ? `${botActorLogin} 名義で Pull Request を作成（本人アカウントで Approve 可能）`
+                : "Agent Bot 名義で Pull Request を作成（本人アカウントで Approve 可能）"
+            }
+            className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded border border-[var(--gb-primary)]/50 bg-[var(--gb-primary)]/15 px-2 py-1 text-xs font-medium text-[var(--gb-fg)] transition-colors hover:bg-[var(--gb-primary)]/25 disabled:opacity-50"
+          >
+            <GitPullRequest className="h-3 w-3 shrink-0 text-[var(--gb-primary)]" />
+            <span>Bot PR作成</span>
+          </button>
+        </>
+      ) : (
+        <button
+          type="button"
+          data-testid="graph-bot-setup-btn"
+          onClick={onOpenAgentBotSetup}
+          disabled={disabled || !onOpenAgentBotSetup}
+          title="Agent Bot 未設定 — クリックして Bot 連携を設定（AI による自己 PR を回避）"
+          className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2 py-1 text-xs font-medium text-[var(--gb-muted)] transition-colors hover:border-[var(--gb-teal)]/60 hover:text-[var(--gb-teal)] disabled:opacity-50"
+        >
+          <Bot className="h-3 w-3 shrink-0" />
+          <span>Bot連携</span>
+        </button>
+      )}
+    </>
+  );
 }
 
 export function GraphToolbar({
@@ -89,12 +175,18 @@ export function GraphToolbar({
   behind,
   remoteName,
   syncBusyAction,
+  botSyncBusy = false,
+  agentBotConfigured,
+  botActorLogin = null,
   syncStatusMessage,
   syncErrorMessage,
   onDismissSyncMessage,
   onGitFetch,
   onGitPull,
   onGitPush,
+  onGitPushAsBot,
+  onOpenCreateBotPr,
+  onOpenAgentBotSetup,
   onOpenWorkingTreeDiff,
   onCreateBranch,
   onCreateTag,
@@ -148,13 +240,16 @@ export function GraphToolbar({
 
   const isFiltering = searchQuery.trim().length > 0;
   const hasCounts = stagedCount > 0 || unstagedCount > 0;
+  const effectiveBotConfigured = agentBotConfigured ?? Boolean(botActorLogin);
+  const isBotPushBusy = syncBusyAction === "push_bot" || botSyncBusy;
+  const isAnySyncBusy = syncBusyAction !== null || botSyncBusy;
 
   return (
     <div className="shrink-0 border-b border-[var(--gb-border)] bg-[var(--gb-surface)]/95">
       {/* Row 1: Search, HEAD Jump, Orientation Toggle, Working Tree Quick Status */}
       <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5">
-        <div className="flex min-w-0 flex-1 items-center gap-2">
-          <div className="relative flex min-w-[200px] max-w-sm flex-1 items-center">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+          <div className="relative flex min-w-[120px] max-w-sm flex-1 items-center">
             <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-[var(--gb-muted)]" />
             <input
               type="search"
@@ -177,7 +272,7 @@ export function GraphToolbar({
           </div>
 
           {isFiltering && (
-            <span className="shrink-0 rounded border border-[var(--gb-primary)]/40 bg-[var(--gb-primary)]/15 px-2 py-0.5 font-mono text-[11px] text-[var(--gb-fg)]">
+            <span className="shrink-0 whitespace-nowrap rounded border border-[var(--gb-primary)]/40 bg-[var(--gb-primary)]/15 px-2 py-0.5 font-mono text-[11px] text-[var(--gb-fg)]">
               {filteredCommitCount} / {totalCommitCount} 件
             </span>
           )}
@@ -187,9 +282,9 @@ export function GraphToolbar({
             onClick={onJumpToHead}
             disabled={!hasHeadCommit}
             title={headBranch ? `HEAD (${headBranch}) へジャンプ` : "HEAD へジャンプ"}
-            className="flex shrink-0 items-center gap-1 rounded-md border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2.5 py-1 text-xs font-medium text-[var(--gb-fg)] transition-colors hover:border-[var(--gb-primary)] disabled:opacity-45"
+            className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2.5 py-1 text-xs font-medium text-[var(--gb-fg)] transition-colors hover:border-[var(--gb-primary)] disabled:opacity-45"
           >
-            <Crosshair className="h-3.5 w-3.5 text-[var(--gb-teal)]" />
+            <Crosshair className="h-3.5 w-3.5 shrink-0 text-[var(--gb-teal)]" />
             <span>HEAD へジャンプ</span>
           </button>
 
@@ -200,13 +295,13 @@ export function GraphToolbar({
               aria-pressed={rangePickerActive}
               onClick={onToggleRangePicker}
               title="始点と終点をクリックして2点間の範囲を選択（Shift+クリックでも可）"
-              className={`flex shrink-0 items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
+              className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
                 rangePickerActive
                   ? "border-[var(--gb-teal)] bg-[var(--gb-teal)]/20 text-[var(--gb-teal)]"
                   : "border-[var(--gb-border)] bg-[var(--gb-elevated)] text-[var(--gb-fg)] hover:border-[var(--gb-teal)]"
               }`}
             >
-              <GitCompareArrows className="h-3.5 w-3.5 text-[var(--gb-teal)]" />
+              <GitCompareArrows className="h-3.5 w-3.5 shrink-0 text-[var(--gb-teal)]" />
               <span>範囲選択</span>
             </button>
           )}
@@ -217,7 +312,7 @@ export function GraphToolbar({
             <button
               type="button"
               onClick={onOpenWorkingTreeDiff}
-              className="flex items-center gap-1.5 rounded-md border border-[var(--gb-amber)]/45 bg-[var(--gb-amber)]/15 px-2.5 py-1 text-xs font-medium text-[var(--gb-amber)] transition-colors hover:bg-[var(--gb-amber)]/25"
+              className="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-[var(--gb-amber)]/45 bg-[var(--gb-amber)]/15 px-2.5 py-1 text-xs font-medium text-[var(--gb-amber)] transition-colors hover:bg-[var(--gb-amber)]/25"
             >
               <FileDiff className="h-3.5 w-3.5 shrink-0" />
               <span>
@@ -229,13 +324,13 @@ export function GraphToolbar({
 
           <fieldset
             aria-label="グラフレイアウト切替"
-            className="m-0 flex items-center rounded-md border border-[var(--gb-border)] bg-[var(--gb-elevated)] p-0.5 text-xs"
+            className="m-0 flex shrink-0 items-center rounded-md border border-[var(--gb-border)] bg-[var(--gb-elevated)] p-0.5 text-xs"
           >
             <button
               type="button"
               aria-pressed={orientation === "vertical"}
               onClick={() => onChangeOrientation("vertical")}
-              className={`rounded px-2 py-0.5 font-medium transition-colors ${
+              className={`shrink-0 whitespace-nowrap rounded px-2 py-0.5 font-medium transition-colors ${
                 orientation === "vertical"
                   ? "bg-[var(--gb-primary)] text-white"
                   : "text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
@@ -247,7 +342,7 @@ export function GraphToolbar({
               type="button"
               aria-pressed={orientation === "horizontal"}
               onClick={() => onChangeOrientation("horizontal")}
-              className={`rounded px-2 py-0.5 font-medium transition-colors ${
+              className={`shrink-0 whitespace-nowrap rounded px-2 py-0.5 font-medium transition-colors ${
                 orientation === "horizontal"
                   ? "bg-[var(--gb-primary)] text-white"
                   : "text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
@@ -259,19 +354,19 @@ export function GraphToolbar({
         </div>
       </div>
 
-      {/* Row 2: Git Sync (Fetch/Pull/Push + ahead/behind) & Branch/Tag Operations */}
+      {/* Row 2: Git Sync (Fetch/Pull/Push + Bot Push/PR + ahead/behind) & Branch/Tag Operations */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--gb-border)]/50 bg-[var(--gb-bg)]/40 px-3 py-1.5 text-xs">
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
           <button
             type="button"
             onClick={onGitFetch}
-            disabled={syncBusyAction !== null || mutationBusy}
-            className="flex items-center gap-1 rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2 py-1 text-xs font-medium text-[var(--gb-fg)] transition-colors hover:border-[var(--gb-primary)] disabled:opacity-50"
+            disabled={isAnySyncBusy || mutationBusy}
+            className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2 py-1 text-xs font-medium text-[var(--gb-fg)] transition-colors hover:border-[var(--gb-primary)] disabled:opacity-50"
           >
             {syncBusyAction === "fetch" ? (
-              <Loader2 className="h-3 w-3 animate-spin text-[var(--gb-primary)]" />
+              <Loader2 className="h-3 w-3 shrink-0 animate-spin text-[var(--gb-primary)]" />
             ) : (
-              <RefreshCw className="h-3 w-3 text-[var(--gb-muted)]" />
+              <RefreshCw className="h-3 w-3 shrink-0 text-[var(--gb-muted)]" />
             )}
             <span>Fetch</span>
           </button>
@@ -279,13 +374,13 @@ export function GraphToolbar({
           <button
             type="button"
             onClick={onGitPull}
-            disabled={syncBusyAction !== null || mutationBusy}
-            className="flex items-center gap-1 rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2 py-1 text-xs font-medium text-[var(--gb-fg)] transition-colors hover:border-[var(--gb-primary)] disabled:opacity-50"
+            disabled={isAnySyncBusy || mutationBusy}
+            className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2 py-1 text-xs font-medium text-[var(--gb-fg)] transition-colors hover:border-[var(--gb-primary)] disabled:opacity-50"
           >
             {syncBusyAction === "pull" ? (
-              <Loader2 className="h-3 w-3 animate-spin text-[var(--gb-teal)]" />
+              <Loader2 className="h-3 w-3 shrink-0 animate-spin text-[var(--gb-teal)]" />
             ) : (
-              <ArrowDownToLine className="h-3 w-3 text-[var(--gb-teal)]" />
+              <ArrowDownToLine className="h-3 w-3 shrink-0 text-[var(--gb-teal)]" />
             )}
             <span>Pull</span>
             {behind > 0 && (
@@ -298,13 +393,13 @@ export function GraphToolbar({
           <button
             type="button"
             onClick={onGitPush}
-            disabled={syncBusyAction !== null || mutationBusy}
-            className="flex items-center gap-1 rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2 py-1 text-xs font-medium text-[var(--gb-fg)] transition-colors hover:border-[var(--gb-primary)] disabled:opacity-50"
+            disabled={isAnySyncBusy || mutationBusy}
+            className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2 py-1 text-xs font-medium text-[var(--gb-fg)] transition-colors hover:border-[var(--gb-primary)] disabled:opacity-50"
           >
             {syncBusyAction === "push" ? (
-              <Loader2 className="h-3 w-3 animate-spin text-[var(--gb-primary)]" />
+              <Loader2 className="h-3 w-3 shrink-0 animate-spin text-[var(--gb-primary)]" />
             ) : (
-              <ArrowUpFromLine className="h-3 w-3 text-[var(--gb-primary)]" />
+              <ArrowUpFromLine className="h-3 w-3 shrink-0 text-[var(--gb-primary)]" />
             )}
             <span>Push</span>
             {ahead > 0 && (
@@ -314,8 +409,18 @@ export function GraphToolbar({
             )}
           </button>
 
+          <GraphToolbarBotControls
+            agentBotConfigured={effectiveBotConfigured}
+            botActorLogin={botActorLogin}
+            isBotPushBusy={isBotPushBusy}
+            disabled={isAnySyncBusy || mutationBusy}
+            onGitPushAsBot={onGitPushAsBot}
+            onOpenCreateBotPr={onOpenCreateBotPr}
+            onOpenAgentBotSetup={onOpenAgentBotSetup}
+          />
+
           {(remoteName || ahead > 0 || behind > 0) && (
-            <span className="ml-1 hidden items-center gap-1.5 font-mono text-[11px] text-[var(--gb-muted)] sm:inline-flex">
+            <span className="ml-1 hidden shrink-0 items-center gap-1.5 whitespace-nowrap font-mono text-[11px] text-[var(--gb-muted)] xl:inline-flex">
               {remoteName && <span>{remoteName}</span>}
               <span>
                 ↑{ahead} ↓{behind}
@@ -324,20 +429,20 @@ export function GraphToolbar({
           )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
           <button
             type="button"
             aria-expanded={activeInlineForm === "branch"}
             onClick={() =>
               onChangeActiveInlineForm(activeInlineForm === "branch" ? null : "branch")
             }
-            className={`flex items-center gap-1 rounded border px-2 py-1 text-xs font-medium transition-colors ${
+            className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded border px-2 py-1 text-xs font-medium transition-colors ${
               activeInlineForm === "branch"
                 ? "border-[var(--gb-primary)] bg-[var(--gb-primary)]/15 text-[var(--gb-fg)]"
                 : "border-[var(--gb-border)] bg-[var(--gb-elevated)] text-[var(--gb-fg)] hover:border-[var(--gb-primary)]"
             }`}
           >
-            <GitBranchPlus className="h-3 w-3 text-[var(--gb-teal)]" />
+            <GitBranchPlus className="h-3 w-3 shrink-0 text-[var(--gb-teal)]" />
             <span>+ Branch</span>
           </button>
 
@@ -345,22 +450,22 @@ export function GraphToolbar({
             type="button"
             aria-expanded={activeInlineForm === "tag"}
             onClick={() => onChangeActiveInlineForm(activeInlineForm === "tag" ? null : "tag")}
-            className={`flex items-center gap-1 rounded border px-2 py-1 text-xs font-medium transition-colors ${
+            className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded border px-2 py-1 text-xs font-medium transition-colors ${
               activeInlineForm === "tag"
                 ? "border-[var(--gb-amber)] bg-[var(--gb-amber)]/15 text-[var(--gb-fg)]"
                 : "border-[var(--gb-border)] bg-[var(--gb-elevated)] text-[var(--gb-fg)] hover:border-[var(--gb-amber)]"
             }`}
           >
-            <Tag className="h-3 w-3 text-[var(--gb-amber)]" />
+            <Tag className="h-3 w-3 shrink-0 text-[var(--gb-amber)]" />
             <span>+ Tag</span>
           </button>
 
           <button
             type="button"
             onClick={onOpenWorkingTreeDiff}
-            className="flex items-center gap-1 rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2 py-1 text-xs font-medium text-[var(--gb-fg)] transition-colors hover:border-[var(--gb-teal)]"
+            className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2 py-1 text-xs font-medium text-[var(--gb-fg)] transition-colors hover:border-[var(--gb-teal)]"
           >
-            <Undo2 className="h-3 w-3 text-[var(--gb-teal)]" />
+            <Undo2 className="h-3 w-3 shrink-0 text-[var(--gb-teal)]" />
             <span>Working Tree へ戻る</span>
           </button>
         </div>
