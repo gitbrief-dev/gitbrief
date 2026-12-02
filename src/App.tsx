@@ -1,26 +1,72 @@
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { ArrowDown, ArrowLeft, ArrowUp, FolderOpen, Home, Sparkles } from "lucide-react";
+import {
+  ArrowDown,
+  ArrowLeft,
+  ArrowUp,
+  FolderOpen,
+  GitPullRequest,
+  Home,
+  Sparkles,
+} from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { GitBriefLogo } from "./app/GitBriefLogo";
-import { AiProviderPill } from "./features/briefing/AiProviderPill";
-import { BriefingOverlay } from "./features/briefing/BriefingOverlay";
 import {
+  type AnchorThreadState,
+  closeInlineThread,
+  expandInlineThread,
+  resolveHunkMountLineNumbers,
+  toggleOrFocusInlineThread,
+  updateInlineThreadDraft,
+} from "./app/inlineThreadPolicy";
+import { AiProviderPill } from "./features/briefing/AiProviderPill";
+import { BriefMePopover } from "./features/briefing/BriefMePopover";
+import {
+  type ActiveReviewThreadSummary,
+  applyFileWalkthroughResult,
+  type BriefingTourState,
+  buildPrGoalContext,
+  buildReviewedContexts,
+  buildTourStepsByPath,
+  buildTourTrailSteps,
+  confirmCurrentHunkAndAdvance,
+  createInitialTourState,
+  DEFAULT_BRIEFING_MODE,
+  DEFAULT_BRIEFING_SCOPE,
   FALLBACK_PROVIDERS,
+  findFirstActiveFilePath,
   formatBriefingError,
   formatTargetBadge,
   type InlineReviewMessage,
+  invokeGenerateFileWalkthrough,
+  invokeGeneratePrOverview,
+  markCurrentTourStepReviewed,
+  navigateTourStep,
   resolveProviderSelection,
+  selectTourStep,
+  setFileWalkthroughLoading,
+  skipCurrentTourFileAndAdvance,
   sortProviders,
+  type TourTrailStep,
+  toggleTourFileSkip,
 } from "./features/briefing/briefingModel";
+import { FileWalkthroughHeader } from "./features/briefing/FileWalkthroughHeader";
+import { GuidedTourBar } from "./features/briefing/GuidedTourBar";
 import { InlineReviewCard } from "./features/briefing/InlineReviewCard";
+import { OnDemandFilePromptCard } from "./features/briefing/OnDemandFilePromptCard";
+import { PrCompletionModal } from "./features/briefing/PrCompletionModal";
+import { PrOverviewGuidePanel } from "./features/briefing/PrOverviewGuidePanel";
+import { WalkthroughInlineCard } from "./features/briefing/WalkthroughInlineCard";
 import { type DiffLayoutMode, DiffScreen } from "./features/diff/DiffScreen";
 import { resolveRowLineNumber } from "./features/diff/diffModel";
+import type { ModuleSelection } from "./features/diff/ModuleSidebar";
 import { GraphScreen, type TreeOrientation } from "./features/graph/GraphScreen";
 import { hasGithubRemote, loadRecentRepos, recordRecentRepo } from "./features/graph/recentRepos";
 import type { PrIssueItem, RecentRepoEntry } from "./features/graph/types";
 import { VoiceDock } from "./features/voice/VoiceDock";
 import {
   type AiProviderKind,
+  type BriefingGenerationMode,
+  type BriefingScopeOptions,
   type CloneRequest_Deserialize,
   type CodeAnchor,
   commands,
@@ -28,29 +74,18 @@ import {
   type EffortLevel,
   type FullFileDiff,
   type GhContextItem,
+  type HunkWalkthroughGuide,
   type ProviderStatus,
   type RepoSummary,
   type SplitDiffRow,
   type WorkingTreeStatus,
+  type WorktreeStatusEntry,
 } from "./generated/bindings";
 
 export type ActiveScreen = "graph" | "diff";
 
-interface AnchorThreadState {
-  key: string;
-  anchor: CodeAnchor;
-  sourceLabel: string;
-  messages: InlineReviewMessage[];
-  sessionId: string | null;
-  collapsed: boolean;
-}
-
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
-}
-
-function anchorKey(anchor: CodeAnchor): string {
-  return `${anchor.file_path}:${anchor.start_line}-${anchor.end_line}`;
 }
 
 function extractSymbolsFromFile(file: FullFileDiff | undefined): string[] {
@@ -92,8 +127,16 @@ export function App() {
   const [prIssuesError, setPrIssuesError] = useState<string | null>(null);
   const [selectedGhItem, setSelectedGhItem] = useState<GhContextItem | null>(null);
   const [recentRepos, setRecentRepos] = useState<RecentRepoEntry[]>(() => loadRecentRepos());
+  const [worktrees, setWorktrees] = useState<WorktreeStatusEntry[] | undefined>(undefined);
+  const [worktreeCleanupRequest, setWorktreeCleanupRequest] = useState<{
+    headRef?: string | null;
+    nonce: number;
+  } | null>(null);
 
   const [diffTarget, setDiffTarget] = useState<DiffTarget>({ kind: "working_tree" });
+  const [controlledDiffSelection, setControlledDiffSelection] = useState<
+    ModuleSelection | undefined
+  >(undefined);
   const [blockStatus, setBlockStatus] = useState<{ current: number; total: number }>({
     current: 0,
     total: 0,
@@ -106,15 +149,34 @@ export function App() {
   >(undefined);
   const [diffRefreshKey, setDiffRefreshKey] = useState(0);
 
+  // Brief Me & 4-stage Guided Walkthrough state
   const [briefingOpen, setBriefingOpen] = useState(false);
+  const [briefingScope, setBriefingScope] = useState<BriefingScopeOptions>(DEFAULT_BRIEFING_SCOPE);
+  const [briefingMode, setBriefingMode] = useState<BriefingGenerationMode>(DEFAULT_BRIEFING_MODE);
+  const [prOverviewLoading, setPrOverviewLoading] = useState(false);
+  const [prOverviewError, setPrOverviewError] = useState<string | null>(null);
+  const [tourState, setTourState] = useState<BriefingTourState | null>(null);
+  const [diffOnlyFilePaths, setDiffOnlyFilePaths] = useState<ReadonlySet<string>>(() => new Set());
+  const [prCompletionOpen, setPrCompletionOpen] = useState(false);
+  const [prCompletionTargetPr, setPrCompletionTargetPr] = useState<GhContextItem | null>(null);
+
   const [selectedAnchor, setSelectedAnchor] = useState<CodeAnchor | null>(null);
   const [streamFiles, setStreamFiles] = useState<FullFileDiff[]>([]);
   const [activeFilePath, setActiveFilePath] = useState<string | null>(null);
   const [threadsByKey, setThreadsByKey] = useState<Record<string, AnchorThreadState>>({});
+  const [activateVoiceSignal, setActivateVoiceSignal] = useState<
+    { nonce: number; anchor?: CodeAnchor | null } | undefined
+  >(undefined);
 
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const providerRef = useRef(provider);
   providerRef.current = provider;
+  const repoPathRef = useRef<string | null>(repo?.path ?? null);
+  repoPathRef.current = repo?.path ?? null;
+  const tourRunIdRef = useRef(0);
+  const tourStateRef = useRef<BriefingTourState | null>(tourState);
+  tourStateRef.current = tourState;
+  const prReqSeqRef = useRef(0);
 
   const refreshProviders = useCallback(async () => {
     if (!isTauriRuntime()) return;
@@ -159,32 +221,67 @@ export function App() {
     return typeof selected === "string" && selected.trim() ? selected.trim() : null;
   }, []);
 
-  const refreshRepoContext = useCallback(async (summary: RepoSummary) => {
+  // Refresh fast local repo state (working tree + worktrees) without waiting on gh CLI.
+  const refreshLocalRepoState = useCallback(async (summary: RepoSummary) => {
     setRepo(summary);
     setRepoPathInput(summary.path);
     setRecentRepos(recordRecentRepo(summary));
-    setPrIssuesLoading(true);
-    setPrIssuesError(null);
 
-    const [wtResult, ghResult] = await Promise.allSettled([
+    const [wtResult, worktreeResult] = await Promise.allSettled([
       commands.getWorkingTreeStatus(summary.path),
-      commands.listPrIssues(summary.path),
+      commands.listWorktrees(summary.path),
     ]);
 
-    if (wtResult.status === "fulfilled") {
-      setWorkingTreeStatus(wtResult.value);
-    } else {
-      setWorkingTreeStatus(null);
+    if (repoPathRef.current !== summary.path) return;
+    setWorkingTreeStatus(wtResult.status === "fulfilled" ? wtResult.value : null);
+    if (worktreeResult.status === "fulfilled") {
+      setWorktrees(worktreeResult.value);
     }
+  }, []);
 
-    if (ghResult.status === "fulfilled") {
-      setGhItems(ghResult.value);
-      setPrIssuesError(null);
-    } else {
-      setGhItems([]);
-      setPrIssuesError(formatBriefingError(ghResult.reason));
-    }
-    setPrIssuesLoading(false);
+  // Independent background PR/Issue refresh so Pull/Fetch/Push never wait on gh CLI.
+  const refreshPrIssuesBackground = useCallback((repoPath: string) => {
+    if (!isTauriRuntime()) return;
+    const seq = ++prReqSeqRef.current;
+    setPrIssuesLoading(true);
+    setPrIssuesError(null);
+    void commands
+      .listPrIssues(repoPath)
+      .then((items) => {
+        if (prReqSeqRef.current !== seq || repoPathRef.current !== repoPath) return;
+        setGhItems(items);
+        setPrIssuesError(null);
+      })
+      .catch((err) => {
+        if (prReqSeqRef.current !== seq || repoPathRef.current !== repoPath) return;
+        setGhItems([]);
+        setPrIssuesError(formatBriefingError(err));
+      })
+      .finally(() => {
+        if (prReqSeqRef.current === seq) {
+          setPrIssuesLoading(false);
+        }
+      });
+  }, []);
+
+  const resetReviewStateForRepo = useCallback((summary: RepoSummary) => {
+    tourRunIdRef.current += 1;
+    setRepo(summary);
+    setRepoPathInput(summary.path);
+    setRecentRepos(recordRecentRepo(summary));
+    setDiffTarget({ kind: "working_tree" });
+    setControlledDiffSelection(undefined);
+    setSelectedGhItem(null);
+    setSelectedAnchor(null);
+    setThreadsByKey({});
+    setTourState(null);
+    setPrOverviewLoading(false);
+    setPrOverviewError(null);
+    setDiffOnlyFilePaths(new Set());
+    setPrCompletionOpen(false);
+    setPrCompletionTargetPr(null);
+    setWorktrees(undefined);
+    setRepoPickerOpen(false);
   }, []);
 
   const openRepoCore = useCallback(
@@ -200,15 +297,12 @@ export function App() {
       }
       setErrorMessage(null);
       const summary = await commands.openRepository(trimmed);
-      setDiffTarget({ kind: "working_tree" });
-      setSelectedGhItem(null);
-      setSelectedAnchor(null);
-      setThreadsByKey({});
-      setRepoPickerOpen(false);
-      await refreshRepoContext(summary);
+      resetReviewStateForRepo(summary);
+      void refreshLocalRepoState(summary);
+      refreshPrIssuesBackground(summary.path);
       return summary;
     },
-    [refreshRepoContext],
+    [resetReviewStateForRepo, refreshLocalRepoState, refreshPrIssuesBackground],
   );
 
   const handleOpenRepo = useCallback(
@@ -231,15 +325,13 @@ export function App() {
       }
       setErrorMessage(null);
       const summary = await commands.cloneRepository(request);
-      setDiffTarget({ kind: "working_tree" });
-      setSelectedGhItem(null);
-      setSelectedAnchor(null);
-      setThreadsByKey({});
+      resetReviewStateForRepo(summary);
       setScreen("graph");
-      await refreshRepoContext(summary);
+      void refreshLocalRepoState(summary);
+      refreshPrIssuesBackground(summary.path);
       return summary;
     },
-    [refreshRepoContext],
+    [resetReviewStateForRepo, refreshLocalRepoState, refreshPrIssuesBackground],
   );
 
   const handleTopbarPickRepoFolder = useCallback(async () => {
@@ -257,18 +349,28 @@ export function App() {
   const handleRepoMutated = useCallback(
     async (summaryOverride?: RepoSummary) => {
       if (!isTauriRuntime()) return;
-      const targetPath = summaryOverride?.path ?? repo?.path;
+      const targetPath = summaryOverride?.path ?? repoPathRef.current;
       if (!targetPath) return;
       try {
         const nextSummary = summaryOverride ?? (await commands.openRepository(targetPath));
-        await refreshRepoContext(nextSummary);
+        await refreshLocalRepoState(nextSummary);
         setDiffRefreshKey((k) => k + 1);
       } catch (err) {
         setErrorMessage(formatBriefingError(err));
       }
     },
-    [repo?.path, refreshRepoContext],
+    [refreshLocalRepoState],
   );
+
+  const applyDiffTarget = useCallback((nextTarget: DiffTarget) => {
+    tourRunIdRef.current += 1;
+    setTourState(null);
+    setPrOverviewLoading(false);
+    setPrOverviewError(null);
+    setDiffOnlyFilePaths(new Set());
+    setControlledDiffSelection(undefined);
+    setDiffTarget(nextTarget);
+  }, []);
 
   const handleSelectPrIssue = useCallback(
     async (item: PrIssueItem) => {
@@ -286,30 +388,13 @@ export function App() {
       setErrorMessage(null);
       try {
         const target = await commands.resolvePrDiffTarget(repo.path, item.number);
-        setDiffTarget(target);
+        applyDiffTarget(target);
         setScreen("diff");
       } catch (err) {
         setErrorMessage(formatBriefingError(err));
       }
     },
-    [ghItems, repo],
-  );
-
-  const handleOpenPrDiffFromBriefing = useCallback(
-    async (item: GhContextItem) => {
-      setSelectedGhItem(item);
-      if (item.kind !== "pull_request" || !repo || !isTauriRuntime()) return;
-      setErrorMessage(null);
-      try {
-        const target = await commands.resolvePrDiffTarget(repo.path, item.number);
-        setDiffTarget(target);
-        setBriefingOpen(false);
-        setScreen("diff");
-      } catch (err) {
-        setErrorMessage(formatBriefingError(err));
-      }
-    },
-    [repo],
+    [ghItems, repo, applyDiffTarget],
   );
 
   const runWorkingTreeUpdate = useCallback(
@@ -358,14 +443,14 @@ export function App() {
       try {
         await commands.createCommit(repo.path, message, amend);
         const nextSummary = await commands.openRepository(repo.path);
-        await refreshRepoContext(nextSummary);
+        await refreshLocalRepoState(nextSummary);
         setDiffRefreshKey((k) => k + 1);
       } catch (err) {
         setErrorMessage(formatBriefingError(err));
         throw err;
       }
     },
-    [repo, refreshRepoContext],
+    [repo, refreshLocalRepoState],
   );
 
   const handleStashSave = useCallback(
@@ -402,44 +487,20 @@ export function App() {
     return formatTargetBadge(diffTarget);
   }, [ghItems, diffTarget]);
 
-  const handleOpenBriefMe = useCallback((target?: DiffTarget) => {
-    if (target) {
-      setDiffTarget(target);
-    }
-    setBriefingOpen(true);
-  }, []);
-
-  const handleJumpToAnchor = useCallback((anchor: CodeAnchor) => {
-    setBriefingOpen(false);
-    setScreen("diff");
-    setSelectedAnchor(anchor);
-    setScrollToAnchorSignal((prev) => ({ anchor, nonce: (prev?.nonce ?? 0) + 1 }));
-  }, []);
+  const handleOpenBriefMe = useCallback(
+    (target?: DiffTarget) => {
+      if (target) {
+        applyDiffTarget(target);
+      }
+      setBriefingOpen(true);
+    },
+    [applyDiffTarget],
+  );
 
   const handleStartInlineThread = useCallback(
     (anchor: CodeAnchor) => {
-      const key = anchorKey(anchor);
       setSelectedAnchor(anchor);
-      setThreadsByKey((prev) => {
-        const existing = prev[key];
-        if (existing) {
-          return {
-            ...prev,
-            [key]: { ...existing, collapsed: false },
-          };
-        }
-        return {
-          ...prev,
-          [key]: {
-            key,
-            anchor,
-            sourceLabel: activeSourceLabel,
-            messages: [],
-            sessionId: null,
-            collapsed: false,
-          },
-        };
-      });
+      setThreadsByKey((prev) => toggleOrFocusInlineThread(prev, anchor, activeSourceLabel));
     },
     [activeSourceLabel],
   );
@@ -460,7 +521,7 @@ export function App() {
         return;
       }
 
-      const key = anchorKey(resolvedAnchor);
+      const key = `${resolvedAnchor.file_path}:${resolvedAnchor.start_line}-${resolvedAnchor.end_line}`;
       const userMsg: InlineReviewMessage = {
         id: `user-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
         role: "user",
@@ -472,16 +533,17 @@ export function App() {
       const currentSessionId = existing?.sessionId ?? null;
 
       setThreadsByKey((prev) => {
-        const cur = prev[key];
+        const opened = toggleOrFocusInlineThread(prev, resolvedAnchor, activeSourceLabel, {
+          forceOpen: true,
+        });
+        const cur = opened[key];
+        if (!cur) return opened;
         return {
-          ...prev,
+          ...opened,
           [key]: {
-            key,
-            anchor: resolvedAnchor,
-            sourceLabel: activeSourceLabel,
-            messages: [...(cur?.messages ?? []), userMsg],
-            sessionId: cur?.sessionId ?? null,
-            collapsed: false,
+            ...cur,
+            messages: [...cur.messages, userMsg],
+            autoFocusInput: false,
           },
         };
       });
@@ -534,13 +596,387 @@ export function App() {
     ],
   );
 
+  // Sync DiffScreen selection & anchor scroll whenever the active tour step changes.
+  const syncDiffToTourStep = useCallback((nextTour: BriefingTourState) => {
+    setTourState(nextTour);
+    if (nextTour.activeStep.kind !== "file") return;
+
+    const { filePath, activeHunkIndex } = nextTour.activeStep;
+    setControlledDiffSelection({ kind: "file", filePath });
+
+    const entry = nextTour.filesByPath[filePath];
+    const hunks = entry?.walkthrough?.hunks ?? [];
+    const targetHunk = hunks.find((h) => h.index === activeHunkIndex) ?? hunks[0] ?? null;
+    if (targetHunk) {
+      setSelectedAnchor(targetHunk.anchor);
+      setScrollToAnchorSignal((prev) => ({
+        anchor: targetHunk.anchor,
+        nonce: (prev?.nonce ?? 0) + 1,
+      }));
+    } else {
+      const fileAnchor: CodeAnchor = { file_path: filePath, start_line: 1, end_line: 1 };
+      setSelectedAnchor(fileAnchor);
+    }
+  }, []);
+
+  const generateWalkthroughForFile = useCallback(
+    async (
+      filePath: string,
+      includeHunkWalkthrough: boolean,
+      runIdOverride?: number,
+      targetOverride?: DiffTarget,
+    ) => {
+      const activeRepoPath = repoPathRef.current;
+      const snapshotTour = tourStateRef.current;
+      if (!activeRepoPath || !snapshotTour) return;
+      const runId = runIdOverride ?? tourRunIdRef.current;
+      const entry = snapshotTour.filesByPath[filePath];
+      if (!entry || entry.loading) return;
+
+      setDiffOnlyFilePaths((prev) => {
+        if (!prev.has(filePath)) return prev;
+        const next = new Set(prev);
+        next.delete(filePath);
+        return next;
+      });
+      setTourState((prev) => (prev ? setFileWalkthroughLoading(prev, filePath, true, null) : prev));
+
+      try {
+        const walkthrough = await invokeGenerateFileWalkthrough({
+          repo_path: activeRepoPath,
+          target: targetOverride ?? diffTarget,
+          file_path: filePath,
+          issue_number:
+            snapshotTour.selectedGhItem?.kind === "issue"
+              ? snapshotTour.selectedGhItem.number
+              : null,
+          pr_number:
+            snapshotTour.selectedGhItem?.kind === "pull_request"
+              ? snapshotTour.selectedGhItem.number
+              : null,
+          include_hunk_walkthrough: includeHunkWalkthrough,
+          pr_goal_context: buildPrGoalContext(snapshotTour.overview),
+          reviewed_contexts: buildReviewedContexts(snapshotTour, filePath),
+          session_id: entry.walkthrough?.session_id ?? snapshotTour.overview?.session_id ?? null,
+          provider,
+          model_id: modelId,
+          effort,
+        });
+
+        if (tourRunIdRef.current !== runId) return;
+        setTourState((prev) => {
+          if (!prev) return prev;
+          const updated = applyFileWalkthroughResult(prev, filePath, walkthrough);
+          if (updated.activeStep.kind === "file" && updated.activeStep.filePath === filePath) {
+            const firstHunk = walkthrough.hunks[0];
+            if (firstHunk) {
+              setSelectedAnchor(firstHunk.anchor);
+              setScrollToAnchorSignal((s) => ({
+                anchor: firstHunk.anchor,
+                nonce: (s?.nonce ?? 0) + 1,
+              }));
+            }
+          }
+          return updated;
+        });
+      } catch (err) {
+        if (tourRunIdRef.current !== runId) return;
+        setTourState((prev) =>
+          prev ? setFileWalkthroughLoading(prev, filePath, false, formatBriefingError(err)) : prev,
+        );
+      }
+    },
+    [diffTarget, provider, modelId, effort],
+  );
+
+  const handleStartWalkthrough = useCallback(
+    async (params: {
+      scope: BriefingScopeOptions;
+      mode: BriefingGenerationMode;
+      selectedGhItem: GhContextItem | null;
+    }) => {
+      if (!repo || !isTauriRuntime()) {
+        setErrorMessage(
+          "ガイド付きレビューを開始するには、Tauri デスクトップアプリでリポジトリを開いてください。",
+        );
+        return;
+      }
+
+      const runId = ++tourRunIdRef.current;
+      setBriefingScope(params.scope);
+      setBriefingMode(params.mode);
+      setSelectedGhItem(params.selectedGhItem);
+      setBriefingOpen(false);
+      setScreen("diff");
+      setTourState(null);
+      setPrOverviewError(null);
+      setPrOverviewLoading(true);
+      setDiffOnlyFilePaths(new Set());
+
+      let effectiveTarget = diffTarget;
+      if (params.selectedGhItem?.kind === "pull_request") {
+        try {
+          const resolvedTarget = await commands.resolvePrDiffTarget(
+            repo.path,
+            params.selectedGhItem.number,
+          );
+          if (tourRunIdRef.current !== runId) return;
+          effectiveTarget = resolvedTarget;
+          setDiffTarget(resolvedTarget);
+        } catch {
+          // Preserve active target if remote PR ref resolution fails.
+        }
+      }
+
+      try {
+        const overview = await invokeGeneratePrOverview({
+          repo_path: repo.path,
+          target: effectiveTarget,
+          issue_number:
+            params.selectedGhItem?.kind === "issue" ? params.selectedGhItem.number : null,
+          pr_number:
+            params.selectedGhItem?.kind === "pull_request" ? params.selectedGhItem.number : null,
+          scope: params.scope,
+          mode: params.mode,
+          provider,
+          model_id: modelId,
+          effort,
+        });
+
+        if (tourRunIdRef.current !== runId) return;
+        const initialTour = createInitialTourState({
+          overview,
+          scope: params.scope,
+          mode: params.mode,
+          selectedGhItem: params.selectedGhItem,
+          isOpen: true,
+        });
+        setPrOverviewLoading(false);
+        syncDiffToTourStep(initialTour);
+
+        const firstFile = findFirstActiveFilePath(initialTour);
+        if (!params.scope.include_pr_overview && firstFile) {
+          setControlledDiffSelection({ kind: "file", filePath: firstFile });
+        }
+
+        if (params.mode === "eager_all" && params.scope.include_file_guide) {
+          void (async () => {
+            for (const path of initialTour.fileOrderPaths) {
+              if (tourRunIdRef.current !== runId) return;
+              const current = tourStateRef.current;
+              const entry = current?.filesByPath[path];
+              if (!entry || entry.skipped || entry.walkthrough) continue;
+              await generateWalkthroughForFile(
+                path,
+                params.scope.include_hunk_walkthrough,
+                runId,
+                effectiveTarget,
+              );
+            }
+          })();
+        }
+      } catch (err) {
+        if (tourRunIdRef.current !== runId) return;
+        setPrOverviewLoading(false);
+        setPrOverviewError(formatBriefingError(err));
+      }
+    },
+    [repo, diffTarget, provider, modelId, effort, syncDiffToTourStep, generateWalkthroughForFile],
+  );
+
+  const handleSelectTourTrailStep = useCallback(
+    (step: TourTrailStep) => {
+      if (!tourState) return;
+      const next =
+        step.kind === "overview"
+          ? selectTourStep(tourState, { kind: "overview" })
+          : step.filePath
+            ? selectTourStep(tourState, { kind: "file", filePath: step.filePath })
+            : tourState;
+      syncDiffToTourStep(next);
+    },
+    [tourState, syncDiffToTourStep],
+  );
+
+  const handleConfirmOverviewAndStart = useCallback(() => {
+    if (!tourState) return;
+    const reviewed = markCurrentTourStepReviewed(tourState);
+    const next = navigateTourStep(reviewed, "next");
+    syncDiffToTourStep(next);
+  }, [tourState, syncDiffToTourStep]);
+
+  const handleMarkCurrentReviewed = useCallback(() => {
+    if (!tourState) return;
+    setTourState(markCurrentTourStepReviewed(tourState));
+  }, [tourState]);
+
+  const handleSkipCurrentFile = useCallback(() => {
+    if (!tourState) return;
+    const next = skipCurrentTourFileAndAdvance(tourState);
+    syncDiffToTourStep(next);
+  }, [tourState, syncDiffToTourStep]);
+
+  const handleNavigateTour = useCallback(
+    (direction: "prev" | "next") => {
+      if (!tourState) return;
+      const next = navigateTourStep(tourState, direction);
+      syncDiffToTourStep(next);
+    },
+    [tourState, syncDiffToTourStep],
+  );
+
+  const handleConfirmHunkAndNext = useCallback(() => {
+    if (!tourState) return;
+    const next = confirmCurrentHunkAndAdvance(tourState);
+    syncDiffToTourStep(next);
+  }, [tourState, syncDiffToTourStep]);
+
+  const handleOpenPrCompletion = useCallback(
+    (prItem?: GhContextItem | null) => {
+      const targetPr =
+        prItem ??
+        (selectedGhItem?.kind === "pull_request" ? selectedGhItem : null) ??
+        ghItems.find((item) => item.kind === "pull_request") ??
+        null;
+      setPrCompletionTargetPr(targetPr);
+      setBriefingOpen(false);
+      setPrCompletionOpen(true);
+      if (repo && isTauriRuntime()) {
+        void commands
+          .listWorktrees(repo.path)
+          .then((entries) => {
+            if (repoPathRef.current === repo.path) {
+              setWorktrees(entries);
+            }
+          })
+          .catch(() => {});
+      }
+    },
+    [selectedGhItem, ghItems, repo],
+  );
+
+  const activeCompletionPr =
+    prCompletionTargetPr ??
+    (selectedGhItem?.kind === "pull_request" ? selectedGhItem : null) ??
+    ghItems.find((item) => item.kind === "pull_request") ??
+    null;
+
+  const linkedWorktreePath = useMemo(() => {
+    const branch = activeCompletionPr?.head_ref;
+    if (!branch || !worktrees) return null;
+    return worktrees.find((wt) => !wt.is_main && wt.branch === branch)?.path ?? null;
+  }, [activeCompletionPr?.head_ref, worktrees]);
+
+  const activeReviewThreadsForQuote = useMemo<ActiveReviewThreadSummary[]>(() => {
+    const result: ActiveReviewThreadSummary[] = [];
+    for (const thread of Object.values(threadsByKey)) {
+      const firstUser = thread.messages.find((m) => m.role === "user");
+      if (!firstUser) continue;
+      const firstAssistant = thread.messages.find((m) => m.role === "assistant");
+      result.push({
+        anchor: thread.anchor,
+        question: firstUser.content,
+        answer: firstAssistant?.content,
+      });
+    }
+    return result;
+  }, [threadsByKey]);
+
+  const tourStepsByPath = useMemo(
+    () => (tourState?.isOpen ? buildTourStepsByPath(tourState) : undefined),
+    [tourState],
+  );
+
+  const activeTourFileEntry = useMemo(() => {
+    if (!tourState?.isOpen || tourState.activeStep.kind !== "file") return null;
+    return tourState.filesByPath[tourState.activeStep.filePath] ?? null;
+  }, [tourState]);
+
+  const activeTourHunk = useMemo<HunkWalkthroughGuide | null>(() => {
+    if (!tourState?.isOpen || tourState.activeStep.kind !== "file") return null;
+    const wt = activeTourFileEntry?.walkthrough;
+    if (!wt || wt.hunks.length === 0) return null;
+    const activeHunkIndex = tourState.activeStep.activeHunkIndex;
+    return wt.hunks.find((h) => h.index === activeHunkIndex) ?? wt.hunks[0] ?? null;
+  }, [tourState, activeTourFileEntry]);
+
+  const hunkCardsByFileAndLine = useMemo(() => {
+    if (!tourState?.isOpen || tourState.activeStep.kind !== "file") {
+      return null;
+    }
+    const { filePath } = tourState.activeStep;
+    const hunks = activeTourFileEntry?.walkthrough?.hunks ?? [];
+    if (hunks.length === 0) return null;
+    const fileDiff = streamFiles.find((f) => f.path === filePath);
+    if (!fileDiff) return null;
+    return {
+      filePath,
+      totalHunks: hunks.length,
+      byLine: resolveHunkMountLineNumbers(fileDiff.rows, hunks),
+    };
+  }, [tourState, activeTourFileEntry, streamFiles]);
+
+  const renderHunkAfterAnchorSlot = useCallback(
+    (filePath: string, row: SplitDiffRow) => {
+      if (!hunkCardsByFileAndLine || hunkCardsByFileAndLine.filePath !== filePath) {
+        return null;
+      }
+      const rowLine = resolveRowLineNumber(row);
+      if (rowLine === null) return null;
+      const hunksAtLine = hunkCardsByFileAndLine.byLine.get(rowLine);
+      if (!hunksAtLine || hunksAtLine.length === 0) return null;
+
+      return (
+        <div className="space-y-2">
+          {hunksAtLine.map((hunk) => (
+            <WalkthroughInlineCard
+              key={`${filePath}:hunk:${hunk.index}`}
+              hunk={hunk}
+              totalHunks={hunkCardsByFileAndLine.totalHunks}
+              provider={provider}
+              modelId={modelId}
+              effort={effort}
+              isActive={activeTourHunk?.index === hunk.index}
+              onConfirmAndNext={handleConfirmHunkAndNext}
+              onAskWithVoice={(anchor) => {
+                setSelectedAnchor(anchor);
+                setActivateVoiceSignal((prev) => ({
+                  anchor,
+                  nonce: (prev?.nonce ?? 0) + 1,
+                }));
+              }}
+              onRequestFix={(anchor, targetHunk) => {
+                setSelectedAnchor(anchor);
+                setThreadsByKey((prev) =>
+                  toggleOrFocusInlineThread(prev, anchor, activeSourceLabel, {
+                    forceOpen: true,
+                    fixInstruction: `${targetHunk.title}: ${targetHunk.business_reason}`,
+                  }),
+                );
+              }}
+            />
+          ))}
+        </div>
+      );
+    },
+    [
+      hunkCardsByFileAndLine,
+      provider,
+      modelId,
+      effort,
+      activeTourHunk?.index,
+      handleConfirmHunkAndNext,
+      activeSourceLabel,
+    ],
+  );
+
   const renderInlineSlot = useCallback(
     (filePath: string, row: SplitDiffRow) => {
       const rowLine = resolveRowLineNumber(row);
       if (rowLine === null) return null;
 
       const matchingThreads = Object.values(threadsByKey).filter(
-        (t) => t.anchor.file_path === filePath && t.anchor.end_line === rowLine,
+        (t) => !t.closed && t.anchor.file_path === filePath && t.anchor.end_line === rowLine,
       );
       if (matchingThreads.length === 0) return null;
 
@@ -558,19 +994,23 @@ export function App() {
               sessionId={thread.sessionId}
               repoPath={repo?.path ?? null}
               target={diffTarget}
+              fixInstruction={thread.fixInstruction}
               collapsed={thread.collapsed}
+              initialDraft={thread.draftText}
+              autoFocusInput={thread.autoFocusInput}
+              onDraftChange={(draft) =>
+                setThreadsByKey((prev) => updateInlineThreadDraft(prev, thread.key, draft))
+              }
               onCollapse={() =>
                 setThreadsByKey((prev) => ({
                   ...prev,
-                  [thread.key]: { ...prev[thread.key], collapsed: true },
+                  [thread.key]: prev[thread.key]
+                    ? { ...prev[thread.key], collapsed: true, autoFocusInput: false }
+                    : prev[thread.key],
                 }))
               }
-              onExpand={() =>
-                setThreadsByKey((prev) => ({
-                  ...prev,
-                  [thread.key]: { ...prev[thread.key], collapsed: false },
-                }))
-              }
+              onExpand={() => setThreadsByKey((prev) => expandInlineThread(prev, thread.key))}
+              onClose={() => setThreadsByKey((prev) => closeInlineThread(prev, thread.key))}
               onChangeProvider={handleChangeProvider}
               onAppendMessage={(msg, nextSessionId) =>
                 setThreadsByKey((prev) => {
@@ -598,10 +1038,153 @@ export function App() {
     [threadsByKey, provider, modelId, effort, repo?.path, diffTarget, handleChangeProvider],
   );
 
+  const tourBarNode = useMemo(() => {
+    if (!tourState?.isOpen) return undefined;
+    return (
+      <GuidedTourBar
+        steps={buildTourTrailSteps(tourState)}
+        activeStep={tourState.activeStep}
+        onSelectStep={handleSelectTourTrailStep}
+        onMarkReviewed={handleMarkCurrentReviewed}
+        onSkipCurrentFile={handleSkipCurrentFile}
+        onPrev={() => handleNavigateTour("prev")}
+        onNext={() => handleNavigateTour("next")}
+        onOpenPrCompletion={
+          ghItems.some((item) => item.kind === "pull_request")
+            ? () => handleOpenPrCompletion()
+            : undefined
+        }
+        onClose={() => {
+          tourRunIdRef.current += 1;
+          setTourState(null);
+          setPrOverviewLoading(false);
+          setPrOverviewError(null);
+        }}
+      />
+    );
+  }, [
+    tourState,
+    handleSelectTourTrailStep,
+    handleMarkCurrentReviewed,
+    handleSkipCurrentFile,
+    handleNavigateTour,
+    ghItems,
+    handleOpenPrCompletion,
+  ]);
+
+  const topBannerNode = useMemo(() => {
+    if (prOverviewLoading || (prOverviewError && !tourState)) {
+      return (
+        <PrOverviewGuidePanel
+          overview={null}
+          loading={prOverviewLoading}
+          error={prOverviewError}
+          onRetry={() =>
+            void handleStartWalkthrough({
+              scope: briefingScope,
+              mode: briefingMode,
+              selectedGhItem,
+            })
+          }
+          onToggleSkipFile={() => {}}
+          onConfirmOverviewAndStart={() => {}}
+        />
+      );
+    }
+
+    if (!tourState?.isOpen) return undefined;
+
+    if (tourState.activeStep.kind === "overview") {
+      const skippedByPath: Record<string, boolean> = {};
+      for (const path of tourState.fileOrderPaths) {
+        const entry = tourState.filesByPath[path];
+        if (entry) skippedByPath[path] = entry.skipped;
+      }
+      return (
+        <PrOverviewGuidePanel
+          overview={tourState.overview}
+          skippedByPath={skippedByPath}
+          onToggleSkipFile={(filePath) =>
+            setTourState((prev) => (prev ? toggleTourFileSkip(prev, filePath) : prev))
+          }
+          onSelectFile={(filePath) => {
+            const next = selectTourStep(tourState, { kind: "file", filePath });
+            syncDiffToTourStep(next);
+          }}
+          onConfirmOverviewAndStart={handleConfirmOverviewAndStart}
+        />
+      );
+    }
+
+    if (!tourState.scope.include_file_guide) {
+      return undefined;
+    }
+
+    const { filePath } = tourState.activeStep;
+    const entry = tourState.filesByPath[filePath];
+    if (!entry) return undefined;
+
+    if (entry.walkthrough) {
+      return (
+        <FileWalkthroughHeader
+          walkthrough={entry.walkthrough}
+          loadingHunks={entry.loading}
+          onRequestHunkGeneration={
+            tourState.scope.include_hunk_walkthrough
+              ? () => void generateWalkthroughForFile(filePath, true)
+              : undefined
+          }
+        />
+      );
+    }
+
+    if (diffOnlyFilePaths.has(filePath)) {
+      return undefined;
+    }
+
+    return (
+      <OnDemandFilePromptCard
+        filePath={filePath}
+        reason={entry.step.reason}
+        reviewedCount={buildReviewedContexts(tourState, filePath).length}
+        loading={entry.loading}
+        error={entry.error}
+        onGenerateFull={() =>
+          void generateWalkthroughForFile(filePath, tourState.scope.include_hunk_walkthrough)
+        }
+        onGenerateFileOnly={() => void generateWalkthroughForFile(filePath, false)}
+        onSkipFile={() =>
+          setDiffOnlyFilePaths((prev) => {
+            const next = new Set(prev);
+            next.add(filePath);
+            return next;
+          })
+        }
+      />
+    );
+  }, [
+    prOverviewLoading,
+    prOverviewError,
+    tourState,
+    briefingScope,
+    briefingMode,
+    selectedGhItem,
+    diffOnlyFilePaths,
+    handleStartWalkthrough,
+    syncDiffToTourStep,
+    handleConfirmOverviewAndStart,
+    generateWalkthroughForFile,
+  ]);
+
+  const primaryPrItem =
+    selectedGhItem?.kind === "pull_request"
+      ? selectedGhItem
+      : (ghItems.find((i) => i.kind === "pull_request") ?? null);
   const primaryGhNumber = ghItems[0]?.number;
+  const tourIsActive = Boolean(tourState?.isOpen || prOverviewLoading);
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden bg-[var(--gb-bg)] text-[var(--gb-fg)]">
+    <div className="relative flex h-screen flex-col overflow-hidden bg-[var(--gb-bg)] text-[var(--gb-fg)]">
       {/* Shared Top Toolbar */}
       <header className="relative flex h-11 shrink-0 items-center justify-between gap-1.5 border-b border-[var(--gb-border)] bg-[var(--gb-surface)] px-2 xl:gap-2 xl:px-3">
         <div className="flex min-w-0 shrink-0 items-center gap-1.5 xl:gap-2">
@@ -662,7 +1245,6 @@ export function App() {
             </button>
           </div>
 
-          {/* Inline path form on 2xl+ screens; compact toggle button on narrower windows */}
           <form
             className="hidden items-center gap-1 2xl:flex"
             onSubmit={(e) => {
@@ -762,10 +1344,15 @@ export function App() {
                 <button
                   type="button"
                   onClick={() => {
+                    tourRunIdRef.current += 1;
+                    setTourState(null);
+                    setPrOverviewLoading(false);
+                    setPrOverviewError(null);
                     setRepo(null);
                     setWorkingTreeStatus(null);
                     setGhItems([]);
                     setSelectedGhItem(null);
+                    setWorktrees(undefined);
                     setRepoPickerOpen(false);
                     setScreen("graph");
                   }}
@@ -864,7 +1451,7 @@ export function App() {
           )}
         </div>
 
-        {/* Right: AI Subscription Selector & Brief Me */}
+        {/* Right: AI Subscription Selector, PR Completion & Brief Me */}
         <div className="flex shrink-0 items-center gap-1.5 xl:gap-2">
           <AiProviderPill
             provider={provider}
@@ -877,22 +1464,60 @@ export function App() {
             onChangeModelId={setModelId}
             onChangeEffort={setEffort}
           />
+          {repo && primaryPrItem && (
+            <button
+              type="button"
+              onClick={() => handleOpenPrCompletion(primaryPrItem)}
+              data-testid="topbar-pr-completion-btn"
+              className="hidden shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--gb-teal)]/45 bg-[var(--gb-teal)]/15 px-2 py-1 text-xs font-medium text-teal-200 hover:bg-[var(--gb-teal)]/25 md:inline-flex"
+              title={`PR #${primaryPrItem.number} のレビュー提出・マージ・クローズ`}
+            >
+              <GitPullRequest className="h-3.5 w-3.5 text-[var(--gb-teal)]" />
+              <span>PR #{primaryPrItem.number}</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setBriefingOpen((prev) => !prev)}
-            className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md bg-[var(--gb-primary)] px-2 py-1 text-xs font-medium text-white hover:opacity-90 xl:gap-1.5 xl:px-2.5"
-            title="Issue/PR と差分からレビュー提出用の説明を生成（Esc で閉じる）"
+            data-testid="topbar-brief-me-btn"
+            className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2 py-1 text-xs font-medium transition-opacity hover:opacity-90 xl:gap-1.5 xl:px-2.5 ${
+              tourIsActive
+                ? "border border-[var(--gb-teal)]/60 bg-[var(--gb-teal)]/20 text-teal-100"
+                : "bg-[var(--gb-primary)] text-white"
+            }`}
+            title="Issue/PR と差分から段階的な案内と確認順序を生成（Esc で閉じる）"
           >
             <Sparkles className="h-3.5 w-3.5" />
             <span>
-              Brief Me
-              {primaryGhNumber !== undefined && (
+              {tourIsActive ? "Brief Me (案内中)" : "Brief Me"}
+              {!tourIsActive && primaryGhNumber !== undefined && (
                 <span className="hidden xl:inline"> (#{primaryGhNumber})</span>
               )}
             </span>
           </button>
         </div>
       </header>
+
+      <BriefMePopover
+        isOpen={briefingOpen}
+        onClose={() => setBriefingOpen(false)}
+        repoPath={repo?.path ?? null}
+        target={diffTarget}
+        provider={provider}
+        modelId={modelId}
+        effort={effort}
+        ghItems={ghItems}
+        selectedGhItem={selectedGhItem}
+        onSelectGhItem={setSelectedGhItem}
+        scope={briefingScope}
+        onChangeScope={setBriefingScope}
+        mode={briefingMode}
+        onChangeMode={setBriefingMode}
+        loading={prOverviewLoading}
+        error={prOverviewError}
+        onStartWalkthrough={handleStartWalkthrough}
+        onOpenPrCompletion={handleOpenPrCompletion}
+      />
 
       {errorMessage && (
         <div className="flex items-center justify-between border-b border-[var(--gb-error)]/40 bg-[var(--gb-error)]/15 px-3 py-1.5 text-xs text-[var(--gb-error)]">
@@ -926,15 +1551,23 @@ export function App() {
             prIssuesLoading={prIssuesLoading}
             prIssuesError={prIssuesError}
             ghAvailable={hasGithubRemote(workingTreeStatus?.remote_url)}
+            onRefreshPrIssues={() => {
+              if (repo) refreshPrIssuesBackground(repo.path);
+            }}
+            worktreesOverride={worktrees}
+            worktreeCleanupRequest={worktreeCleanupRequest}
+            onWorktreesMutated={() => {
+              if (repo) void refreshLocalRepoState(repo);
+            }}
             onBriefMe={handleOpenBriefMe}
             onOpenDiff={(target) => {
               if (target) {
-                setDiffTarget(target);
+                applyDiffTarget(target);
               }
               setScreen("diff");
             }}
             onOpenFileDiff={(target, filePath) => {
-              setDiffTarget(target);
+              applyDiffTarget(target);
               const anchor: CodeAnchor = { file_path: filePath, start_line: 1, end_line: 1 };
               setSelectedAnchor(anchor);
               setScrollToAnchorSignal((prev) => ({ anchor, nonce: (prev?.nonce ?? 0) + 1 }));
@@ -967,23 +1600,24 @@ export function App() {
             onDiscardFile={handleDiscardFile}
             onCommit={handleCreateCommit}
             onStashSave={handleStashSave}
+            tourStepsByPath={tourStepsByPath}
+            controlledSelection={controlledDiffSelection}
+            onSelectionChange={(nextSelection) => {
+              setControlledDiffSelection(nextSelection);
+              if (nextSelection.kind === "file" && tourState?.isOpen) {
+                const updated = selectTourStep(tourState, {
+                  kind: "file",
+                  filePath: nextSelection.filePath,
+                });
+                setTourState(updated);
+              }
+            }}
+            tourBarSlot={tourBarNode}
+            topBannerSlot={topBannerNode}
+            highlightedAnchor={activeTourHunk?.anchor ?? null}
+            renderHunkAfterAnchorSlot={renderHunkAfterAnchorSlot}
           />
         )}
-
-        <BriefingOverlay
-          isOpen={briefingOpen}
-          onClose={() => setBriefingOpen(false)}
-          repoPath={repo?.path ?? null}
-          target={diffTarget}
-          provider={provider}
-          modelId={modelId}
-          effort={effort}
-          ghItems={ghItems}
-          selectedGhItem={selectedGhItem}
-          onSelectGhItem={setSelectedGhItem}
-          onOpenPrDiff={handleOpenPrDiffFromBriefing}
-          onJumpToAnchor={handleJumpToAnchor}
-        />
       </main>
 
       {screen === "diff" && (
@@ -995,8 +1629,32 @@ export function App() {
           activeFilePath={activeFilePath}
           activeSymbols={activeSymbols}
           onSubmitQuestion={handleVoiceOrTextQuestion}
+          activateVoiceSignal={activateVoiceSignal}
         />
       )}
+
+      <PrCompletionModal
+        isOpen={prCompletionOpen}
+        onClose={() => setPrCompletionOpen(false)}
+        repoPath={repo?.path ?? null}
+        prItem={activeCompletionPr}
+        activeThreads={activeReviewThreadsForQuote}
+        linkedWorktreePath={linkedWorktreePath}
+        onRequestWorktreeCleanup={(headRef) => {
+          setPrCompletionOpen(false);
+          setScreen("graph");
+          setWorktreeCleanupRequest((prev) => ({
+            headRef,
+            nonce: (prev?.nonce ?? 0) + 1,
+          }));
+        }}
+        onPrMutated={async () => {
+          if (repo) {
+            await handleRepoMutated(repo);
+            refreshPrIssuesBackground(repo.path);
+          }
+        }}
+      />
     </div>
   );
 }

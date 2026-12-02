@@ -50,6 +50,7 @@ export interface VoiceDockProps {
   onPrepareModel?: () => Promise<VoiceModelStatus>;
   initialPhase?: VoiceDockPhase;
   initialTextInputOpen?: boolean;
+  activateVoiceSignal?: { nonce: number; anchor?: CodeAnchor | null };
 }
 
 /**
@@ -70,6 +71,7 @@ export function VoiceDock({
   onPrepareModel,
   initialPhase = "idle",
   initialTextInputOpen = false,
+  activateVoiceSignal,
 }: VoiceDockProps) {
   const [phase, setPhase] = useState<VoiceDockPhase>(initialPhase);
   const [waveformBars, setWaveformBars] = useState<number[]>(() => [...IDLE_WAVEFORM_BARS]);
@@ -84,6 +86,8 @@ export function VoiceDock({
   const recorderRef = useRef<LiveAudioRecorder | null>(null);
   const activeRecordingIdRef = useRef<string | null>(null);
   const waveformUnlistenRef = useRef<(() => void) | undefined>(undefined);
+  const lastActivateNonceRef = useRef<number | null>(null);
+  const toggleRecordingRef = useRef<() => Promise<void>>(async () => {});
 
   useEffect(() => {
     if (initialModelStatus !== undefined) {
@@ -297,6 +301,17 @@ export function VoiceDock({
     setTextDraft("");
     await onSubmitQuestion?.(trimmed, selectedAnchor ?? null, "text");
   }
+
+  toggleRecordingRef.current = handleToggleRecording;
+
+  useEffect(() => {
+    if (!activateVoiceSignal) return;
+    if (lastActivateNonceRef.current === activateVoiceSignal.nonce) return;
+    lastActivateNonceRef.current = activateVoiceSignal.nonce;
+    if (phase === "idle" || phase === "error") {
+      void toggleRecordingRef.current();
+    }
+  }, [activateVoiceSignal, phase]);
 
   const downloadPct = clampProgressPct(modelStatus.progress_pct);
   const anchorChip = selectedAnchor ? formatVoiceAnchorChip(selectedAnchor) : null;
