@@ -34,6 +34,7 @@ import {
   createInitialTourState,
   DEFAULT_BRIEFING_GRANULARITY,
   DEFAULT_BRIEFING_MODE,
+  DEFAULT_BRIEFING_SCENARIO,
   DEFAULT_BRIEFING_SCOPE,
   FALLBACK_PROVIDERS,
   findFirstActiveFilePath,
@@ -74,12 +75,13 @@ import {
 import type { ModuleSelection } from "./features/diff/ModuleSidebar";
 import { GraphScreen, type TreeOrientation } from "./features/graph/GraphScreen";
 import { hasGithubRemote, loadRecentRepos, recordRecentRepo } from "./features/graph/recentRepos";
-import type { PrIssueItem, RecentRepoEntry } from "./features/graph/types";
+import type { GraphBriefingContext, PrIssueItem, RecentRepoEntry } from "./features/graph/types";
 import { VoiceDock } from "./features/voice/VoiceDock";
 import {
   type AiProviderKind,
   type BriefingGenerationMode,
   type BriefingGranularity,
+  type BriefingScenario,
   type BriefingScopeOptions,
   type CloneRequest_Deserialize,
   type CodeAnchor,
@@ -170,6 +172,9 @@ export function App() {
   const [briefingGranularity, setBriefingGranularity] = useState<BriefingGranularity>(
     DEFAULT_BRIEFING_GRANULARITY,
   );
+  const [briefingScenario, setBriefingScenario] =
+    useState<BriefingScenario>(DEFAULT_BRIEFING_SCENARIO);
+  const [briefingRangeLabel, setBriefingRangeLabel] = useState<string | null>(null);
   const [prOverviewLoading, setPrOverviewLoading] = useState(false);
   const [prOverviewError, setPrOverviewError] = useState<string | null>(null);
   const [tourState, setTourState] = useState<BriefingTourState | null>(null);
@@ -507,9 +512,23 @@ export function App() {
   }, [ghItems, diffTarget]);
 
   const handleOpenBriefMe = useCallback(
-    (target?: DiffTarget) => {
+    (target?: DiffTarget, context?: GraphBriefingContext) => {
       if (target) {
         applyDiffTarget(target);
+      }
+      if (context) {
+        setBriefingScenario(context.scenario);
+        setBriefingRangeLabel(context.rangeLabel ?? null);
+        if (context.preferGranularity) {
+          setBriefingGranularity(context.preferGranularity);
+        } else if (target?.kind === "range") {
+          setBriefingGranularity(
+            (context.detectedPrCount ?? 0) > 0 ? "by_pull_request" : "by_commit",
+          );
+        }
+      } else {
+        setBriefingScenario(DEFAULT_BRIEFING_SCENARIO);
+        setBriefingRangeLabel(null);
       }
       setBriefingOpen(true);
     },
@@ -645,10 +664,11 @@ export function App() {
 
     if (nextTour.activeStep.kind === "commit_overview") {
       const { commitOid } = nextTour.activeStep;
+      const unitTarget =
+        nextTour.commitsByOid[commitOid]?.step.unit_target ??
+        ({ kind: "commit", oid: commitOid } satisfies DiffTarget);
       setDiffTarget((prev) =>
-        prev.kind === "commit" && prev.oid === commitOid
-          ? prev
-          : { kind: "commit", oid: commitOid },
+        JSON.stringify(prev) === JSON.stringify(unitTarget) ? prev : unitTarget,
       );
       setControlledDiffSelection(undefined);
       const firstCommitFile = nextTour.commitsByOid[commitOid]?.fileOrderPaths.find(
@@ -662,10 +682,11 @@ export function App() {
 
     const { filePath, activeHunkIndex, commitOid } = nextTour.activeStep;
     if (commitOid) {
+      const unitTarget =
+        nextTour.commitsByOid[commitOid]?.step.unit_target ??
+        ({ kind: "commit", oid: commitOid } satisfies DiffTarget);
       setDiffTarget((prev) =>
-        prev.kind === "commit" && prev.oid === commitOid
-          ? prev
-          : { kind: "commit", oid: commitOid },
+        JSON.stringify(prev) === JSON.stringify(unitTarget) ? prev : unitTarget,
       );
     }
     setControlledDiffSelection({ kind: "file", filePath });
@@ -781,13 +802,12 @@ export function App() {
         prev ? setFileWalkthroughLoading(prev, filePath, true, null, resolvedCommitOid) : prev,
       );
 
-      const commitWalkthrough = resolvedCommitOid
-        ? snapshotTour.commitsByOid[resolvedCommitOid]?.walkthrough
-        : null;
+      const commitEntry = resolvedCommitOid ? snapshotTour.commitsByOid[resolvedCommitOid] : null;
+      const commitWalkthrough = commitEntry?.walkthrough ?? null;
       const prGoalContext = [
         buildPrGoalContext(snapshotTour.overview),
         commitWalkthrough
-          ? `コミット ${commitWalkthrough.short_oid} (${commitWalkthrough.message_subject}): ${commitWalkthrough.why_this_commit} / ${commitWalkthrough.what_changed}`
+          ? `単位 ${commitWalkthrough.short_oid} (${commitWalkthrough.message_subject}): ${commitWalkthrough.why_this_commit} / ${commitWalkthrough.what_changed}`
           : "",
       ]
         .filter(Boolean)
@@ -795,7 +815,9 @@ export function App() {
 
       const effectiveDiffTarget: DiffTarget =
         targetOverride ??
-        (resolvedCommitOid ? { kind: "commit", oid: resolvedCommitOid } : diffTarget);
+        (resolvedCommitOid
+          ? (commitEntry?.step.unit_target ?? { kind: "commit", oid: resolvedCommitOid })
+          : diffTarget);
 
       try {
         const walkthrough = await invokeGenerateFileWalkthrough({
@@ -871,6 +893,8 @@ export function App() {
       scope: BriefingScopeOptions;
       mode: BriefingGenerationMode;
       granularity: BriefingGranularity;
+      scenario?: BriefingScenario;
+      rangeLabel?: string | null;
       selectedGhItem: GhContextItem | null;
     }) => {
       if (!repo || !isTauriRuntime()) {
@@ -881,9 +905,14 @@ export function App() {
       }
 
       const runId = ++tourRunIdRef.current;
+      const effectiveScenario = params.scenario ?? briefingScenario;
+      const effectiveRangeLabel =
+        params.rangeLabel !== undefined ? params.rangeLabel : briefingRangeLabel;
       setBriefingScope(params.scope);
       setBriefingMode(params.mode);
       setBriefingGranularity(params.granularity);
+      setBriefingScenario(effectiveScenario);
+      setBriefingRangeLabel(effectiveRangeLabel);
       setSelectedGhItem(params.selectedGhItem);
       setBriefingOpen(false);
       setScreen("diff");
@@ -920,8 +949,8 @@ export function App() {
           scope: params.scope,
           mode: params.mode,
           granularity: params.granularity,
-          scenario: "pr_review",
-          range_label: null,
+          scenario: effectiveScenario,
+          range_label: effectiveRangeLabel,
           provider,
           model_id: modelId,
           effort,
@@ -938,7 +967,7 @@ export function App() {
         setPrOverviewLoading(false);
         syncDiffToTourStep(initialTour);
 
-        if (params.granularity === "by_file") {
+        if (initialTour.granularity === "by_file") {
           const firstFile = findFirstActiveFilePath(initialTour);
           if (firstFile && !params.scope.include_pr_overview) {
             setControlledDiffSelection({ kind: "file", filePath: firstFile });
@@ -975,6 +1004,9 @@ export function App() {
               if (params.scope.include_file_guide) {
                 const updatedEntry = tourStateRef.current?.commitsByOid[commitOid];
                 if (!updatedEntry) continue;
+                const unitDiffTarget =
+                  updatedEntry.step.unit_target ??
+                  ({ kind: "commit", oid: commitOid } satisfies DiffTarget);
                 for (const filePath of updatedEntry.fileOrderPaths) {
                   if (tourRunIdRef.current !== runId) return;
                   const fEntry = updatedEntry.filesByPath[filePath];
@@ -983,7 +1015,7 @@ export function App() {
                     filePath,
                     params.scope.include_hunk_walkthrough,
                     runId,
-                    { kind: "commit", oid: commitOid },
+                    unitDiffTarget,
                     commitOid,
                   );
                 }
@@ -1000,6 +1032,8 @@ export function App() {
     [
       repo,
       diffTarget,
+      briefingScenario,
+      briefingRangeLabel,
       provider,
       modelId,
       effort,
@@ -1360,6 +1394,8 @@ export function App() {
               scope: briefingScope,
               mode: briefingMode,
               granularity: briefingGranularity,
+              scenario: briefingScenario,
+              rangeLabel: briefingRangeLabel,
               selectedGhItem,
             })
           }
@@ -1503,6 +1539,8 @@ export function App() {
     briefingScope,
     briefingMode,
     briefingGranularity,
+    briefingScenario,
+    briefingRangeLabel,
     selectedGhItem,
     diffOnlyFilePaths,
     handleStartWalkthrough,
@@ -1852,6 +1890,9 @@ export function App() {
         onChangeMode={setBriefingMode}
         granularity={briefingGranularity}
         onChangeGranularity={setBriefingGranularity}
+        scenario={briefingScenario}
+        onChangeScenario={setBriefingScenario}
+        rangeLabel={briefingRangeLabel}
         loading={prOverviewLoading}
         error={prOverviewError}
         onStartWalkthrough={handleStartWalkthrough}
