@@ -1,4 +1,5 @@
 import {
+  type AgentBotStatus,
   type AiProviderKind,
   type BriefingGenerationMode,
   type BriefingGranularity,
@@ -1476,12 +1477,227 @@ export function buildLgtmReviewRequest(repoPath: string, prNumber: number): Subm
   };
 }
 
+export type PrApprovalEligibilityStatus = "bot_authored" | "self_authored" | "eligible" | "unknown";
+
+export interface PrApprovalEligibility {
+  status: PrApprovalEligibilityStatus;
+  authorLogin: string | null;
+  viewerLogin: string | null;
+  canApprove: boolean;
+  reason: string;
+}
+
+function cleanGithubDisplayLogin(login: string | null | undefined): string | null {
+  if (!login) return null;
+  const trimmed = login.trim().replace(/^@+/, "").trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+/**
+ * Normalize a GitHub username or App actor login (`@User`, `app/<slug>`, `<slug>[bot]`)
+ * into a canonical lowercase key for identity comparison.
+ */
+export function normalizeGithubLogin(login: string | null | undefined): string | null {
+  const cleaned = cleanGithubDisplayLogin(login);
+  if (!cleaned) return null;
+  const lower = cleaned.toLowerCase();
+  if (lower.startsWith("app/")) {
+    const slug = lower.slice(4).trim();
+    if (!slug) return null;
+    return slug.endsWith("[bot]") ? slug : `${slug}[bot]`;
+  }
+  return lower;
+}
+
+function isBotLoginFormat(normalizedLogin: string | null): boolean {
+  return Boolean(normalizedLogin?.endsWith("[bot]"));
+}
+
+function resolveConfiguredBotLoginKeys(agentBotStatus?: AgentBotStatus | null): {
+  botActorKey: string | null;
+  appSlugKey: string | null;
+} {
+  if (!agentBotStatus) {
+    return { botActorKey: null, appSlugKey: null };
+  }
+  const appSlugKey = normalizeGithubLogin(agentBotStatus.app_slug);
+  const botActorKey =
+    normalizeGithubLogin(agentBotStatus.bot_actor_login) ??
+    (appSlugKey ? (appSlugKey.endsWith("[bot]") ? appSlugKey : `${appSlugKey}[bot]`) : null);
+  return { botActorKey, appSlugKey };
+}
+
+/**
+ * Determine whether the currently authenticated GitHub user can approve the selected PR,
+ * detecting Bot-authored PRs (`bot_authored`), self-authored PRs (`self_authored`),
+ * other-authored PRs (`eligible`), and incomplete metadata (`unknown`).
+ */
+export function resolvePrApprovalEligibility(
+  prItem: GhContextItem | null | undefined,
+  agentBotStatus?: AgentBotStatus | null,
+): PrApprovalEligibility {
+  const viewerLogin = cleanGithubDisplayLogin(agentBotStatus?.viewer_login);
+  const viewerKey = normalizeGithubLogin(agentBotStatus?.viewer_login);
+
+  if (prItem?.kind !== "pull_request") {
+    return {
+      status: "unknown",
+      authorLogin: null,
+      viewerLogin,
+      canApprove: true,
+      reason: "対象 Pull Request が未選択のため、作成者と承認可否を判定できません。",
+    };
+  }
+
+  const authorLogin = cleanGithubDisplayLogin(prItem.author_login);
+  const authorKey = normalizeGithubLogin(prItem.author_login);
+
+  if (authorKey && viewerKey && authorKey === viewerKey) {
+    return {
+      status: "self_authored",
+      authorLogin,
+      viewerLogin,
+      canApprove: false,
+      reason: `PR 作成者とログイン中ユーザー（@${viewerLogin}）が同一のため、GitHub 仕様上 Approve はできません。確認済みコメントを投稿して Merge、または次回から Agent Bot 名義での PR 作成をご利用ください。`,
+    };
+  }
+
+  const { botActorKey, appSlugKey } = resolveConfiguredBotLoginKeys(agentBotStatus);
+  const matchesConfiguredBot = Boolean(
+    authorKey &&
+      ((botActorKey && authorKey === botActorKey) ||
+        (agentBotStatus?.configured && appSlugKey && authorKey === appSlugKey)),
+  );
+  const isBotAuthor =
+    Boolean(prItem.is_bot_author) || isBotLoginFormat(authorKey) || matchesConfiguredBot;
+
+  if (isBotAuthor) {
+    return {
+      status: "bot_authored",
+      authorLogin,
+      viewerLogin,
+      canApprove: true,
+      reason: viewerLogin
+        ? `作成者が Agent Bot のため、ログイン中アカウント（@${viewerLogin}）で通常どおり LGTM (Approve) を提出できます。`
+        : "作成者が Agent Bot のため、ご自身のアカウントで通常どおり LGTM (Approve) を提出できます。",
+    };
+  }
+
+  if (authorKey && viewerKey) {
+    return {
+      status: "eligible",
+      authorLogin,
+      viewerLogin,
+      canApprove: true,
+      reason: `PR 作成者（@${authorLogin}）とログイン中アカウント（@${viewerLogin}）が異なるため、通常どおり Approve できます。`,
+    };
+  }
+
+  return {
+    status: "unknown",
+    authorLogin,
+    viewerLogin,
+    canApprove: true,
+    reason: authorLogin
+      ? "ログイン中 GitHub アカウントが未取得のため、自己 PR かどうかを自動判定できません。"
+      : "PR 作成者情報を取得できないため、承認可否の自動判定をスキップしました。",
+  };
+}
+
+/**
+ * Build the confirmation comment body posted via `--comment` before merging a self-authored PR.
+ */
+export function buildConfirmCommentAndMergeNote(params?: {
+  customComment?: string | null;
+  authorLogin?: string | null;
+  viewerLogin?: string | null;
+}): string {
+  const custom = params?.customComment?.trim();
+  if (custom) {
+    return custom;
+  }
+  const actor = cleanGithubDisplayLogin(params?.viewerLogin ?? params?.authorLogin);
+  if (actor) {
+    return `自己 PR 確認済みコメント（@${actor} が変更内容と動作確認を完了したためマージします）。`;
+  }
+  return "自己 PR 確認済みコメント（変更内容と動作確認を完了したためマージします）。";
+}
+
+export function buildConfirmCommentReviewRequest(
+  repoPath: string,
+  prNumber: number,
+  options?: {
+    commentBody?: string | null;
+    authorLogin?: string | null;
+    viewerLogin?: string | null;
+  },
+): SubmitPrReviewRequest {
+  return {
+    repo_path: repoPath,
+    pr_number: prNumber,
+    verdict: "comment",
+    body: buildConfirmCommentAndMergeNote({
+      customComment: options?.commentBody,
+      authorLogin: options?.authorLogin,
+      viewerLogin: options?.viewerLogin,
+    }),
+  };
+}
+
+/**
+ * Sequentially submit a confirmation `--comment` review and then merge the pull request.
+ * Aborts before merging if posting the comment fails, and clarifies partial completion if merge fails.
+ */
+export async function executeConfirmCommentAndMerge(params: {
+  repoPath: string;
+  prNumber: number;
+  commentBody?: string | null;
+  authorLogin?: string | null;
+  viewerLogin?: string | null;
+  mergeMethod: MergePrMethod;
+  deleteBranch: boolean;
+  submitReview?: (request: SubmitPrReviewRequest) => Promise<PrActionResult>;
+  mergePr?: (request: MergePrRequest) => Promise<PrActionResult>;
+}): Promise<PrActionResult> {
+  const submitReview = params.submitReview ?? invokeSubmitPrReview;
+  const mergePr = params.mergePr ?? invokeMergePullRequest;
+
+  const commentReq = buildConfirmCommentReviewRequest(params.repoPath, params.prNumber, {
+    commentBody: params.commentBody,
+    authorLogin: params.authorLogin,
+    viewerLogin: params.viewerLogin,
+  });
+  const commentResult = await submitReview(commentReq);
+
+  const mergeReq: MergePrRequest = {
+    repo_path: params.repoPath,
+    pr_number: params.prNumber,
+    method: params.mergeMethod,
+    delete_branch: params.deleteBranch,
+  };
+  try {
+    const mergeResult = await mergePr(mergeReq);
+    return {
+      ...mergeResult,
+      summary: `確認済みコメントを投稿し、${mergeResult.summary}`,
+      head_ref: mergeResult.head_ref ?? commentResult.head_ref,
+      url: mergeResult.url ?? commentResult.url,
+    };
+  } catch (err) {
+    throw new Error(
+      `確認済みコメントは投稿されましたが、Merge に失敗しました: ${formatBriefingError(err)}`,
+    );
+  }
+}
+
 export function isPrClosedOrMergedResult(result: PrActionResult | null | undefined): boolean {
   if (!result) return false;
   const normalized = result.action.trim().toLowerCase();
   return (
     normalized === "merge" ||
     normalized === "merged" ||
+    normalized === "squash" ||
+    normalized === "rebase" ||
     normalized === "close" ||
     normalized === "closed"
   );

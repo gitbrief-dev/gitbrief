@@ -1,6 +1,8 @@
 import {
   AlertCircle,
+  AlertTriangle,
   Archive,
+  Bot,
   CheckCircle2,
   ExternalLink,
   FolderGit2,
@@ -8,6 +10,7 @@ import {
   GitMerge,
   GitPullRequest,
   Loader2,
+  MessageSquareCheck,
   MessageSquareQuote,
   Send,
   Trash2,
@@ -15,6 +18,7 @@ import {
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import type {
+  AgentBotStatus,
   AiProviderKind,
   ClosePrRequest,
   GhContextItem,
@@ -27,7 +31,9 @@ import type {
 import { mergeDictatedText, VoiceDictateButton } from "../voice/VoiceDictateButton";
 import {
   type ActiveReviewThreadSummary,
+  buildConfirmCommentAndMergeNote,
   buildLgtmReviewRequest,
+  executeConfirmCommentAndMerge,
   formatBriefingError,
   formatGhBranchSummary,
   formatReviewThreadQuote,
@@ -40,6 +46,7 @@ import {
   isTauriRuntime,
   MERGE_PR_METHOD_LABELS,
   PR_REVIEW_VERDICT_LABELS,
+  resolvePrApprovalEligibility,
 } from "./briefingModel";
 
 export type { ActiveReviewThreadSummary };
@@ -49,6 +56,8 @@ export interface PrCompletionModalProps {
   onClose: () => void;
   repoPath: string | null;
   prItem: GhContextItem | null;
+  agentBotStatus?: AgentBotStatus | null;
+  onOpenAgentBotSetup?: () => void;
   provider?: AiProviderKind;
   modelId?: string;
   availableModelIds?: readonly string[];
@@ -67,6 +76,7 @@ const MERGE_METHOD_OPTIONS: readonly MergePrMethod[] = ["merge", "squash", "reba
 
 /**
  * PR review submission (`LGTM (Approve)` / detailed verdict with quote insertion),
+ * creator-aware Bot approval / self-PR safety guard (`--comment` + Merge and Agent Bot setup),
  * `Merge PR`, `Close PR`, and post-completion worktree cleanup prompt modal.
  */
 export function PrCompletionModal({
@@ -74,6 +84,8 @@ export function PrCompletionModal({
   onClose,
   repoPath,
   prItem,
+  agentBotStatus = null,
+  onOpenAgentBotSetup,
   provider = "agy",
   modelId = "",
   availableModelIds = [],
@@ -97,9 +109,19 @@ export function PrCompletionModal({
   const [error, setError] = useState<string | null>(null);
   const [actionResult, setActionResult] = useState<PrActionResult | null>(initialActionResult);
 
+  const approval = resolvePrApprovalEligibility(prItem, agentBotStatus);
+  const effectiveVerdict: PrReviewVerdict =
+    !approval.canApprove && verdict === "approve" ? "comment" : verdict;
+
   useEffect(() => {
     setActionResult(initialActionResult);
   }, [initialActionResult]);
+
+  useEffect(() => {
+    if (!approval.canApprove && verdict === "approve") {
+      setVerdict("comment");
+    }
+  }, [approval.canApprove, verdict]);
 
   useEffect(() => {
     if (!isOpen || typeof window === "undefined") return;
@@ -125,7 +147,16 @@ export function PrCompletionModal({
     Boolean(prNumber) && (Boolean(onMergePr) || (Boolean(repoPath) && isTauriRuntime()));
   const canInvokeClose =
     Boolean(prNumber) && (Boolean(onClosePr) || (Boolean(repoPath) && isTauriRuntime()));
+  const canInvokeConfirmAndMerge = canInvokeSubmit && canInvokeMerge;
   const isBusy = submittingAction !== null;
+  const selfApproveDisabledTooltip = !approval.canApprove
+    ? "自分が作成した PR は GitHub 仕様上 Approve できません。確認済みコメントを投稿して Merge をご利用ください。"
+    : undefined;
+  const defaultConfirmNote = buildConfirmCommentAndMergeNote({
+    customComment: reviewBody,
+    authorLogin: approval.authorLogin,
+    viewerLogin: approval.viewerLogin,
+  });
 
   async function executeAction(actionName: string, runner: () => Promise<PrActionResult>) {
     if (isBusy) return;
@@ -144,6 +175,10 @@ export function PrCompletionModal({
 
   async function handleQuickLgtm() {
     if (!prNumber) return;
+    if (!approval.canApprove) {
+      setError(approval.reason);
+      return;
+    }
     const req = buildLgtmReviewRequest(repoPath ?? "", prNumber);
     await executeAction("lgtm", () =>
       onSubmitReview ? onSubmitReview(req) : invokeSubmitPrReview(req),
@@ -152,18 +187,39 @@ export function PrCompletionModal({
 
   async function handleSubmitDetailedReview() {
     if (!prNumber) return;
-    if (verdict === "request_changes" && !reviewBody.trim()) {
+    if (effectiveVerdict === "approve" && !approval.canApprove) {
+      setError(approval.reason);
+      return;
+    }
+    if (effectiveVerdict === "request_changes" && !reviewBody.trim()) {
       setError("Request Changes の場合は修正理由のコメントを入力してください。");
       return;
     }
     const req: SubmitPrReviewRequest = {
       repo_path: repoPath ?? "",
       pr_number: prNumber,
-      verdict,
+      verdict: effectiveVerdict,
       body: reviewBody.trim(),
     };
     await executeAction("review", () =>
       onSubmitReview ? onSubmitReview(req) : invokeSubmitPrReview(req),
+    );
+  }
+
+  async function handleConfirmCommentAndMerge() {
+    if (!prNumber) return;
+    await executeAction("confirm_and_merge", () =>
+      executeConfirmCommentAndMerge({
+        repoPath: repoPath ?? "",
+        prNumber,
+        commentBody: reviewBody,
+        authorLogin: approval.authorLogin,
+        viewerLogin: approval.viewerLogin,
+        mergeMethod,
+        deleteBranch: mergeDeleteBranch,
+        submitReview: onSubmitReview,
+        mergePr: onMergePr,
+      }),
     );
   }
 
@@ -206,7 +262,7 @@ export function PrCompletionModal({
       aria-modal="true"
       aria-label="PR レビュー提出と完了アクション"
       data-testid="pr-completion-modal"
-      className="fixed inset-0 z-50 flex items-start justify-center px-4 pt-12 pb-10"
+      className="fixed inset-0 z-50 flex items-start justify-center px-2 py-3 sm:px-4 sm:pt-12 sm:pb-10"
     >
       <button
         type="button"
@@ -218,20 +274,20 @@ export function PrCompletionModal({
 
       <div className="relative z-10 flex max-h-full w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-[var(--gb-border)] bg-[var(--gb-surface)] text-xs text-[var(--gb-fg)] shadow-2xl">
         {/* Header */}
-        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--gb-border)] bg-[var(--gb-elevated)] px-4 py-3">
-          <div className="flex min-w-0 items-center gap-2">
-            <GitPullRequest className="h-4 w-4 shrink-0 text-[var(--gb-teal)]" />
-            <div className="min-w-0">
-              <h2 className="truncate font-semibold text-sm text-[var(--gb-fg)]">
+        <div className="flex shrink-0 items-start justify-between gap-2 border-b border-[var(--gb-border)] bg-[var(--gb-elevated)] px-3 py-2.5 sm:items-center sm:px-4 sm:py-3">
+          <div className="flex min-w-0 flex-1 items-start gap-2 sm:items-center">
+            <GitPullRequest className="mt-0.5 h-4 w-4 shrink-0 text-[var(--gb-teal)] sm:mt-0" />
+            <div className="min-w-0 flex-1">
+              <h2 className="break-words font-semibold text-sm text-[var(--gb-fg)]">
                 {prItem && prItem.kind === "pull_request"
                   ? `PR #${prItem.number}: ${prItem.title}`
                   : "PR レビュー提出・完了アクション"}
               </h2>
-              <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--gb-muted)]">
+              <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-[var(--gb-muted)]">
                 {branchSummary && (
-                  <span className="inline-flex items-center gap-1 font-mono">
-                    <GitBranch className="h-3 w-3" />
-                    <span>{branchSummary}</span>
+                  <span className="inline-flex min-w-0 max-w-full items-center gap-1 font-mono">
+                    <GitBranch className="h-3 w-3 shrink-0" />
+                    <span className="break-all">{branchSummary}</span>
                   </span>
                 )}
                 {isSafeExternalUrl(prItem?.url) && (
@@ -239,9 +295,9 @@ export function PrCompletionModal({
                     href={prItem.url}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 font-mono text-blue-300 hover:underline"
+                    className="inline-flex shrink-0 items-center gap-1 font-mono text-blue-300 hover:underline"
                   >
-                    <ExternalLink className="h-3 w-3" />
+                    <ExternalLink className="h-3 w-3 shrink-0" />
                     <span>GitHub で開く</span>
                   </a>
                 )}
@@ -254,7 +310,7 @@ export function PrCompletionModal({
             onClick={onClose}
             aria-label="PR 完了モーダルを閉じる"
             data-testid="pr-completion-close-btn"
-            className="flex items-center gap-1 rounded-md border border-[var(--gb-border)] bg-[var(--gb-surface)] px-2 py-1 text-xs text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
+            className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--gb-border)] bg-[var(--gb-surface)] px-2 py-1 text-xs text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
           >
             <X className="h-3.5 w-3.5" />
             <span className="font-mono text-[10px]">Esc</span>
@@ -262,7 +318,7 @@ export function PrCompletionModal({
         </div>
 
         {/* Scrollable Body */}
-        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4">
+        <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3 sm:space-y-4 sm:p-4">
           {!prNumber && (
             <div
               data-testid="pr-completion-no-pr"
@@ -275,10 +331,10 @@ export function PrCompletionModal({
           {error && (
             <div
               data-testid="pr-completion-error"
-              className="flex items-center gap-2 rounded-lg border border-[var(--gb-error)]/45 bg-[var(--gb-error)]/10 px-3 py-2 text-red-200"
+              className="flex items-start gap-2 rounded-lg border border-[var(--gb-error)]/45 bg-[var(--gb-error)]/10 px-3 py-2 text-red-200"
             >
-              <AlertCircle className="h-4 w-4 shrink-0 text-[var(--gb-error)]" />
-              <span>{error}</span>
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[var(--gb-error)]" />
+              <span className="min-w-0 break-words">{error}</span>
             </div>
           )}
 
@@ -287,10 +343,10 @@ export function PrCompletionModal({
               data-testid="pr-action-result"
               className="space-y-2 rounded-lg border border-[var(--gb-success)]/45 bg-[var(--gb-success)]/10 p-3 text-emerald-200"
             >
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 font-medium">
-                  <CheckCircle2 className="h-4 w-4 shrink-0 text-[var(--gb-success)]" />
-                  <span>{actionResult.summary}</span>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex min-w-0 items-start gap-2 font-medium sm:items-center">
+                  <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-[var(--gb-success)] sm:mt-0" />
+                  <span className="min-w-0 break-words">{actionResult.summary}</span>
                 </div>
                 {isSafeExternalUrl(actionResult.url) && (
                   <a
@@ -310,11 +366,11 @@ export function PrCompletionModal({
                   data-testid="pr-worktree-cleanup-prompt"
                   className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--gb-border)] bg-[var(--gb-surface)] px-3 py-2 text-[var(--gb-fg)]"
                 >
-                  <div className="flex items-center gap-2">
-                    <FolderGit2 className="h-4 w-4 shrink-0 text-[var(--gb-amber)]" />
-                    <div>
+                  <div className="flex min-w-0 items-start gap-2 sm:items-center">
+                    <FolderGit2 className="mt-0.5 h-4 w-4 shrink-0 text-[var(--gb-amber)] sm:mt-0" />
+                    <div className="min-w-0">
                       <div className="font-medium">作業用ワークツリーを掃除しますか？</div>
-                      <div className="font-mono text-[10px] text-[var(--gb-muted)]">
+                      <div className="break-all font-mono text-[10px] text-[var(--gb-muted)]">
                         {linkedWorktreePath
                           ? linkedWorktreePath
                           : cleanupHeadRef
@@ -327,9 +383,9 @@ export function PrCompletionModal({
                     type="button"
                     onClick={() => onRequestWorktreeCleanup?.(cleanupHeadRef)}
                     data-testid="pr-worktree-cleanup-btn"
-                    className="inline-flex items-center gap-1.5 rounded-md border border-[var(--gb-amber)]/50 bg-[var(--gb-amber)]/15 px-3 py-1 font-medium text-[11px] text-amber-200 hover:bg-[var(--gb-amber)]/25"
+                    className="inline-flex w-full items-center justify-center gap-1.5 rounded-md border border-[var(--gb-amber)]/50 bg-[var(--gb-amber)]/15 px-3 py-1 font-medium text-[11px] text-amber-200 hover:bg-[var(--gb-amber)]/25 sm:w-auto"
                   >
-                    <Trash2 className="h-3.5 w-3.5" />
+                    <Trash2 className="h-3.5 w-3.5 shrink-0" />
                     <span>ワークツリーを整理する</span>
                   </button>
                 </div>
@@ -337,35 +393,150 @@ export function PrCompletionModal({
             </div>
           )}
 
-          {/* 1-Click Quick LGTM */}
-          <section className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[var(--gb-border)] bg-[var(--gb-bg)]/70 p-3">
-            <div>
-              <h3 className="font-semibold text-xs text-[var(--gb-fg)]">クイック承認</h3>
-              <p className="text-[11px] text-[var(--gb-muted)]">
-                問題なければ 1 クリックで Approve レビューを送信します。
-              </p>
-            </div>
-            <button
-              type="button"
-              disabled={!canInvokeSubmit || isBusy}
-              onClick={() => void handleQuickLgtm()}
-              data-testid="pr-quick-lgtm-btn"
-              className="inline-flex items-center gap-1.5 rounded-md bg-[var(--gb-success)] px-3.5 py-1.5 font-semibold text-xs text-slate-950 transition-opacity hover:opacity-90 disabled:opacity-40"
+          {/* Self-Authored PR Safety Guard */}
+          {prNumber && approval.status === "self_authored" && (
+            <section
+              data-testid="pr-self-authored-guard"
+              className="space-y-2.5 rounded-lg border border-[var(--gb-amber)]/50 bg-[var(--gb-amber)]/10 p-3"
             >
-              {submittingAction === "lgtm" ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <CheckCircle2 className="h-3.5 w-3.5" />
-              )}
-              <span>LGTM (Approve)</span>
-            </button>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-1.5 font-semibold text-xs text-amber-200">
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-[var(--gb-amber)]" />
+                  <span className="break-words">自己 PR 検知（Approve 不可）</span>
+                </div>
+                {approval.authorLogin && (
+                  <span className="max-w-full truncate rounded-full border border-[var(--gb-amber)]/40 bg-[var(--gb-amber)]/15 px-2 py-0.5 font-mono text-[11px] text-amber-100">
+                    作成: @{approval.authorLogin}
+                  </span>
+                )}
+              </div>
+
+              <p className="break-words text-[11px] leading-relaxed text-amber-100/90">
+                {approval.reason}
+              </p>
+
+              <div className="flex flex-col gap-2">
+                <button
+                  type="button"
+                  disabled={!canInvokeConfirmAndMerge || isBusy}
+                  onClick={() => void handleConfirmCommentAndMerge()}
+                  data-testid="pr-confirm-comment-merge-btn"
+                  title={`確認済みコメント（--comment）を投稿後に ${MERGE_PR_METHOD_LABELS[mergeMethod]} でマージします`}
+                  className="inline-flex w-full max-w-full items-center justify-center gap-1.5 rounded-md border border-[var(--gb-amber)]/60 bg-[var(--gb-amber)]/20 px-3 py-2 text-center font-semibold text-xs text-amber-100 whitespace-normal transition-colors hover:bg-[var(--gb-amber)]/30 disabled:opacity-40"
+                >
+                  {submittingAction === "confirm_and_merge" ? (
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                  ) : (
+                    <MessageSquareCheck className="h-3.5 w-3.5 shrink-0 text-[var(--gb-amber)]" />
+                  )}
+                  <span>確認済みコメントを投稿して Merge</span>
+                </button>
+
+                <p
+                  data-testid="pr-confirm-comment-note"
+                  className="break-words text-[10px] leading-relaxed text-amber-200/80"
+                >
+                  送信内容: 「{defaultConfirmNote}」 → {MERGE_PR_METHOD_LABELS[mergeMethod]}
+                </p>
+
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => onOpenAgentBotSetup?.()}
+                  data-testid="pr-open-agent-bot-setup-btn"
+                  className="inline-flex w-full max-w-full items-center justify-center gap-1.5 rounded-md border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-3 py-1.5 text-center font-medium text-[11px] text-[var(--gb-fg)] whitespace-normal transition-colors hover:border-[var(--gb-teal)] disabled:opacity-40"
+                >
+                  <Bot className="h-3.5 w-3.5 shrink-0 text-[var(--gb-teal)]" />
+                  <span>次回から Agent Bot 名義で PR を作成する設定</span>
+                </button>
+              </div>
+            </section>
+          )}
+
+          {/* 1-Click Quick LGTM (with Bot-Authored Reassurance Banner when applicable) */}
+          <section
+            className={
+              prNumber && approval.status === "bot_authored"
+                ? "space-y-2.5 rounded-lg border border-[var(--gb-teal)]/45 bg-[var(--gb-teal)]/10 p-3"
+                : "flex flex-col gap-2.5 rounded-lg border border-[var(--gb-border)] bg-[var(--gb-bg)]/70 p-3 sm:flex-row sm:items-center sm:justify-between"
+            }
+          >
+            {prNumber && approval.status === "bot_authored" ? (
+              <>
+                <div data-testid="pr-bot-authored-banner" className="space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-full border border-[var(--gb-teal)]/45 bg-[var(--gb-teal)]/15 px-2.5 py-0.5 font-mono text-[11px] text-teal-100">
+                      <Bot className="h-3.5 w-3.5 shrink-0 text-[var(--gb-teal)]" />
+                      <span className="truncate">
+                        作成:{" "}
+                        {approval.authorLogin
+                          ? `${approval.authorLogin}（Agent Bot）`
+                          : "Agent Bot"}
+                      </span>
+                    </span>
+                    <span className="shrink-0 font-semibold text-[11px] text-[var(--gb-success)]">
+                      Approve 可
+                    </span>
+                  </div>
+                  <p className="break-words text-[11px] leading-relaxed text-[var(--gb-fg)]/90">
+                    {approval.reason}
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={!canInvokeSubmit || !approval.canApprove || isBusy}
+                  onClick={() => void handleQuickLgtm()}
+                  data-testid="pr-quick-lgtm-btn"
+                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-md bg-[var(--gb-success)] px-3.5 py-1.5 font-semibold text-xs text-slate-950 transition-opacity hover:opacity-90 disabled:opacity-40"
+                >
+                  {submittingAction === "lgtm" ? (
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                  ) : (
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                  )}
+                  <span>LGTM (Approve)</span>
+                </button>
+              </>
+            ) : (
+              <>
+                <div className="min-w-0">
+                  <h3 className="font-semibold text-xs text-[var(--gb-fg)]">クイック承認</h3>
+                  <p className="break-words text-[11px] text-[var(--gb-muted)]">
+                    {!approval.canApprove
+                      ? "自己 PR のため LGTM (Approve) は無効化されています。"
+                      : approval.status === "eligible" &&
+                          approval.authorLogin &&
+                          approval.viewerLogin
+                        ? `作成: @${approval.authorLogin} · ログイン中 @${approval.viewerLogin} で Approve 可`
+                        : "問題なければ 1 クリックで Approve レビューを送信します。"}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={!canInvokeSubmit || !approval.canApprove || isBusy}
+                  onClick={() => void handleQuickLgtm()}
+                  title={selfApproveDisabledTooltip}
+                  aria-disabled={!approval.canApprove ? true : undefined}
+                  data-testid="pr-quick-lgtm-btn"
+                  className="inline-flex w-full shrink-0 items-center justify-center gap-1.5 rounded-md bg-[var(--gb-success)] px-3.5 py-1.5 font-semibold text-xs text-slate-950 transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40 sm:w-auto"
+                >
+                  {submittingAction === "lgtm" ? (
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                  ) : (
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                  )}
+                  <span>LGTM (Approve)</span>
+                </button>
+              </>
+            )}
           </section>
 
           {/* Detailed Review Submission */}
           <section className="space-y-2.5 rounded-lg border border-[var(--gb-border)] bg-[var(--gb-bg)]/70 p-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="font-semibold text-xs text-[var(--gb-fg)]">詳細レビューを提出</h3>
-              <div className="flex flex-wrap items-center gap-1.5">
+              <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5">
                 <VoiceDictateButton
                   kind="pr_reply"
                   repoPath={repoPath}
@@ -386,9 +557,9 @@ export function PrCompletionModal({
                       ? "アクティブな確認スレッドの質問・回答を Markdown 引用として挿入"
                       : "引用できる確認スレッドがまだありません"
                   }
-                  className="inline-flex items-center gap-1 rounded-md border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2.5 py-1 text-[11px] text-[var(--gb-fg)] hover:border-[var(--gb-primary)] disabled:opacity-40"
+                  className="inline-flex max-w-full items-center gap-1 rounded-md border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2.5 py-1 text-left text-[11px] text-[var(--gb-fg)] whitespace-normal hover:border-[var(--gb-primary)] disabled:opacity-40"
                 >
-                  <MessageSquareQuote className="h-3.5 w-3.5 text-[var(--gb-teal)]" />
+                  <MessageSquareQuote className="h-3.5 w-3.5 shrink-0 text-[var(--gb-teal)]" />
                   <span>
                     確認スレッドから引用を挿入
                     {activeThreads.length > 0 ? ` (${activeThreads.length}件)` : ""}
@@ -399,15 +570,22 @@ export function PrCompletionModal({
 
             <div className="flex flex-wrap gap-1.5">
               {VERDICT_OPTIONS.map((option) => {
-                const selected = verdict === option;
+                const isDisabled = option === "approve" && !approval.canApprove;
+                const selected = !isDisabled && effectiveVerdict === option;
                 return (
                   <button
                     key={option}
                     type="button"
-                    onClick={() => setVerdict(option)}
+                    disabled={isDisabled}
+                    onClick={() => {
+                      if (!isDisabled) {
+                        setVerdict(option);
+                      }
+                    }}
+                    title={isDisabled ? selfApproveDisabledTooltip : undefined}
                     aria-pressed={selected}
                     data-testid={`pr-verdict-${option}`}
-                    className={`rounded-md border px-2.5 py-1 font-medium text-[11px] transition-colors ${
+                    className={`rounded-md border px-2.5 py-1 font-medium text-[11px] transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
                       selected
                         ? "border-[var(--gb-primary)] bg-[var(--gb-primary)]/20 text-[var(--gb-fg)]"
                         : "border-[var(--gb-border)] bg-[var(--gb-elevated)] text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
@@ -419,6 +597,12 @@ export function PrCompletionModal({
               })}
             </div>
 
+            {!approval.canApprove && (
+              <p className="break-words text-[10px] text-amber-200/85">
+                自己 PR のため Approve は無効です（Comment または Request Changes を選択できます）。
+              </p>
+            )}
+
             <textarea
               rows={4}
               value={reviewBody}
@@ -426,7 +610,7 @@ export function PrCompletionModal({
               placeholder="レビューコメント（Markdown 対応）を入力..."
               aria-label="レビューコメント"
               data-testid="pr-review-body-input"
-              className="w-full rounded-md border border-[var(--gb-border)] bg-[var(--gb-surface)] px-3 py-2 text-xs text-[var(--gb-fg)] placeholder:text-[var(--gb-muted)] outline-none focus:border-[var(--gb-primary)]"
+              className="w-full min-w-0 rounded-md border border-[var(--gb-border)] bg-[var(--gb-surface)] px-3 py-2 text-xs text-[var(--gb-fg)] placeholder:text-[var(--gb-muted)] outline-none focus:border-[var(--gb-primary)]"
             />
 
             <div className="flex justify-end">
@@ -435,12 +619,12 @@ export function PrCompletionModal({
                 disabled={!canInvokeSubmit || isBusy}
                 onClick={() => void handleSubmitDetailedReview()}
                 data-testid="pr-submit-review-btn"
-                className="inline-flex items-center gap-1.5 rounded-md bg-[var(--gb-primary)] px-3.5 py-1.5 font-medium text-xs text-white transition-opacity hover:opacity-90 disabled:opacity-40"
+                className="inline-flex w-full items-center justify-center gap-1.5 rounded-md bg-[var(--gb-primary)] px-3.5 py-1.5 font-medium text-xs text-white transition-opacity hover:opacity-90 disabled:opacity-40 sm:w-auto"
               >
                 {submittingAction === "review" ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
                 ) : (
-                  <Send className="h-3.5 w-3.5" />
+                  <Send className="h-3.5 w-3.5 shrink-0" />
                 )}
                 <span>レビューを提出</span>
               </button>
@@ -450,9 +634,9 @@ export function PrCompletionModal({
           {/* Merge PR & Close PR */}
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             {/* Merge PR */}
-            <section className="space-y-2.5 rounded-lg border border-[var(--gb-border)] bg-[var(--gb-bg)]/70 p-3">
+            <section className="min-w-0 space-y-2.5 rounded-lg border border-[var(--gb-border)] bg-[var(--gb-bg)]/70 p-3">
               <h3 className="flex items-center gap-1.5 font-semibold text-xs text-[var(--gb-fg)]">
-                <GitMerge className="h-3.5 w-3.5 text-[var(--gb-purple)]" />
+                <GitMerge className="h-3.5 w-3.5 shrink-0 text-[var(--gb-purple)]" />
                 <span>Merge PR</span>
               </h3>
 
@@ -478,15 +662,17 @@ export function PrCompletionModal({
                 })}
               </div>
 
-              <label className="flex cursor-pointer items-center gap-2 text-[11px] text-[var(--gb-muted)]">
+              <label className="flex min-w-0 cursor-pointer items-center gap-2 text-[11px] text-[var(--gb-muted)]">
                 <input
                   type="checkbox"
                   checked={mergeDeleteBranch}
                   onChange={(e) => setMergeDeleteBranch(e.target.checked)}
                   data-testid="pr-merge-delete-branch-checkbox"
-                  className="h-3.5 w-3.5 accent-[var(--gb-purple)]"
+                  className="h-3.5 w-3.5 shrink-0 accent-[var(--gb-purple)]"
                 />
-                <span>マージ後にリモート/ローカルブランチを削除</span>
+                <span className="min-w-0 break-words">
+                  マージ後にリモート/ローカルブランチを削除
+                </span>
               </label>
 
               <button
@@ -497,19 +683,19 @@ export function PrCompletionModal({
                 className="inline-flex w-full items-center justify-center gap-1.5 rounded-md border border-[var(--gb-purple)]/60 bg-[var(--gb-purple)]/20 px-3 py-1.5 font-medium text-xs text-purple-200 transition-colors hover:bg-[var(--gb-purple)]/30 disabled:opacity-40"
               >
                 {submittingAction === "merge" ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
                 ) : (
-                  <GitMerge className="h-3.5 w-3.5" />
+                  <GitMerge className="h-3.5 w-3.5 shrink-0" />
                 )}
                 <span>Merge PR</span>
               </button>
             </section>
 
             {/* Close PR */}
-            <section className="space-y-2.5 rounded-lg border border-[var(--gb-border)] bg-[var(--gb-bg)]/70 p-3">
+            <section className="min-w-0 space-y-2.5 rounded-lg border border-[var(--gb-border)] bg-[var(--gb-bg)]/70 p-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="flex items-center gap-1.5 font-semibold text-xs text-[var(--gb-fg)]">
-                  <Archive className="h-3.5 w-3.5 text-[var(--gb-error)]" />
+                  <Archive className="h-3.5 w-3.5 shrink-0 text-[var(--gb-error)]" />
                   <span>Close PR</span>
                 </h3>
                 <VoiceDictateButton
@@ -533,18 +719,18 @@ export function PrCompletionModal({
                 placeholder="クローズ理由コメント（任意）..."
                 aria-label="クローズコメント"
                 data-testid="pr-close-comment-input"
-                className="w-full rounded-md border border-[var(--gb-border)] bg-[var(--gb-surface)] px-2.5 py-1.5 text-xs text-[var(--gb-fg)] placeholder:text-[var(--gb-muted)] outline-none focus:border-[var(--gb-error)]"
+                className="w-full min-w-0 rounded-md border border-[var(--gb-border)] bg-[var(--gb-surface)] px-2.5 py-1.5 text-xs text-[var(--gb-fg)] placeholder:text-[var(--gb-muted)] outline-none focus:border-[var(--gb-error)]"
               />
 
-              <label className="flex cursor-pointer items-center gap-2 text-[11px] text-[var(--gb-muted)]">
+              <label className="flex min-w-0 cursor-pointer items-center gap-2 text-[11px] text-[var(--gb-muted)]">
                 <input
                   type="checkbox"
                   checked={closeDeleteBranch}
                   onChange={(e) => setCloseDeleteBranch(e.target.checked)}
                   data-testid="pr-close-delete-branch-checkbox"
-                  className="h-3.5 w-3.5 accent-[var(--gb-error)]"
+                  className="h-3.5 w-3.5 shrink-0 accent-[var(--gb-error)]"
                 />
-                <span>クローズ後にブランチを削除</span>
+                <span className="min-w-0 break-words">クローズ後にブランチを削除</span>
               </label>
 
               <button
@@ -555,9 +741,9 @@ export function PrCompletionModal({
                 className="inline-flex w-full items-center justify-center gap-1.5 rounded-md border border-[var(--gb-error)]/55 bg-[var(--gb-error)]/15 px-3 py-1.5 font-medium text-xs text-red-200 transition-colors hover:bg-[var(--gb-error)]/25 disabled:opacity-40"
               >
                 {submittingAction === "close" ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
                 ) : (
-                  <Archive className="h-3.5 w-3.5" />
+                  <Archive className="h-3.5 w-3.5 shrink-0" />
                 )}
                 <span>Close PR</span>
               </button>
