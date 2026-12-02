@@ -230,7 +230,10 @@ export function App() {
         setProviders(sorted);
         const resolved = resolveProviderSelection(sorted, providerRef.current);
         setProvider(resolved.provider);
-        setModelId(resolved.modelId);
+        const activeStatus = sorted.find((item) => item.provider === resolved.provider);
+        setModelId((current) =>
+          activeStatus?.models.some((model) => model.id === current) ? current : resolved.modelId,
+        );
       }
     } catch (err) {
       setErrorMessage(formatBriefingError(err));
@@ -438,6 +441,7 @@ export function App() {
       if (!targetPath) return;
       try {
         const nextSummary = summaryOverride ?? (await commands.openRepository(targetPath));
+        if (repoPathRef.current !== targetPath) return;
         await refreshLocalRepoState(nextSummary);
         setDiffRefreshKey((k) => k + 1);
       } catch (err) {
@@ -2129,6 +2133,7 @@ export function App() {
           />
         ) : (
           <DiffScreen
+            onReload={handleRepoMutated}
             repo={repo}
             target={diffTarget}
             layoutMode={diffLayout}

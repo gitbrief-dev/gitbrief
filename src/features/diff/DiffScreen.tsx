@@ -88,6 +88,7 @@ export interface DiffScreenProps {
   onActiveFileChange?: (filePath: string | null) => void;
   renderInlineSlot?: (filePath: string, row: SplitDiffRow) => ReactNode;
   refreshKey?: number;
+  onReload?: () => Promise<void>;
   initialWrapLines?: boolean;
   initialWorkingTreeOpen?: boolean;
   provider?: AiProviderKind;
@@ -176,6 +177,7 @@ export function DiffScreen({
   onActiveFileChange,
   renderInlineSlot,
   refreshKey = 0,
+  onReload,
   initialWrapLines = false,
   initialWorkingTreeOpen = false,
   provider = "agy",
@@ -1058,7 +1060,7 @@ export function DiffScreen({
             {repo && (
               <button
                 type="button"
-                onClick={() => setLocalReloadCounter((n) => n + 1)}
+                onClick={() => (onReload ? void onReload() : setLocalReloadCounter((n) => n + 1))}
                 disabled={loading}
                 aria-label="差分を再読み込み"
                 title="差分を再読み込み"
@@ -1139,7 +1141,7 @@ export function DiffScreen({
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => setLocalReloadCounter((n) => n + 1)}
+                onClick={() => (onReload ? void onReload() : setLocalReloadCounter((n) => n + 1))}
                 className="flex items-center gap-1.5 rounded-md border border-[var(--gb-border)] bg-[var(--gb-surface)] px-3 py-1.5 text-xs text-[var(--gb-fg)] hover:bg-[var(--gb-elevated)]"
               >
                 <RefreshCw className="h-3.5 w-3.5" />
