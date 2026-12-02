@@ -67,9 +67,11 @@ pub struct MinimapMarker {
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub struct FullFileDiff {
     pub path: String,
+    pub old_path: Option<String>,
     pub module_path: String,
     pub file_name: String,
     pub status: FileChangeStatus,
+    pub is_binary: bool,
     pub old_line_count: u32,
     pub new_line_count: u32,
     pub additions: u32,

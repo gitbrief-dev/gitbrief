@@ -4,10 +4,15 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 description = "OSS Tauri Git client with vertical/horizontal graphs, full-module no-cut diffs, and AI review briefings"
+default-run = "gitbrief"
 
 [lib]
 name = "gitbrief_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+default = []
+profiling = ["dep:pyroscope"]
 
 [build-dependencies]
 tauri-build = { version = "2.8", features = [] }
@@ -23,3 +28,16 @@ specta-typescript = "=0.0.15"
 tauri-specta = { version = "=2.0.0-rc.29", features = ["derive", "typescript"] }
 git2 = "0.21"
 similar = "3.2"
+dirs = "6"
+tokio = { version = "1", features = ["rt-multi-thread"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json", "registry"] }
+tracing-appender = "0.2"
+tracing-opentelemetry = "0.34"
+opentelemetry = "0.33"
+opentelemetry_sdk = { version = "0.33", features = ["rt-tokio"] }
+opentelemetry-otlp = { version = "0.33", features = ["grpc-tonic", "http-proto", "reqwest-blocking-client", "trace", "metrics", "logs"] }
+opentelemetry-appender-tracing = "0.33"
+
+[target.'cfg(unix)'.dependencies]
+pyroscope = { version = "2.1", features = ["backend-pprof-rs"], optional = true }

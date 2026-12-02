@@ -1,13 +1,15 @@
 pub mod contracts;
 pub mod features;
+pub mod observability;
 
+use tauri::Manager;
 use tauri_specta::{collect_commands, Builder};
 
 use crate::features::{
     ai_providers::list_ai_providers,
     briefing::{ask_review_question, generate_briefing},
     diff_engine::get_module_diff,
-    repo_graph::{get_commit_detail, get_graph_snapshot, open_repository},
+    repo_graph::{get_commit_detail, get_graph_snapshot, get_range_detail, open_repository},
     voice::transcribe_audio,
 };
 
@@ -16,6 +18,7 @@ pub fn build_specta_builder() -> Builder<tauri::Wry> {
         open_repository,
         get_graph_snapshot,
         get_commit_detail,
+        get_range_detail,
         get_module_diff,
         list_ai_providers,
         generate_briefing,
@@ -26,12 +29,17 @@ pub fn build_specta_builder() -> Builder<tauri::Wry> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let default_data_dir = dirs::data_local_dir().map(|dir| dir.join("dev.gitbrief.app"));
+    let _observability = observability::init(default_data_dir.as_deref(), "gitbrief");
     let builder = build_specta_builder();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(builder.invoke_handler())
         .setup(move |app| {
+            if let Ok(app_data_dir) = app.path().app_data_dir() {
+                tracing::debug!(app_data_dir = %app_data_dir.display(), "tauri setup ready");
+            }
             builder.mount_events(app);
             Ok(())
         })

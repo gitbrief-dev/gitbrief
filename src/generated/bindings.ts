@@ -11,6 +11,8 @@ export const commands = {
 	getGraphSnapshot: (repoPath: string, limit: number, options?: InvokeOptions) => __TAURI_INVOKE<GraphSnapshot_Serialize>("get_graph_snapshot", { repoPath, limit }, options),
 	/**  Phase 1 (Worker A): return commit metadata and changed modules/files summary. */
 	getCommitDetail: (repoPath: string, oid: string, options?: InvokeOptions) => __TAURI_INVOKE<CommitDetail_Serialize>("get_commit_detail", { repoPath, oid }, options),
+	/**  Phase 1 (Worker A): return 2-point range comparison (`base..head`) modules/files summary. */
+	getRangeDetail: (repoPath: string, baseOid: string, headOid: string, options?: InvokeOptions) => __TAURI_INVOKE<RangeDetail_Serialize>("get_range_detail", { repoPath, baseOid, headOid }, options),
 	/**  Phase 1 (Worker B): compute full-module, zero-hidden-line Split/Unified diffs with minimap markers. */
 	getModuleDiff: (request: DiffRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<ModuleDiffStream_Serialize>("get_module_diff", { request }, options),
 	/**  Phase 2 (Worker E): detect installed CLIs (`agy`, `claude`, `codex`), subscription auth readiness, and available models. */
@@ -192,9 +194,11 @@ export type FullFileDiff = FullFileDiff_Serialize | FullFileDiff_Deserialize;
 
 export type FullFileDiff_Deserialize = {
 	path: string,
+	old_path?: string | null,
 	module_path: string,
 	file_name: string,
 	status: FileChangeStatus,
+	is_binary: boolean,
 	old_line_count: number,
 	new_line_count: number,
 	additions: number,
@@ -206,9 +210,11 @@ export type FullFileDiff_Deserialize = {
 
 export type FullFileDiff_Serialize = {
 	path: string,
+	old_path: string | null,
 	module_path: string,
 	file_name: string,
 	status: FileChangeStatus,
+	is_binary: boolean,
 	old_line_count: number,
 	new_line_count: number,
 	additions: number,
@@ -287,6 +293,26 @@ export type ProviderStatus_Serialize = {
 	cli_version: string | null,
 	models: ModelOption[],
 	default_model_id: string | null,
+};
+
+export type RangeDetail = RangeDetail_Serialize | RangeDetail_Deserialize;
+
+export type RangeDetail_Deserialize = {
+	base_oid: string,
+	head_oid: string,
+	modules: ChangedModuleSummary_Deserialize[],
+	additions: number,
+	deletions: number,
+	changed_files_count: number,
+};
+
+export type RangeDetail_Serialize = {
+	base_oid: string,
+	head_oid: string,
+	modules: ChangedModuleSummary_Serialize[],
+	additions: number,
+	deletions: number,
+	changed_files_count: number,
 };
 
 export type RefItem = RefItem_Serialize | RefItem_Deserialize;

@@ -1,0 +1,671 @@
+import type { CommitNode, RefItem } from "../../generated/bindings";
+import type {
+  CompareRangeTarget,
+  GroupedRefs,
+  HorizontalDateTick,
+  HorizontalEdge,
+  HorizontalLaneHeader,
+  HorizontalLayout,
+  HorizontalNode,
+  VerticalEdge,
+  VerticalLayout,
+  VerticalNodePosition,
+} from "./types";
+
+export const LANE_COLORS = [
+  "#3b82f6", // lane 0: primary blue
+  "#14b8a6", // lane 1: teal
+  "#a855f7", // lane 2: purple
+  "#f59e0b", // lane 3: amber
+  "#06b6d4", // lane 4: cyan
+  "#ec4899", // lane 5: pink
+  "#22c55e", // lane 6: green
+  "#f97316", // lane 7: orange
+] as const;
+
+export const VERTICAL_LANE_SPACING = 16;
+export const VERTICAL_GRAPH_LEFT_PAD = 14;
+export const VERTICAL_MIN_SVG_WIDTH = 76;
+
+export const HORIZONTAL_TOP_PADDING = 44;
+export const HORIZONTAL_LANE_ROW_HEIGHT = 82;
+export const HORIZONTAL_CONTENT_LEFT_PAD = 40;
+export const HORIZONTAL_CONTENT_RIGHT_PAD = 120;
+export const HORIZONTAL_MIN_NODE_GAP_X = 64;
+
+const MONTH_ABBR = [
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec",
+] as const;
+
+export function getLaneColor(lane: number): string {
+  const safeIndex = Math.abs(Math.floor(lane)) % LANE_COLORS.length;
+  return LANE_COLORS[safeIndex];
+}
+
+export function isCommitHead(commit: CommitNode): boolean {
+  return commit.refs.some((refItem) => refItem.is_head);
+}
+
+/**
+ * Return refs suitable for inline pill display on commit rows/nodes.
+ * Worktrees and stashes are shown exclusively in the REPOS & REFS sidebar.
+ */
+export function getCommitDisplayRefs(commit: CommitNode): RefItem[] {
+  return commit.refs.filter((refItem) => refItem.kind !== "worktree" && refItem.kind !== "stash");
+}
+
+export function hasStackedRefPills(commit: CommitNode): boolean {
+  const displayRefs = getCommitDisplayRefs(commit);
+  if (displayRefs.length === 0) return false;
+  if (displayRefs.length > 1) return true;
+  const first = displayRefs[0];
+  return first.is_head || first.kind === "local_branch" || first.kind === "remote_branch";
+}
+
+export function getVerticalRowHeight(commit: CommitNode): number {
+  return hasStackedRefPills(commit) ? 54 : 42;
+}
+
+export function formatRelativeTime(isoString: string, nowMs: number = Date.now()): string {
+  const timestamp = Date.parse(isoString);
+  if (Number.isNaN(timestamp)) {
+    return isoString;
+  }
+  const diffSec = Math.max(0, Math.floor((nowMs - timestamp) / 1000));
+  if (diffSec < 60) return "just now";
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHour = Math.floor(diffMin / 60);
+  if (diffHour < 24) return `${diffHour}h ago`;
+  const diffDay = Math.floor(diffHour / 24);
+  if (diffDay < 30) return `${diffDay}d ago`;
+  const diffMonth = Math.floor(diffDay / 30);
+  if (diffMonth < 12) return `${diffMonth}mo ago`;
+  return `${Math.floor(diffMonth / 12)}y ago`;
+}
+
+export function formatShortDateLabel(isoString: string): string {
+  const date = new Date(isoString);
+  if (Number.isNaN(date.getTime())) {
+    return "";
+  }
+  const month = MONTH_ABBR[date.getUTCMonth()];
+  const day = String(date.getUTCDate()).padStart(2, "0");
+  return `${month} ${day}`;
+}
+
+export function formatShortDateTimeLabel(isoString: string): string {
+  const date = new Date(isoString);
+  if (Number.isNaN(date.getTime())) {
+    return "";
+  }
+  const month = MONTH_ABBR[date.getUTCMonth()];
+  const day = String(date.getUTCDate()).padStart(2, "0");
+  const hours = String(date.getUTCHours()).padStart(2, "0");
+  const minutes = String(date.getUTCMinutes()).padStart(2, "0");
+  return `${month} ${day} ${hours}:${minutes}`;
+}
+
+export function groupRefsByKind(refs: RefItem[]): GroupedRefs {
+  const grouped: GroupedRefs = {
+    local: [],
+    remote: [],
+    tags: [],
+    stashes: [],
+    worktrees: [],
+  };
+  for (const refItem of refs) {
+    switch (refItem.kind) {
+      case "local_branch":
+        grouped.local.push(refItem);
+        break;
+      case "remote_branch":
+        grouped.remote.push(refItem);
+        break;
+      case "tag":
+        grouped.tags.push(refItem);
+        break;
+      case "stash":
+        grouped.stashes.push(refItem);
+        break;
+      case "worktree":
+        grouped.worktrees.push(refItem);
+        break;
+    }
+  }
+  return grouped;
+}
+
+export function buildVerticalBezierPath(
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+  childLane: number,
+  parentLane: number,
+  isFirstParent: boolean,
+): string {
+  if (x1 === x2) {
+    return `M ${x1} ${y1} L ${x2} ${y2}`;
+  }
+  const dy = Math.abs(y2 - y1);
+  const bend = Math.min(26, Math.max(12, dy * 0.6));
+
+  if (isFirstParent && childLane > parentLane) {
+    // Side branch runs down its own lane until just above parent, then merges smoothly into parent lane.
+    const curveStartY = y2 >= y1 ? y2 - bend : y2 + bend;
+    const cp1Y = y2 >= y1 ? y2 - bend * 0.35 : y2 + bend * 0.35;
+    const cp2Y = y2 >= y1 ? y2 - bend * 0.65 : y2 + bend * 0.65;
+    return `M ${x1} ${y1} L ${x1} ${curveStartY} C ${x1} ${cp1Y}, ${x2} ${cp2Y}, ${x2} ${y2}`;
+  }
+
+  // Fork / merge edge curves immediately out to target lane, then descends vertically.
+  const curveEndY = y2 >= y1 ? y1 + bend : y1 - bend;
+  const cp1Y = y2 >= y1 ? y1 + bend * 0.65 : y1 - bend * 0.65;
+  const cp2Y = y2 >= y1 ? y1 + bend * 0.35 : y1 - bend * 0.35;
+  return `M ${x1} ${y1} C ${x1} ${cp1Y}, ${x2} ${cp2Y}, ${x2} ${curveEndY} L ${x2} ${y2}`;
+}
+
+export function buildVerticalGraphLayout(commits: CommitNode[]): VerticalLayout {
+  let maxLane = 0;
+  for (const commit of commits) {
+    if (commit.lane > maxLane) {
+      maxLane = commit.lane;
+    }
+  }
+
+  const svgWidth = Math.max(
+    VERTICAL_MIN_SVG_WIDTH,
+    VERTICAL_GRAPH_LEFT_PAD * 2 + maxLane * VERTICAL_LANE_SPACING,
+  );
+
+  const nodes: VerticalNodePosition[] = [];
+  const nodeByOid: Record<string, VerticalNodePosition> = {};
+  let currentY = 0;
+
+  for (let i = 0; i < commits.length; i += 1) {
+    const commit = commits[i];
+    const rowHeight = getVerticalRowHeight(commit);
+    const x = VERTICAL_GRAPH_LEFT_PAD + commit.lane * VERTICAL_LANE_SPACING;
+    const y = currentY + rowHeight / 2;
+    const node: VerticalNodePosition = {
+      oid: commit.oid,
+      index: i,
+      lane: commit.lane,
+      x,
+      y,
+      rowTop: currentY,
+      rowHeight,
+      color: getLaneColor(commit.lane),
+      isHead: isCommitHead(commit),
+      isMerge: commit.parent_oids.length > 1,
+    };
+    nodes.push(node);
+    nodeByOid[commit.oid] = node;
+    currentY += rowHeight;
+  }
+
+  const totalHeight = currentY;
+  const edges: VerticalEdge[] = [];
+
+  for (const commit of commits) {
+    const fromNode = nodeByOid[commit.oid];
+    if (!fromNode) continue;
+
+    commit.parent_oids.forEach((parentOid, parentIdx) => {
+      const toNode = nodeByOid[parentOid];
+      if (toNode) {
+        const edgeColor =
+          parentIdx === 0
+            ? fromNode.lane >= toNode.lane
+              ? fromNode.color
+              : toNode.color
+            : toNode.color;
+
+        edges.push({
+          id: `${commit.oid}->${parentOid}`,
+          fromOid: commit.oid,
+          toOid: parentOid,
+          fromX: fromNode.x,
+          fromY: fromNode.y,
+          toX: toNode.x,
+          toY: toNode.y,
+          path: buildVerticalBezierPath(
+            fromNode.x,
+            fromNode.y,
+            toNode.x,
+            toNode.y,
+            fromNode.lane,
+            toNode.lane,
+            parentIdx === 0,
+          ),
+          color: edgeColor,
+          isTruncatedStub: false,
+        });
+      } else {
+        const stubEndY = Math.min(totalHeight, fromNode.y + 30);
+        edges.push({
+          id: `${commit.oid}->stub-${parentOid}`,
+          fromOid: commit.oid,
+          toOid: parentOid,
+          fromX: fromNode.x,
+          fromY: fromNode.y,
+          toX: fromNode.x,
+          toY: stubEndY,
+          path: `M ${fromNode.x} ${fromNode.y} L ${fromNode.x} ${stubEndY}`,
+          color: fromNode.color,
+          isTruncatedStub: true,
+        });
+      }
+    });
+  }
+
+  return {
+    nodes,
+    nodeByOid,
+    edges,
+    svgWidth,
+    totalHeight,
+    maxLane,
+  };
+}
+
+class MinHeap<T> {
+  private readonly items: T[] = [];
+  private readonly compare: (a: T, b: T) => number;
+
+  constructor(compare: (a: T, b: T) => number) {
+    this.compare = compare;
+  }
+
+  get size(): number {
+    return this.items.length;
+  }
+
+  push(item: T): void {
+    this.items.push(item);
+    this.bubbleUp(this.items.length - 1);
+  }
+
+  pop(): T | undefined {
+    if (this.items.length === 0) return undefined;
+    const top = this.items[0];
+    const last = this.items.pop();
+    if (this.items.length > 0 && last !== undefined) {
+      this.items[0] = last;
+      this.sinkDown(0);
+    }
+    return top;
+  }
+
+  private bubbleUp(index: number): void {
+    let idx = index;
+    while (idx > 0) {
+      const parentIdx = (idx - 1) >> 1;
+      if (this.compare(this.items[idx], this.items[parentIdx]) >= 0) break;
+      const tmp = this.items[idx];
+      this.items[idx] = this.items[parentIdx];
+      this.items[parentIdx] = tmp;
+      idx = parentIdx;
+    }
+  }
+
+  private sinkDown(index: number): void {
+    let idx = index;
+    const length = this.items.length;
+    while (true) {
+      const left = idx * 2 + 1;
+      const right = left + 1;
+      let smallest = idx;
+      if (left < length && this.compare(this.items[left], this.items[smallest]) < 0) {
+        smallest = left;
+      }
+      if (right < length && this.compare(this.items[right], this.items[smallest]) < 0) {
+        smallest = right;
+      }
+      if (smallest === idx) break;
+      const tmp = this.items[idx];
+      this.items[idx] = this.items[smallest];
+      this.items[smallest] = tmp;
+      idx = smallest;
+    }
+  }
+}
+
+export function orderCommitsChronologically(commits: CommitNode[]): CommitNode[] {
+  if (commits.length <= 1) return [...commits];
+
+  const byOid = new Map<string, CommitNode>();
+  const timestampByOid = new Map<string, number>();
+  const originalOrder = new Map<string, number>();
+
+  for (let idx = 0; idx < commits.length; idx += 1) {
+    const commit = commits[idx];
+    byOid.set(commit.oid, commit);
+    timestampByOid.set(commit.oid, Date.parse(commit.committed_at));
+    originalOrder.set(commit.oid, commits.length - 1 - idx);
+  }
+
+  const childrenMap = new Map<string, string[]>();
+  const inDegree = new Map<string, number>();
+
+  for (const commit of commits) {
+    inDegree.set(commit.oid, 0);
+    childrenMap.set(commit.oid, []);
+  }
+
+  for (const commit of commits) {
+    let degree = 0;
+    for (const parentOid of commit.parent_oids) {
+      if (byOid.has(parentOid)) {
+        degree += 1;
+        childrenMap.get(parentOid)?.push(commit.oid);
+      }
+    }
+    inDegree.set(commit.oid, degree);
+  }
+
+  const heap = new MinHeap<string>((aOid, bOid) => {
+    const tA = timestampByOid.get(aOid) ?? Number.NaN;
+    const tB = timestampByOid.get(bOid) ?? Number.NaN;
+    if (!Number.isNaN(tA) && !Number.isNaN(tB) && tA !== tB) {
+      return tA - tB;
+    }
+    return (originalOrder.get(aOid) ?? 0) - (originalOrder.get(bOid) ?? 0);
+  });
+
+  for (const [oid, deg] of inDegree.entries()) {
+    if (deg === 0) heap.push(oid);
+  }
+
+  const ordered: CommitNode[] = [];
+  while (heap.size > 0) {
+    const currentOid = heap.pop();
+    if (!currentOid) break;
+    const current = byOid.get(currentOid);
+    if (current) {
+      ordered.push(current);
+    }
+    for (const childOid of childrenMap.get(currentOid) ?? []) {
+      const nextDeg = (inDegree.get(childOid) ?? 0) - 1;
+      inDegree.set(childOid, nextDeg);
+      if (nextDeg === 0) {
+        heap.push(childOid);
+      }
+    }
+  }
+
+  // Fallback for unexpected cycles in malformed data
+  if (ordered.length < commits.length) {
+    const seen = new Set(ordered.map((c) => c.oid));
+    for (let i = commits.length - 1; i >= 0; i -= 1) {
+      if (!seen.has(commits[i].oid)) {
+        ordered.push(commits[i]);
+      }
+    }
+  }
+
+  return ordered;
+}
+
+export function buildHorizontalBezierPath(
+  px: number,
+  py: number,
+  cx: number,
+  cy: number,
+  parentLane: number,
+  childLane: number,
+): string {
+  if (py === cy) {
+    return `M ${px} ${py} L ${cx} ${cy}`;
+  }
+  const dx = Math.max(16, cx - px);
+  const bend = Math.min(84, dx * 0.65);
+
+  if (childLane > parentLane) {
+    // Branching down from parent lane into child lane
+    return `M ${px} ${py} C ${px + bend * 0.55} ${py}, ${px + bend * 0.45} ${cy}, ${px + bend} ${cy} L ${cx} ${cy}`;
+  }
+
+  // Merging back up into target lane
+  return `M ${px} ${py} L ${cx - bend} ${py} C ${cx - bend * 0.45} ${py}, ${cx - bend * 0.55} ${cy}, ${cx} ${cy}`;
+}
+
+export function buildHorizontalGraphLayout(
+  commits: CommitNode[],
+  refs: RefItem[],
+): HorizontalLayout {
+  const ordered = orderCommitsChronologically(commits);
+
+  let maxLane = 0;
+  for (const commit of ordered) {
+    if (commit.lane > maxLane) maxLane = commit.lane;
+  }
+
+  const xByOid = new Map<string, number>();
+  const nodes: HorizontalNode[] = [];
+  const nodeByOid: Record<string, HorizontalNode> = {};
+
+  for (let i = 0; i < ordered.length; i += 1) {
+    const commit = ordered[i];
+    let x = HORIZONTAL_CONTENT_LEFT_PAD;
+
+    if (i > 0) {
+      const prev = ordered[i - 1];
+      const prevX = xByOid.get(prev.oid) ?? HORIZONTAL_CONTENT_LEFT_PAD;
+      const tPrev = Date.parse(prev.committed_at);
+      const tCur = Date.parse(commit.committed_at);
+      const dtHours =
+        !Number.isNaN(tPrev) && !Number.isNaN(tCur) ? Math.max(0, (tCur - tPrev) / 3_600_000) : 0;
+      const timeBonus = Math.min(48, Math.round(Math.log1p(dtHours) * 11));
+      x = prevX + HORIZONTAL_MIN_NODE_GAP_X + timeBonus;
+    }
+
+    for (const parentOid of commit.parent_oids) {
+      const parentX = xByOid.get(parentOid);
+      if (parentX !== undefined && x < parentX + HORIZONTAL_MIN_NODE_GAP_X) {
+        x = parentX + HORIZONTAL_MIN_NODE_GAP_X;
+      }
+    }
+
+    xByOid.set(commit.oid, x);
+    const y =
+      HORIZONTAL_TOP_PADDING +
+      commit.lane * HORIZONTAL_LANE_ROW_HEIGHT +
+      HORIZONTAL_LANE_ROW_HEIGHT / 2;
+
+    const node: HorizontalNode = {
+      commit,
+      x,
+      y,
+      lane: commit.lane,
+      color: getLaneColor(commit.lane),
+      isHead: isCommitHead(commit),
+      isMerge: commit.parent_oids.length > 1,
+    };
+    nodes.push(node);
+    nodeByOid[commit.oid] = node;
+  }
+
+  const edges: HorizontalEdge[] = [];
+  for (const node of nodes) {
+    const child = node.commit;
+    child.parent_oids.forEach((parentOid, parentIdx) => {
+      const parentNode = nodeByOid[parentOid];
+      if (!parentNode) return;
+      const isMergeEdge = parentIdx > 0;
+      const edgeColor = isMergeEdge
+        ? parentNode.color
+        : node.lane >= parentNode.lane
+          ? node.color
+          : parentNode.color;
+      edges.push({
+        id: `${parentOid}->${child.oid}`,
+        fromOid: parentOid,
+        toOid: child.oid,
+        minX: Math.min(parentNode.x, node.x),
+        maxX: Math.max(parentNode.x, node.x),
+        path: buildHorizontalBezierPath(
+          parentNode.x,
+          parentNode.y,
+          node.x,
+          node.y,
+          parentNode.lane,
+          node.lane,
+        ),
+        color: edgeColor,
+        isMergeEdge,
+      });
+    });
+  }
+
+  // Build lane headers from local branches / commits
+  const laneCount = Math.max(1, maxLane + 1);
+  const laneRefMap = new Map<number, RefItem>();
+
+  for (const refItem of refs) {
+    if (refItem.kind !== "local_branch" && refItem.kind !== "remote_branch") continue;
+    const targetNode = nodeByOid[refItem.target_oid];
+    const lane = refItem.lane_hint ?? targetNode?.lane;
+    if (lane === undefined || lane === null) continue;
+    const existing = laneRefMap.get(lane);
+    if (
+      !existing ||
+      (refItem.is_head && !existing.is_head) ||
+      (refItem.kind === "local_branch" && existing.kind !== "local_branch")
+    ) {
+      laneRefMap.set(lane, refItem);
+    }
+  }
+
+  const lanes: HorizontalLaneHeader[] = [];
+  for (let lane = 0; lane < laneCount; lane += 1) {
+    const matchedRef = laneRefMap.get(lane);
+    const laneCommits = nodes.filter((n) => n.lane === lane);
+    const tipCommit = laneCommits[laneCommits.length - 1];
+    lanes.push({
+      lane,
+      label: matchedRef?.short_name ?? (lane === 0 ? "main" : `lane-${lane}`),
+      color: getLaneColor(lane),
+      isHead: matchedRef?.is_head ?? laneCommits.some((n) => n.isHead),
+      y:
+        HORIZONTAL_TOP_PADDING + lane * HORIZONTAL_LANE_ROW_HEIGHT + HORIZONTAL_LANE_ROW_HEIGHT / 2,
+      targetOid: matchedRef?.target_oid ?? tipCommit?.commit.oid ?? null,
+    });
+  }
+
+  // Date ruler ticks: emit a day label when the date changes, and periodic same-day time ticks
+  // so horizontal scrolling across same-day commits never leaves the ruler empty.
+  const dateTicks: HorizontalDateTick[] = [];
+  let lastTickX = -Infinity;
+  let lastDayLabel = "";
+  for (const node of nodes) {
+    const dayLabel = formatShortDateLabel(node.commit.committed_at);
+    if (!dayLabel) continue;
+
+    const isNewDay = dayLabel !== lastDayLabel;
+    if (isNewDay && node.x - lastTickX >= 84) {
+      dateTicks.push({
+        key: `${dayLabel}-${node.commit.oid}`,
+        label: dayLabel,
+        x: node.x,
+      });
+      lastTickX = node.x;
+      lastDayLabel = dayLabel;
+    } else if (!isNewDay && node.x - lastTickX >= 160) {
+      const timeLabel = formatShortDateTimeLabel(node.commit.committed_at) || dayLabel;
+      dateTicks.push({
+        key: `${timeLabel}-${node.commit.oid}`,
+        label: timeLabel,
+        x: node.x,
+      });
+      lastTickX = node.x;
+    }
+  }
+
+  const maxX = nodes.length > 0 ? nodes[nodes.length - 1].x : HORIZONTAL_CONTENT_LEFT_PAD;
+  const canvasWidth = Math.max(760, maxX + HORIZONTAL_CONTENT_RIGHT_PAD);
+  const canvasHeight = Math.max(
+    420,
+    HORIZONTAL_TOP_PADDING + laneCount * HORIZONTAL_LANE_ROW_HEIGHT + 160,
+  );
+
+  return {
+    nodes,
+    nodeByOid,
+    edges,
+    lanes,
+    dateTicks,
+    canvasWidth,
+    canvasHeight,
+    laneRowHeight: HORIZONTAL_LANE_ROW_HEIGHT,
+    topPadding: HORIZONTAL_TOP_PADDING,
+  };
+}
+
+export function computeHorizontalVisibleRange(
+  scrollLeft: number,
+  viewportWidth: number,
+  stickyColWidth: number,
+  overscanX = 280,
+): { startX: number; endX: number } {
+  const safeScroll = Math.max(0, scrollLeft);
+  const graphViewportWidth = Math.max(360, viewportWidth - stickyColWidth);
+  return {
+    startX: Math.max(0, safeScroll - overscanX),
+    endX: safeScroll + graphViewportWidth + overscanX,
+  };
+}
+
+export function resolveCompareBaseTarget(
+  commits: CommitNode[],
+  refs: RefItem[],
+  selectedCommit: CommitNode | null,
+): CompareRangeTarget | null {
+  const headCommit = selectedCommit ?? commits.find((c) => isCommitHead(c)) ?? commits[0] ?? null;
+  if (!headCommit) return null;
+
+  const headLabel = isCommitHead(headCommit) ? "HEAD" : headCommit.short_oid;
+
+  const candidateOrder = ["main", "master", "origin/main", "origin/master"];
+  let baseRef: RefItem | undefined;
+  for (const name of candidateOrder) {
+    baseRef = refs.find(
+      (r) => (r.kind === "local_branch" || r.kind === "remote_branch") && r.short_name === name,
+    );
+    if (baseRef) break;
+  }
+
+  if (baseRef && baseRef.target_oid !== headCommit.oid) {
+    return {
+      baseOid: baseRef.target_oid,
+      baseLabel: baseRef.short_name,
+      headOid: headCommit.oid,
+      headLabel,
+    };
+  }
+
+  if (headCommit.parent_oids.length > 0) {
+    const firstParent = headCommit.parent_oids[0];
+    const parentNode = commits.find((c) => c.oid === firstParent);
+    return {
+      baseOid: firstParent,
+      baseLabel: parentNode?.short_oid ?? firstParent.slice(0, 7),
+      headOid: headCommit.oid,
+      headLabel,
+    };
+  }
+
+  return null;
+}

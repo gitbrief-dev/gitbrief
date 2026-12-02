@@ -1,0 +1,24 @@
+services:
+  lgtm:
+    image: grafana/otel-lgtm:0.41.0
+    container_name: gitbrief-lgtm
+    ports:
+      - "3000:3000"   # Grafana UI (Prometheus / Loki / Tempo / Pyroscope pre-provisioned)
+      - "4317:4317"   # OTLP gRPC
+      - "4318:4318"   # OTLP HTTP
+      - "4040:4040"   # Pyroscope Continuous Profiling
+      - "3100:3100"   # Loki
+      - "3200:3200"   # Tempo
+      - "9090:9090"   # Prometheus
+    environment:
+      GF_PATHS_DATA: /data/grafana
+    volumes:
+      - gitbrief-lgtm-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:3000/api/health >/dev/null || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  gitbrief-lgtm-data:
