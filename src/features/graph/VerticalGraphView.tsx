@@ -11,6 +11,7 @@ import {
   hasStackedRefPills,
   sliceVerticalRowRefs,
 } from "./graphLayout";
+import type { GraphRangeSelection } from "./types";
 
 interface VerticalGraphViewProps {
   commits: CommitNode[];
@@ -18,7 +19,9 @@ interface VerticalGraphViewProps {
   scrollRequest: { oid: string; nonce: number } | null;
   hasMore: boolean;
   loadingMore: boolean;
-  onSelectCommit: (commit: CommitNode) => void;
+  rangeSelection?: GraphRangeSelection | null;
+  rangeAnchorOid?: string | null;
+  onSelectCommit: (commit: CommitNode, options?: { shiftKey?: boolean }) => void;
   onLoadMore: () => void;
 }
 
@@ -60,11 +63,17 @@ export function VerticalGraphView({
   scrollRequest,
   hasMore,
   loadingMore,
+  rangeSelection = null,
+  rangeAnchorOid = null,
   onSelectCommit,
   onLoadMore,
 }: VerticalGraphViewProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const layout = useMemo(() => buildVerticalGraphLayout(commits), [commits]);
+  const rangeOidSet = useMemo(
+    () => new Set(rangeSelection?.commitOidsInRange ?? []),
+    [rangeSelection],
+  );
 
   const virtualizer = useVirtualizer({
     count: commits.length,
@@ -144,9 +153,27 @@ export function VerticalGraphView({
                   const node = layout.nodeByOid[commit.oid];
                   if (!node) return null;
                   const isSelected = commit.oid === selectedCommitOid;
+                  const isBase = rangeSelection?.baseOid === commit.oid;
+                  const isHeadEnd = rangeSelection?.headOid === commit.oid;
+                  const isAnchor = rangeAnchorOid === commit.oid;
+                  const isInRange = rangeOidSet.has(commit.oid);
+                  const isReleaseRange = rangeSelection?.scenario === "release_notes";
+                  const rangeStroke = isReleaseRange ? "#f59e0b" : "#14b8a6";
 
                   return (
                     <g key={node.oid}>
+                      {(isBase || isHeadEnd || isAnchor || isInRange) && (
+                        <circle
+                          cx={node.x}
+                          cy={node.y}
+                          r={isBase || isHeadEnd || isAnchor ? 9 : 7.5}
+                          fill={isInRange ? rangeStroke : "none"}
+                          fillOpacity={isInRange ? 0.22 : 0}
+                          stroke={rangeStroke}
+                          strokeWidth={isBase || isHeadEnd || isAnchor ? 2 : 1.2}
+                          opacity={0.95}
+                        />
+                      )}
                       {node.isHead && (
                         <circle cx={node.x} cy={node.y} r={9.5} fill={node.color} opacity={0.26} />
                       )}
@@ -179,6 +206,11 @@ export function VerticalGraphView({
                 const commit = commits[item.index];
                 if (!commit) return null;
                 const isSelected = commit.oid === selectedCommitOid;
+                const isBase = rangeSelection?.baseOid === commit.oid;
+                const isHeadEnd = rangeSelection?.headOid === commit.oid;
+                const isAnchor = rangeAnchorOid === commit.oid;
+                const isInRange = rangeOidSet.has(commit.oid);
+                const isReleaseRange = rangeSelection?.scenario === "release_notes";
                 const displayRefs = getCommitDisplayRefs(commit);
                 const isHead = displayRefs.some((r) => r.is_head);
                 const stacked = hasStackedRefPills(commit);
@@ -188,21 +220,58 @@ export function VerticalGraphView({
                   stacked,
                 );
 
+                const rangeBadges = (isBase || isAnchor || isHeadEnd) && (
+                  <>
+                    {(isBase || isAnchor) && (
+                      <span
+                        data-testid="graph-range-badge-from"
+                        className={`inline-flex shrink-0 items-center rounded border px-1.5 py-0.5 font-mono text-[9.5px] font-bold leading-none ${
+                          isReleaseRange
+                            ? "border-[var(--gb-amber)]/65 bg-[var(--gb-amber)]/20 text-[#fde68a]"
+                            : "border-[var(--gb-teal)]/65 bg-[var(--gb-teal)]/20 text-[var(--gb-teal)]"
+                        }`}
+                      >
+                        FROM
+                      </span>
+                    )}
+                    {isHeadEnd && (
+                      <span
+                        data-testid="graph-range-badge-to"
+                        className={`inline-flex shrink-0 items-center rounded border px-1.5 py-0.5 font-mono text-[9.5px] font-bold leading-none ${
+                          isReleaseRange
+                            ? "border-[var(--gb-amber)]/65 bg-[var(--gb-amber)]/25 text-[#fef3c7]"
+                            : "border-[var(--gb-primary)]/65 bg-[var(--gb-primary)]/25 text-white"
+                        }`}
+                      >
+                        TO
+                      </span>
+                    )}
+                  </>
+                );
+
+                const rowHighlightClass = isSelected
+                  ? "bg-[#3b82f6]/15 ring-1 ring-inset ring-[#3b82f6]/55"
+                  : isBase || isHeadEnd || isAnchor
+                    ? isReleaseRange
+                      ? "bg-[var(--gb-amber)]/12 ring-1 ring-inset ring-[var(--gb-amber)]/45"
+                      : "bg-[var(--gb-teal)]/12 ring-1 ring-inset ring-[var(--gb-teal)]/45"
+                    : isInRange
+                      ? isReleaseRange
+                        ? "bg-[var(--gb-amber)]/7 hover:bg-[var(--gb-amber)]/12"
+                        : "bg-[var(--gb-teal)]/7 hover:bg-[var(--gb-teal)]/12"
+                      : "hover:bg-[var(--gb-surface)]/75";
+
                 return (
                   <button
                     key={commit.oid}
                     type="button"
-                    onClick={() => onSelectCommit(commit)}
+                    onClick={(e) => onSelectCommit(commit, { shiftKey: e.shiftKey })}
                     style={{
                       height: item.size,
                       transform: `translateY(${item.start}px)`,
                     }}
                     aria-pressed={isSelected}
-                    className={`absolute top-0 left-0 flex w-full min-w-0 items-center overflow-hidden border-b border-[var(--gb-border)]/45 px-3 text-left transition-colors ${
-                      isSelected
-                        ? "bg-[#3b82f6]/15 ring-1 ring-inset ring-[#3b82f6]/55"
-                        : "hover:bg-[var(--gb-surface)]/75"
-                    }`}
+                    className={`absolute top-0 left-0 flex w-full min-w-0 items-center overflow-hidden border-b border-[var(--gb-border)]/45 px-3 text-left transition-colors ${rowHighlightClass}`}
                   >
                     {/* Graph spacer + short OID */}
                     <div
@@ -219,6 +288,7 @@ export function VerticalGraphView({
                       {stacked ? (
                         <>
                           <div className="flex min-w-0 flex-nowrap items-center gap-1.5 overflow-hidden">
+                            {rangeBadges}
                             {isHead && (
                               <span className="inline-flex shrink-0 items-center rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-1.5 py-0.5 font-mono text-[10px] font-semibold leading-none text-[var(--gb-fg)]">
                                 HEAD
@@ -248,6 +318,7 @@ export function VerticalGraphView({
                         </>
                       ) : (
                         <div className="flex min-w-0 flex-nowrap items-center gap-1.5 overflow-hidden">
+                          {rangeBadges}
                           {visibleRefs.map((refItem) => renderRefPill(refItem, commit.lane))}
                           {overflowRefs.length > 0 && (
                             <span

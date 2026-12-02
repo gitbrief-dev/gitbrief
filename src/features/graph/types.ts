@@ -1,4 +1,6 @@
 import type {
+  BriefingGranularity,
+  BriefingScenario,
   CleanupWorktreesResult,
   CloneRequest_Deserialize,
   CommitDetail,
@@ -15,6 +17,25 @@ import type {
 
 export type TreeOrientation = "vertical" | "horizontal";
 
+export interface GraphBriefingContext {
+  scenario: BriefingScenario;
+  rangeLabel?: string | null;
+  detectedPrCount?: number;
+  preferGranularity?: BriefingGranularity;
+}
+
+export interface GraphRangeSelection {
+  baseOid: string;
+  headOid: string;
+  baseLabel: string;
+  headLabel: string;
+  scenario: BriefingScenario;
+  commitOidsInRange: string[];
+  commitCount: number;
+  previousTagName?: string | null;
+  targetTagName?: string | null;
+}
+
 export interface RecentRepoEntry {
   path: string;
   name: string;
@@ -29,7 +50,7 @@ export interface GraphScreenProps {
   onToggleSidebar: () => void;
   onOpenDiff: (target?: DiffTarget) => void;
   onOpenFileDiff?: (target: DiffTarget, filePath: string) => void;
-  onBriefMe?: (target?: DiffTarget) => void;
+  onBriefMe?: (target?: DiffTarget, context?: GraphBriefingContext) => void;
   onChangeOrientation?: (orientation: TreeOrientation) => void;
   onOpenRepo?:
     | ((path: string) => Promise<RepoSummary>)
@@ -56,6 +77,10 @@ export interface GraphScreenProps {
   recentReposOverride?: RecentRepoEntry[];
   /** テストやストーリー用の任意スナップショット上書き */
   snapshotOverride?: GraphSnapshot;
+  /** テストや初期遷移用の選択コミット上書き */
+  initialSelectedCommitOid?: string | null;
+  /** テストや初期遷移用の範囲選択上書き */
+  initialRangeSelection?: GraphRangeSelection | null;
   /** テスト用の任意コミット詳細上書き */
   detailOverride?: CommitDetail;
   /** テスト用の任意範囲比較詳細上書き */

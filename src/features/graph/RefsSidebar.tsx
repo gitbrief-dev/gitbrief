@@ -45,6 +45,7 @@ export interface RefsSidebarProps {
   collapsedSections: Record<SidebarSectionKey, boolean>;
   onToggleSection: (section: SidebarSectionKey) => void;
   onSelectRef: (refItem: RefItem) => void;
+  onCompareTagWithPrevious?: (refItem: RefItem) => void;
   onOpenWorkingTreeDiff: () => void;
   onSelectPrIssue?: (item: PrIssueItem) => void;
   onCheckoutRef?: ((refName: string) => Promise<void>) | ((refName: string) => void);
@@ -142,6 +143,7 @@ export function RefsSidebar({
   collapsedSections,
   onToggleSection,
   onSelectRef,
+  onCompareTagWithPrevious,
   onOpenWorkingTreeDiff,
   onSelectPrIssue,
   onCheckoutRef,
@@ -568,18 +570,31 @@ export function RefsSidebar({
                       {refItem.short_name}
                     </span>
                   </button>
-                  {onCheckoutRef && (
-                    <button
-                      type="button"
-                      disabled={mutationBusy}
-                      onClick={() => void onCheckoutRef(refItem.name)}
-                      aria-label={`タグ ${refItem.short_name} をチェックアウト`}
-                      title="Detached HEAD でチェックアウト"
-                      className="shrink-0 rounded border border-[var(--gb-border)]/80 bg-[var(--gb-bg)]/80 px-1.5 py-0.5 text-[10px] font-medium text-[var(--gb-muted)] hover:border-[var(--gb-amber)] hover:text-[var(--gb-fg)] disabled:opacity-40"
-                    >
-                      Checkout
-                    </button>
-                  )}
+                  <div className="flex shrink-0 items-center gap-1">
+                    {onCompareTagWithPrevious && (
+                      <button
+                        type="button"
+                        onClick={() => onCompareTagWithPrevious(refItem)}
+                        aria-label="前回タグから比較"
+                        title={`${refItem.short_name} の前回リリースからの変更を比較`}
+                        className="rounded border border-[var(--gb-border)]/80 bg-[var(--gb-bg)]/80 px-1.5 py-0.5 text-[10px] font-medium text-[var(--gb-amber)] hover:border-[var(--gb-amber)] hover:bg-[var(--gb-amber)]/15"
+                      >
+                        前回比
+                      </button>
+                    )}
+                    {onCheckoutRef && (
+                      <button
+                        type="button"
+                        disabled={mutationBusy}
+                        onClick={() => void onCheckoutRef(refItem.name)}
+                        aria-label={`タグ ${refItem.short_name} をチェックアウト`}
+                        title="Detached HEAD でチェックアウト"
+                        className="shrink-0 rounded border border-[var(--gb-border)]/80 bg-[var(--gb-bg)]/80 px-1.5 py-0.5 text-[10px] font-medium text-[var(--gb-muted)] hover:border-[var(--gb-amber)] hover:text-[var(--gb-fg)] disabled:opacity-40"
+                      >
+                        Checkout
+                      </button>
+                    )}
+                  </div>
                 </div>
               );
             })

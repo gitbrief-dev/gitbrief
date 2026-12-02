@@ -20,25 +20,30 @@ import type {
   FileChangeStatus,
   RangeDetail,
 } from "../../generated/bindings";
-import { formatRelativeTime } from "./graphLayout";
-import type { CompareRangeTarget } from "./types";
+import { formatRelativeTime, isCommitHead } from "./graphLayout";
+import type { CompareRangeTarget, GraphBriefingContext, GraphRangeSelection } from "./types";
 
 export interface CommitInspectorProps {
   open: boolean;
   onToggleOpen: () => void;
   selectedCommit: CommitNode | null;
+  isHeadCommit?: boolean;
   commitDetail: CommitDetail | null;
   detailLoading: boolean;
   detailError: string | null;
   compareMode: boolean;
   compareTarget: CompareRangeTarget | null;
+  rangeSelection?: GraphRangeSelection | null;
+  rangeBriefingContext?: GraphBriefingContext | null;
   rangeDetail: RangeDetail | null;
   rangeLoading: boolean;
   rangeError: string | null;
   onToggleCompare: () => void;
+  onSelectRangeToHead?: (commitOid: string) => void;
+  onClearRange?: () => void;
   onOpenDiff: (target?: DiffTarget) => void;
   onOpenFileDiff?: (target: DiffTarget, filePath: string) => void;
-  onBriefMe?: (target?: DiffTarget) => void;
+  onBriefMe?: (target?: DiffTarget, context?: GraphBriefingContext) => void;
   onCheckoutCommit?: ((oid: string) => Promise<void>) | ((oid: string) => void);
   onCreateBranchFromCommit?:
     | ((branchName: string, targetOid: string, checkout: boolean) => Promise<boolean>)
@@ -139,15 +144,20 @@ export function CommitInspector({
   open,
   onToggleOpen,
   selectedCommit,
+  isHeadCommit,
   commitDetail,
   detailLoading,
   detailError,
   compareMode,
   compareTarget,
+  rangeSelection = null,
+  rangeBriefingContext = null,
   rangeDetail,
   rangeLoading,
   rangeError,
   onToggleCompare,
+  onSelectRangeToHead,
+  onClearRange,
   onOpenDiff,
   onOpenFileDiff,
   onBriefMe,
@@ -184,18 +194,30 @@ export function CommitInspector({
     );
   }
 
-  const activeModules = compareMode ? (rangeDetail?.modules ?? []) : (commitDetail?.modules ?? []);
-  const activeFileCount = compareMode
+  const effectiveRange = rangeSelection !== null;
+  const effectiveCompare = effectiveRange || compareMode;
+  const activeModules = effectiveCompare
+    ? (rangeDetail?.modules ?? [])
+    : (commitDetail?.modules ?? []);
+  const activeFileCount = effectiveCompare
     ? (rangeDetail?.changed_files_count ??
       activeModules.reduce((acc, m) => acc + m.files.length, 0))
     : (commitDetail?.commit.changed_files_count ??
       selectedCommit?.changed_files_count ??
       activeModules.reduce((acc, m) => acc + m.files.length, 0));
 
-  const isLoading = compareMode ? rangeLoading : detailLoading;
-  const activeError = compareMode ? rangeError : detailError;
+  const isLoading = effectiveCompare ? rangeLoading : detailLoading;
+  const activeError = effectiveCompare ? rangeError : detailError;
+  const resolvedIsHead = isHeadCommit ?? (selectedCommit ? isCommitHead(selectedCommit) : false);
 
   const resolveActiveTarget = (): DiffTarget | undefined => {
+    if (rangeSelection) {
+      return {
+        kind: "range",
+        base_oid: rangeSelection.baseOid,
+        head_oid: rangeSelection.headOid,
+      };
+    }
     if (compareMode && compareTarget) {
       return {
         kind: "range",
@@ -223,7 +245,12 @@ export function CommitInspector({
   };
 
   const handleBriefMeClick = () => {
-    onBriefMe?.(resolveActiveTarget());
+    const target = resolveActiveTarget();
+    if (rangeSelection && rangeBriefingContext) {
+      onBriefMe?.(target, rangeBriefingContext);
+      return;
+    }
+    onBriefMe?.(target);
   };
 
   const handleCopySha = async () => {
@@ -314,7 +341,29 @@ export function CommitInspector({
       ) : (
         <>
           <div className="flex-1 space-y-4 overflow-y-auto p-3.5">
-            {compareTarget && (
+            {rangeSelection && (
+              <div className="flex items-center justify-between gap-2 rounded-md border border-[var(--gb-teal)]/45 bg-[var(--gb-teal)]/10 px-2.5 py-1.5 text-xs">
+                <div className="min-w-0">
+                  <div className="font-mono text-[11px] font-semibold text-[var(--gb-teal)] truncate">
+                    {rangeSelection.baseLabel} .. {rangeSelection.headLabel}
+                  </div>
+                  <div className="text-[10.5px] text-[var(--gb-muted)]">
+                    {rangeSelection.commitCount} commits
+                  </div>
+                </div>
+                {onClearRange && (
+                  <button
+                    type="button"
+                    onClick={onClearRange}
+                    className="shrink-0 rounded border border-[var(--gb-border)] px-1.5 py-0.5 text-[10px] text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
+                  >
+                    解除
+                  </button>
+                )}
+              </div>
+            )}
+
+            {!rangeSelection && compareTarget && (
               <button
                 type="button"
                 onClick={onToggleCompare}
@@ -333,6 +382,24 @@ export function CommitInspector({
                 </span>
                 <span className="shrink-0 font-mono text-[10px] text-[var(--gb-muted)]">
                   {compareMode ? "ON" : "OFF"}
+                </span>
+              </button>
+            )}
+
+            {onSelectRangeToHead && !resolvedIsHead && (
+              <button
+                type="button"
+                data-testid="select-to-head-range-btn"
+                onClick={() => onSelectRangeToHead(selectedCommit.oid)}
+                title="このコミットから HEAD までの範囲を選択"
+                className="flex w-full items-center justify-between gap-2 rounded-md border border-[var(--gb-teal)]/45 bg-[var(--gb-teal)]/12 px-2.5 py-1.5 text-xs font-medium text-[var(--gb-teal)] transition-colors hover:bg-[var(--gb-teal)]/22"
+              >
+                <span className="flex min-w-0 items-center gap-1.5">
+                  <GitCompareArrows className="h-3.5 w-3.5 shrink-0" />
+                  <span>HEAD までを追う</span>
+                </span>
+                <span className="shrink-0 font-mono text-[10px]">
+                  {selectedCommit.short_oid}..HEAD
                 </span>
               </button>
             )}
@@ -489,7 +556,7 @@ export function CommitInspector({
               )}
             </div>
 
-            {compareMode && rangeDetail && (
+            {effectiveCompare && rangeDetail && (
               <div className="flex items-center justify-between rounded-md border border-[var(--gb-primary)]/30 bg-[var(--gb-primary)]/10 px-2.5 py-1.5 font-mono text-[11px]">
                 <span className="text-[var(--gb-fg)]">
                   {rangeDetail.base_oid.slice(0, 7)}..
