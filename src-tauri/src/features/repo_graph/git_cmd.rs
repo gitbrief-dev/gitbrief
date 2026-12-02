@@ -1,9 +1,10 @@
 use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use crate::contracts::AppError;
+use crate::git_env::git_command;
 
 pub(crate) const DEFAULT_GIT_LOCAL_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const DEFAULT_GIT_NETWORK_TIMEOUT: Duration = Duration::from_secs(180);
@@ -27,7 +28,7 @@ pub(crate) fn run_git(
     timeout: Duration,
     action: &str,
 ) -> Result<GitCmdOutput, AppError> {
-    let mut cmd = Command::new("git");
+    let mut cmd = git_command();
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }

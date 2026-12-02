@@ -6,7 +6,6 @@ mod tests;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use git2::{Commit, Delta, DiffFindOptions, DiffOptions, Oid, Repository, Sort};
 use serde::Deserialize;
@@ -1191,7 +1190,7 @@ fn run_git_fetch(repo_root: &Path, remote: &str, refspec: &str) -> bool {
         return false;
     }
 
-    let output = Command::new("git")
+    let output = crate::git_env::git_command()
         .arg("-C")
         .arg(repo_root)
         .args(["fetch", "--no-tags", "--", remote, refspec])
