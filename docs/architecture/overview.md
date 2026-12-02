@@ -54,10 +54,14 @@ gitbrief/
   - 既定: `agy` CLI（`agy models`, `--model`, `--effort`, `-p --output-format stream-json`, `--json-schema`, `-r`）
   - 切替: `claude` CLI（`--model`, `--effort`, `-p --output-format stream-json`, `-r`）
   - 切替: `codex` CLI（`codex exec`, `-c model=...`, reasoning effort, `codex exec resume`）
-  - 認証状態管理は各公式 CLI に委譲し、アプリ側で秘密トークンを保持しない。
-- **`VoiceAdapter` トレイト（`src-tauri/src/features/voice/`）**
-  - 既定: `whisper.cpp` ローカル推論（推奨：`large-v3-turbo` 量子化モデルを初回利用時にアプリデータ領域へ取得）。
+  - `list_ai_providers` は全 3 プロバイダと `agy --version`/`agy models` を `std::thread::scope` 並列 + `run_blocking` で非同期取得し、UI スレッドとアプリ起動をブロックしない。認証状態管理は各公式 CLI に委譲し、アプリ側で秘密トークンを保持しない。
+- **`VoiceAdapter` トレイト & ネイティブ録音（`src-tauri/src/features/voice/`）**
+  - OS ネイティブマイク録音（`cpal` による CoreAudio / ALSA キャプチャ + `voice://recording-waveform` 配信 + 16kHz モノラル線形リサンプリング）を Rust 側で完結させ、Web Audio はブラウザ実行時のみフォールバックとして残す。
+  - モデル準備（`prepare_voice_model`）は singleflight 合流＆非同期ダウンロード進捗（`voice://model-download-progress`）を配信し、既定 `whisper.cpp`（`large-v3-turbo` 量子化モデル）へ渡す。UI 上は「音声認識」と表記し特定エンジン名を露出させない。
   - 録音開始時のアクティブなファイル名・シンボル名を `initial_prompt` へ渡すことで、英語識別子混じりの日本語レビュー発話を高精度に認識する。
+- **非同期 IPC と大規模リポジトリ最適化（`src-tauri/src/lib.rs`, `repo_graph/`, `diff_engine/`）**
+  - `lib.rs` の全 44 Tauri コマンドは `pub async fn` + `run_blocking`（`tracing::Span::current()` 引継ぎ）で背景スレッド実行し、GTK/WKWebView メインスレッドを占有しない。
+  - `repo_graph/dag.rs` は `commit-graph` 存在時 `git log --stdin --date-order -z` を併用しつつ 32 コミット超または 50ms バジェット超過時の全 blob diff 計算を打ち切り、`diff_engine/git_source.rs` は `file_filter` / `module_filter` 指定時に `DiffOptions::pathspec` 適用＆単一ファイル時 `find_similar` 回避で巨大モノレポ（3.3万コミット/1万ファイル）でも 100ms 未満の応答を実現する（実測に基づき Go 全面移行は不要と判断、Rust+Tauri v2 を継続）。
 
 ## Swarm 並行開発ワーカー分割ガイド
 
