@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
+  <defs>
+    <linearGradient id="bgGrad" x1="120" y1="80" x2="900" y2="940" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#172033" />
+      <stop offset="55%" stop-color="#0f1522" />
+      <stop offset="100%" stop-color="#090d16" />
+    </linearGradient>
+    <linearGradient id="diamondGrad" x1="220" y1="180" x2="804" y2="844" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8" />
+      <stop offset="50%" stop-color="#2dd4bf" />
+      <stop offset="100%" stop-color="#3b82f6" />
+    </linearGradient>
+    <linearGradient id="branchGrad" x1="420" y1="300" x2="640" y2="680" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5eead4" />
+      <stop offset="100%" stop-color="#38bdf8" />
+    </linearGradient>
+    <radialGradient id="centerGlow" cx="50%" cy="50%" r="48%">
+      <stop offset="0%" stop-color="#14b8a6" stop-opacity="0.28" />
+      <stop offset="70%" stop-color="#3b82f6" stop-opacity="0.08" />
+      <stop offset="100%" stop-color="#0f1522" stop-opacity="0" />
+    </radialGradient>
+  </defs>
+
+  <!-- App Icon Squircle Background -->
+  <rect x="48" y="48" width="928" height="928" rx="220" fill="url(#bgGrad)" />
+  <rect x="56" y="56" width="912" height="912" rx="212" stroke="#26334d" stroke-width="8" />
+  <circle cx="512" cy="512" r="390" fill="url(#centerGlow)" />
+
+  <!-- Outer Glowing Diamond Frame -->
+  <rect
+    x="262"
+    y="262"
+    width="500"
+    height="500"
+    rx="74"
+    transform="rotate(45 512 512)"
+    fill="#0c1320"
+    fill-opacity="0.88"
+    stroke="url(#diamondGrad)"
+    stroke-width="28"
+  />
+  <rect
+    x="294"
+    y="294"
+    width="436"
+    height="436"
+    rx="56"
+    transform="rotate(45 512 512)"
+    stroke="#5eead4"
+    stroke-opacity="0.25"
+    stroke-width="6"
+  />
+
+  <!-- Inner Git DAG Fork Graph -->
+  <!-- Main vertical trunk -->
+  <path
+    d="M448 356 V668"
+    stroke="#38bdf8"
+    stroke-width="34"
+    stroke-linecap="round"
+  />
+  <!-- Curved feature branch -->
+  <path
+    d="M448 612 C448 530, 588 530, 588 456"
+    stroke="url(#branchGrad)"
+    stroke-width="32"
+    stroke-linecap="round"
+    fill="none"
+  />
+
+  <!-- Commit Nodes -->
+  <circle cx="448" cy="348" r="46" fill="#0f172a" stroke="#38bdf8" stroke-width="24" />
+  <circle cx="448" cy="348" r="16" fill="#e0f2fe" />
+
+  <circle cx="588" cy="444" r="44" fill="#0f172a" stroke="#2dd4bf" stroke-width="24" />
+  <circle cx="588" cy="444" r="15" fill="#ccfbf1" />
+
+  <circle cx="448" cy="668" r="46" fill="#0f172a" stroke="#3b82f6" stroke-width="24" />
+  <circle cx="448" cy="668" r="16" fill="#dbeafe" />
+</svg>
