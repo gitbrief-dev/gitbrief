@@ -122,6 +122,15 @@ pub(crate) fn voice_review_json_schema() -> String {
     .to_string()
 }
 
+#[tracing::instrument(
+    skip_all,
+    fields(
+        diff_files = diff_stream.files.len(),
+        has_pr_detail = pr_detail.is_some(),
+        has_issue_detail = issue_detail.is_some(),
+        prompt_chars = tracing::field::Empty
+    )
+)]
 pub(crate) fn build_briefing_prompts(
     request: &BriefingRequest,
     pr_detail: Option<&GhItemDetail>,
@@ -166,9 +175,18 @@ pub(crate) fn build_briefing_prompts(
          - `what_to_verify`: レビュアーが確認すべき観点・境界条件・テスト項目の箇条書き配列"
     );
 
+    tracing::Span::current().record("prompt_chars", prompt.len());
     (system_prompt, prompt)
 }
 
+#[tracing::instrument(
+    skip_all,
+    fields(
+        diff_files = diff_stream.files.len(),
+        has_anchor = request.anchor.is_some(),
+        prompt_chars = tracing::field::Empty
+    )
+)]
 pub(crate) fn build_review_question_prompts(
     request: &VoiceReviewRequest,
     diff_stream: &ModuleDiffStream,
@@ -207,9 +225,18 @@ pub(crate) fn build_review_question_prompts(
         request.prompt.trim()
     );
 
+    tracing::Span::current().record("prompt_chars", prompt.len());
     (system_prompt, prompt)
 }
 
+#[tracing::instrument(
+    skip_all,
+    fields(
+        diff_files = diff_stream.files.len(),
+        has_anchor = request.anchor.is_some(),
+        prompt_chars = tracing::field::Empty
+    )
+)]
 pub(crate) fn build_send_fix_prompts(
     request: &SendFixRequest,
     diff_stream: &ModuleDiffStream,
@@ -250,6 +277,7 @@ pub(crate) fn build_send_fix_prompts(
 
     let _ = writeln!(prompt, "\n## 修正指示\n{}", request.instruction.trim());
 
+    tracing::Span::current().record("prompt_chars", prompt.len());
     (system_prompt, prompt)
 }
 
@@ -328,6 +356,14 @@ pub(crate) fn extract_anchor_context(
     ))
 }
 
+#[tracing::instrument(
+    skip_all,
+    fields(
+        raw_chars = raw_text.len(),
+        parsed_json = tracing::field::Empty,
+        key_changes_count = tracing::field::Empty
+    )
+)]
 pub(crate) fn parse_review_briefing_response(
     raw_text: &str,
     request: &BriefingRequest,
@@ -359,7 +395,7 @@ pub(crate) fn parse_review_briefing_response(
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| trimmed.to_string());
-        let key_changes = parsed
+        let key_changes: Vec<BriefingHighlight> = parsed
             .key_changes
             .into_iter()
             .filter_map(|item| {
@@ -378,6 +414,10 @@ pub(crate) fn parse_review_briefing_response(
             .filter(|s| !s.is_empty())
             .collect();
 
+        let span = tracing::Span::current();
+        span.record("parsed_json", true);
+        span.record("key_changes_count", key_changes.len());
+
         return Ok(ReviewBriefing {
             title,
             source_label,
@@ -390,6 +430,10 @@ pub(crate) fn parse_review_briefing_response(
             session_id,
         });
     }
+
+    let span = tracing::Span::current();
+    span.record("parsed_json", false);
+    span.record("key_changes_count", 0usize);
 
     Ok(ReviewBriefing {
         title: format!("{default_label} レビューブリーフィング"),
@@ -404,6 +448,14 @@ pub(crate) fn parse_review_briefing_response(
     })
 }
 
+#[tracing::instrument(
+    skip_all,
+    fields(
+        raw_chars = raw_text.len(),
+        parsed_json = tracing::field::Empty,
+        has_suggested_fix = tracing::field::Empty
+    )
+)]
 pub(crate) fn parse_voice_review_reply(
     raw_text: &str,
     session_id: Option<String>,
@@ -428,12 +480,20 @@ pub(crate) fn parse_voice_review_reply(
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
+        let span = tracing::Span::current();
+        span.record("parsed_json", true);
+        span.record("has_suggested_fix", suggested_fix_summary.is_some());
+
         return Ok(VoiceReviewReply {
             answer,
             suggested_fix_summary,
             session_id,
         });
     }
+
+    let span = tracing::Span::current();
+    span.record("parsed_json", false);
+    span.record("has_suggested_fix", false);
 
     Ok(VoiceReviewReply {
         answer: trimmed.to_string(),

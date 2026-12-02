@@ -7,18 +7,38 @@ import type { InvokeOptions } from "@tauri-apps/api/core";
 export const commands = {
 	/**  Walking Skeleton: open a local Git repository via libgit2 and return its summary. */
 	openRepository: (repoPath: string, options?: InvokeOptions) => __TAURI_INVOKE<RepoSummary_Serialize>("open_repository", { repoPath }, options),
+	cloneRepository: (request: CloneRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<RepoSummary_Serialize>("clone_repository", { request }, options),
 	/**  Phase 1 (Worker A): return branch/tag refs and DAG commits with lane assignments. */
 	getGraphSnapshot: (repoPath: string, limit: number, options?: InvokeOptions) => __TAURI_INVOKE<GraphSnapshot_Serialize>("get_graph_snapshot", { repoPath, limit }, options),
 	/**  Phase 1 (Worker A): return commit metadata and changed modules/files summary. */
 	getCommitDetail: (repoPath: string, oid: string, options?: InvokeOptions) => __TAURI_INVOKE<CommitDetail_Serialize>("get_commit_detail", { repoPath, oid }, options),
 	/**  Phase 1 (Worker A): return 2-point range comparison (`base..head`) modules/files summary. */
 	getRangeDetail: (repoPath: string, baseOid: string, headOid: string, options?: InvokeOptions) => __TAURI_INVOKE<RangeDetail_Serialize>("get_range_detail", { repoPath, baseOid, headOid }, options),
+	getWorkingTreeStatus: (repoPath: string, options?: InvokeOptions) => __TAURI_INVOKE<WorkingTreeStatus_Serialize>("get_working_tree_status", { repoPath }, options),
+	stageFile: (repoPath: string, path: string, options?: InvokeOptions) => __TAURI_INVOKE<WorkingTreeStatus_Serialize>("stage_file", { repoPath, path }, options),
+	unstageFile: (repoPath: string, path: string, options?: InvokeOptions) => __TAURI_INVOKE<WorkingTreeStatus_Serialize>("unstage_file", { repoPath, path }, options),
+	stageAll: (repoPath: string, options?: InvokeOptions) => __TAURI_INVOKE<WorkingTreeStatus_Serialize>("stage_all", { repoPath }, options),
+	unstageAll: (repoPath: string, options?: InvokeOptions) => __TAURI_INVOKE<WorkingTreeStatus_Serialize>("unstage_all", { repoPath }, options),
+	discardFileChanges: (repoPath: string, path: string, options?: InvokeOptions) => __TAURI_INVOKE<WorkingTreeStatus_Serialize>("discard_file_changes", { repoPath, path }, options),
+	createCommit: (repoPath: string, message: string, amend: boolean, options?: InvokeOptions) => __TAURI_INVOKE<CommitNode_Serialize>("create_commit", { repoPath, message, amend }, options),
+	checkoutRef: (repoPath: string, refName: string, options?: InvokeOptions) => __TAURI_INVOKE<RepoSummary_Serialize>("checkout_ref", { repoPath, refName }, options),
+	createBranch: (repoPath: string, branchName: string, startPoint: string | null, checkout: boolean, options?: InvokeOptions) => __TAURI_INVOKE<RepoSummary_Serialize>("create_branch", { repoPath, branchName, startPoint, checkout }, options),
+	deleteBranch: (repoPath: string, branchName: string, force: boolean, options?: InvokeOptions) => __TAURI_INVOKE<RepoSummary_Serialize>("delete_branch", { repoPath, branchName, force }, options),
+	createTag: (repoPath: string, tagName: string, targetOid: string | null, message: string | null, options?: InvokeOptions) => __TAURI_INVOKE<RepoSummary_Serialize>("create_tag", { repoPath, tagName, targetOid, message }, options),
+	gitFetch: (repoPath: string, options?: InvokeOptions) => __TAURI_INVOKE<GitSyncResult>("git_fetch", { repoPath }, options),
+	gitPull: (repoPath: string, options?: InvokeOptions) => __TAURI_INVOKE<GitSyncResult>("git_pull", { repoPath }, options),
+	gitPush: (repoPath: string, options?: InvokeOptions) => __TAURI_INVOKE<GitSyncResult>("git_push", { repoPath }, options),
+	stashSave: (repoPath: string, message: string | null, includeUntracked: boolean, options?: InvokeOptions) => __TAURI_INVOKE<WorkingTreeStatus_Serialize>("stash_save", { repoPath, message, includeUntracked }, options),
+	stashApply: (repoPath: string, stashIndex: number, pop: boolean, options?: InvokeOptions) => __TAURI_INVOKE<WorkingTreeStatus_Serialize>("stash_apply", { repoPath, stashIndex, pop }, options),
+	stashDrop: (repoPath: string, stashIndex: number, options?: InvokeOptions) => __TAURI_INVOKE<RepoSummary_Serialize>("stash_drop", { repoPath, stashIndex }, options),
 	/**  Phase 1 (Worker B): compute full-module, zero-hidden-line Split/Unified diffs with minimap markers. */
 	getModuleDiff: (request: DiffRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<ModuleDiffStream_Serialize>("get_module_diff", { request }, options),
 	/**  Phase 2 (Worker E): detect installed CLIs (`agy`, `claude`, `codex`), subscription auth readiness, and available models. */
 	listAiProviders: (options?: InvokeOptions) => __TAURI_INVOKE<ProviderStatus_Serialize[]>("list_ai_providers", undefined, options),
 	/**  Phase 2 (Worker F): fetch open PRs and Issues from `gh` CLI for the given repository. */
 	listPrIssues: (repoPath: string, options?: InvokeOptions) => __TAURI_INVOKE<GhContextItem_Serialize[]>("list_pr_issues", { repoPath }, options),
+	/**  Phase 3: resolve a PR number to a concrete `DiffTarget` via local refs or `gh` CLI. */
+	resolvePrDiffTarget: (repoPath: string, prNumber: number, options?: InvokeOptions) => __TAURI_INVOKE<DiffTarget>("resolve_pr_diff_target", { repoPath, prNumber }, options),
 	/**  Phase 2 (Worker F): gather Issue/PR context and generate a structured reviewer briefing. */
 	generateBriefing: (request: BriefingRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<ReviewBriefing_Serialize>("generate_briefing", { request }, options),
 	/**  Phase 2 (Worker F): answer an anchored review question or turn spoken feedback into an actionable fix plan. */
@@ -118,6 +138,20 @@ export type ChangedModuleSummary_Serialize = {
 	files: ChangedFileSummary_Serialize[],
 	additions: number,
 	deletions: number,
+};
+
+export type CloneRequest = CloneRequest_Serialize | CloneRequest_Deserialize;
+
+export type CloneRequest_Deserialize = {
+	url: string,
+	destination_dir: string,
+	folder_name?: string | null,
+};
+
+export type CloneRequest_Serialize = {
+	url: string,
+	destination_dir: string,
+	folder_name: string | null,
 };
 
 export type CodeAnchor = {
@@ -241,6 +275,8 @@ export type GhContextItem_Deserialize = {
 	kind: GhItemKind,
 	title: string,
 	head_ref?: string | null,
+	base_ref?: string | null,
+	url?: string | null,
 	state: string,
 };
 
@@ -249,10 +285,19 @@ export type GhContextItem_Serialize = {
 	kind: GhItemKind,
 	title: string,
 	head_ref: string | null,
+	base_ref: string | null,
+	url: string | null,
 	state: string,
 };
 
 export type GhItemKind = "pull_request" | "issue";
+
+export type GitSyncResult = {
+	action: string,
+	summary: string,
+	ahead: number,
+	behind: number,
+};
 
 export type GraphSnapshot = GraphSnapshot_Serialize | GraphSnapshot_Deserialize;
 
@@ -550,4 +595,52 @@ export type VoiceReviewRequest_Serialize = {
 	provider: AiProviderKind,
 	model_id: string,
 	effort: EffortLevel,
+};
+
+export type WorkingTreeFile = WorkingTreeFile_Serialize | WorkingTreeFile_Deserialize;
+
+export type WorkingTreeFile_Deserialize = {
+	path: string,
+	old_path?: string | null,
+	status: FileChangeStatus,
+	staged: boolean,
+	unstaged: boolean,
+	untracked: boolean,
+	is_binary: boolean,
+};
+
+export type WorkingTreeFile_Serialize = {
+	path: string,
+	old_path: string | null,
+	status: FileChangeStatus,
+	staged: boolean,
+	unstaged: boolean,
+	untracked: boolean,
+	is_binary: boolean,
+};
+
+export type WorkingTreeStatus = WorkingTreeStatus_Serialize | WorkingTreeStatus_Deserialize;
+
+export type WorkingTreeStatus_Deserialize = {
+	repo_path: string,
+	head_branch?: string | null,
+	ahead: number,
+	behind: number,
+	remote_name?: string | null,
+	remote_url?: string | null,
+	files: WorkingTreeFile_Deserialize[],
+	staged_count: number,
+	unstaged_count: number,
+};
+
+export type WorkingTreeStatus_Serialize = {
+	repo_path: string,
+	head_branch: string | null,
+	ahead: number,
+	behind: number,
+	remote_name: string | null,
+	remote_url: string | null,
+	files: WorkingTreeFile_Serialize[],
+	staged_count: number,
+	unstaged_count: number,
 };

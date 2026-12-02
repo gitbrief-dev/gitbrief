@@ -29,7 +29,16 @@
 - **デスクトップ / バックエンド**: Tauri v2 (Rust), `git2`, `similar`, `tauri-specta`
 - **フロントエンド**: React 19, TypeScript, Vite, Tailwind CSS v4, `@tanstack/react-virtual`
 - **ローカル自動化**: `just`, `lefthook`, `biome`, `vitest`, `mise.toml`
-- **優先対象 OS**: Linux (Ubuntu) / macOS
+- **優先対象 OS**: Linux (Ubuntu 24.04 LTS / 26.04 LTS) / macOS
+
+## インストール（v0.1.0 / Ubuntu 24.04 & 26.04 APT 対応）
+
+```bash
+# APT リポジトリ登録 + gitbrief インストール（Ubuntu 24.04 / 26.04 amd64・arm64）
+curl -fsSL https://gitbrief-dev.github.io/gitbrief/install.sh | bash
+```
+
+GitHub Releases の `.deb` を直接導入する場合やローカル Docker 検証手順は [packaging/apt/README.md](packaging/apt/README.md) を参照してください。
 
 ## 開発の始め方
 

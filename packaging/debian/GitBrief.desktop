@@ -1,0 +1,9 @@
+[Desktop Entry]
+Categories=Development;
+Comment=OSS Git client with vertical/horizontal graphs, full-module diffs, and AI/Whisper review
+Exec=gitbrief
+StartupWMClass=gitbrief
+Icon=gitbrief
+Name=GitBrief
+Terminal=false
+Type=Application

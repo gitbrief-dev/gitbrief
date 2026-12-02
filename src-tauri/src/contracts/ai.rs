@@ -125,6 +125,8 @@ pub struct GhContextItem {
     pub kind: GhItemKind,
     pub title: String,
     pub head_ref: Option<String>,
+    pub base_ref: Option<String>,
+    pub url: Option<String>,
     pub state: String,
 }
 

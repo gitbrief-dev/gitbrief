@@ -675,3 +675,213 @@ fn clean_working_tree_returns_empty_stream() {
     assert_eq!(stream.total_deletions, 0);
     assert!(stream.minimap.is_empty());
 }
+
+#[test]
+fn working_tree_diff_includes_mixed_staged_unstaged_and_untracked_without_hidden_lines() {
+    let mut temp = TempRepo::new("mixed-wt");
+
+    // 1. Unborn repo: both staged new file and untracked file must appear as Added
+    temp.write_file("unborn_staged.rs", b"pub fn staged_init() {}\nline2\n");
+    temp.stage_all();
+    temp.write_file("unborn_untracked.rs", b"pub fn untracked_init() {}\n");
+
+    let unborn = get_module_diff(DiffRequest {
+        repo_path: temp.path_str(),
+        target: DiffTarget::WorkingTree,
+        module_filter: None,
+        file_filter: None,
+        ignore_whitespace: false,
+    })
+    .expect("unborn mixed working tree");
+    let unborn_paths: Vec<(&str, FileChangeStatus)> = unborn
+        .files
+        .iter()
+        .map(|f| (f.path.as_str(), f.status))
+        .collect();
+    assert_eq!(
+        unborn_paths,
+        vec![
+            ("unborn_staged.rs", FileChangeStatus::Added),
+            ("unborn_untracked.rs", FileChangeStatus::Added),
+        ]
+    );
+    assert!(unborn.files.iter().all(|f| f.hidden_lines == 0));
+
+    // Commit baseline files
+    temp.write_file(".gitignore", b"*.log\n");
+    temp.write_file("src/staged_edit.rs", b"line 1\nline 2\nline 3\n");
+    temp.write_file("src/unstaged_edit.rs", b"alpha 1\nalpha 2\nalpha 3\n");
+    temp.write_file("src/both_edit.rs", b"v1\nkeep\n");
+    temp.write_file("src/staged_del.rs", b"bye staged\n");
+    temp.write_file("src/unstaged_del.rs", b"bye unstaged\n");
+    temp.stage_all();
+    temp.commit("baseline");
+
+    // Stage: edit + new file + added-then-edited file + staged-then-re-edited file + staged delete
+    temp.write_file("src/staged_edit.rs", b"line 1\nline 2 staged\nline 3\n");
+    temp.write_file("src/both_edit.rs", b"v2 staged\nkeep\n");
+    temp.write_file("src/staged_new.rs", b"pub fn staged_new() {}\nline 2\n");
+    temp.write_file("src/staged_new_edited.rs", b"pub fn v1() {}\n");
+    temp.remove_file("src/staged_del.rs");
+    temp.remove_from_index("src/staged_del.rs");
+    {
+        let mut index = temp.repo.index().expect("open index");
+        index
+            .add_path(Path::new("src/staged_edit.rs"))
+            .expect("stage staged_edit");
+        index
+            .add_path(Path::new("src/both_edit.rs"))
+            .expect("stage both_edit");
+        index
+            .add_path(Path::new("src/staged_new.rs"))
+            .expect("stage staged_new");
+        index
+            .add_path(Path::new("src/staged_new_edited.rs"))
+            .expect("stage staged_new_edited");
+        index.write().expect("write index");
+    }
+
+    // Unstaged edits, unstaged deletion, nested untracked file, and ignored file
+    temp.write_file(
+        "src/unstaged_edit.rs",
+        b"alpha 1\nalpha 2 unstaged\nalpha 3\nextra line\n",
+    );
+    temp.write_file("src/both_edit.rs", b"v3 unstaged\nkeep\nadded\n");
+    temp.write_file(
+        "src/staged_new_edited.rs",
+        b"pub fn v2_unstaged() {}\nline 2\n",
+    );
+    temp.remove_file("src/unstaged_del.rs");
+    temp.write_file("src/untracked.rs", b"u1\nu2\nu3\n");
+    temp.write_file("nested/new_mod/deep_untracked.rs", b"deep 1\ndeep 2\n");
+    temp.write_file("ignored.log", b"should not appear\n");
+
+    let stream = get_module_diff(DiffRequest {
+        repo_path: temp.path_str(),
+        target: DiffTarget::WorkingTree,
+        module_filter: None,
+        file_filter: None,
+        ignore_whitespace: false,
+    })
+    .expect("mixed working tree diff");
+
+    let actual: Vec<(&str, FileChangeStatus)> = stream
+        .files
+        .iter()
+        .map(|f| (f.path.as_str(), f.status))
+        .collect();
+    assert_eq!(
+        actual,
+        vec![
+            ("nested/new_mod/deep_untracked.rs", FileChangeStatus::Added),
+            ("src/both_edit.rs", FileChangeStatus::Modified),
+            ("src/staged_del.rs", FileChangeStatus::Deleted),
+            ("src/staged_edit.rs", FileChangeStatus::Modified),
+            ("src/staged_new.rs", FileChangeStatus::Added),
+            ("src/staged_new_edited.rs", FileChangeStatus::Added),
+            ("src/unstaged_del.rs", FileChangeStatus::Deleted),
+            ("src/unstaged_edit.rs", FileChangeStatus::Modified),
+            ("src/untracked.rs", FileChangeStatus::Added),
+        ]
+    );
+
+    // Zero hidden lines across every file and continuous row_index
+    for file in &stream.files {
+        assert_eq!(file.hidden_lines, 0, "hidden lines in {}", file.path);
+    }
+    let row_indices: Vec<u32> = stream
+        .files
+        .iter()
+        .flat_map(|f| f.rows.iter().map(|r| r.row_index))
+        .collect();
+    let expected_indices: Vec<u32> = (0..stream.total_rows).collect();
+    assert_eq!(row_indices, expected_indices);
+
+    // Verify staged_edit.rs line numbers and content (full context preserved)
+    let staged_edit = stream
+        .files
+        .iter()
+        .find(|f| f.path == "src/staged_edit.rs")
+        .expect("staged_edit");
+    assert_eq!(staged_edit.old_line_count, 3);
+    assert_eq!(staged_edit.new_line_count, 3);
+    assert_eq!(staged_edit.rows[0].kind, DiffRowKind::Context);
+    assert_eq!(staged_edit.rows[0].left_line_no, Some(1));
+    assert_eq!(staged_edit.rows[0].right_line_no, Some(1));
+    assert_eq!(staged_edit.rows[1].kind, DiffRowKind::Modify);
+    assert_eq!(staged_edit.rows[1].left_line_no, Some(2));
+    assert_eq!(staged_edit.rows[1].right_line_no, Some(2));
+    assert_eq!(staged_edit.rows[1].right_text, "line 2 staged");
+    assert_eq!(staged_edit.rows[2].kind, DiffRowKind::Context);
+    assert_eq!(staged_edit.rows[2].left_line_no, Some(3));
+    assert_eq!(staged_edit.rows[2].right_line_no, Some(3));
+
+    // Verify unstaged_edit.rs line numbers and inserted line
+    let unstaged_edit = stream
+        .files
+        .iter()
+        .find(|f| f.path == "src/unstaged_edit.rs")
+        .expect("unstaged_edit");
+    assert_eq!(unstaged_edit.old_line_count, 3);
+    assert_eq!(unstaged_edit.new_line_count, 4);
+    assert_eq!(unstaged_edit.rows[1].kind, DiffRowKind::Modify);
+    assert_eq!(unstaged_edit.rows[1].right_text, "alpha 2 unstaged");
+    assert_eq!(unstaged_edit.rows[3].kind, DiffRowKind::Insert);
+    assert_eq!(unstaged_edit.rows[3].left_line_no, None);
+    assert_eq!(unstaged_edit.rows[3].right_line_no, Some(4));
+    assert_eq!(unstaged_edit.rows[3].right_text, "extra line");
+
+    // Verify both_edit.rs compares HEAD (v1) against final working tree (v3 unstaged)
+    let both_edit = stream
+        .files
+        .iter()
+        .find(|f| f.path == "src/both_edit.rs")
+        .expect("both_edit");
+    assert_eq!(both_edit.rows[0].kind, DiffRowKind::Modify);
+    assert_eq!(both_edit.rows[0].left_text, "v1");
+    assert_eq!(both_edit.rows[0].right_text, "v3 unstaged");
+    assert_eq!(both_edit.rows[2].kind, DiffRowKind::Insert);
+    assert_eq!(both_edit.rows[2].right_line_no, Some(3));
+    assert_eq!(both_edit.rows[2].right_text, "added");
+
+    // Verify staged_new_edited.rs reflects working tree content with Added status
+    let staged_new_edited = stream
+        .files
+        .iter()
+        .find(|f| f.path == "src/staged_new_edited.rs")
+        .expect("staged_new_edited");
+    assert_eq!(staged_new_edited.new_line_count, 2);
+    assert_eq!(
+        staged_new_edited.rows[0].right_text,
+        "pub fn v2_unstaged() {}"
+    );
+    assert_eq!(staged_new_edited.rows[1].right_line_no, Some(2));
+
+    // Verify untracked files (root/src & nested dir) have Added status & 1-based line numbers
+    let untracked = stream
+        .files
+        .iter()
+        .find(|f| f.path == "src/untracked.rs")
+        .expect("untracked");
+    assert_eq!(untracked.status, FileChangeStatus::Added);
+    assert_eq!(untracked.old_line_count, 0);
+    assert_eq!(untracked.new_line_count, 3);
+    assert_eq!(untracked.additions, 3);
+    assert_eq!(untracked.deletions, 0);
+    for (i, row) in untracked.rows.iter().enumerate() {
+        assert_eq!(row.kind, DiffRowKind::Insert);
+        assert_eq!(row.left_line_no, None);
+        assert_eq!(row.right_line_no, Some((i + 1) as u32));
+    }
+
+    let deep_untracked = stream
+        .files
+        .iter()
+        .find(|f| f.path == "nested/new_mod/deep_untracked.rs")
+        .expect("deep_untracked");
+    assert_eq!(deep_untracked.status, FileChangeStatus::Added);
+    assert_eq!(deep_untracked.module_path, "nested/new_mod");
+    assert_eq!(deep_untracked.rows.len(), 2);
+    assert_eq!(deep_untracked.rows[0].right_line_no, Some(1));
+    assert_eq!(deep_untracked.rows[1].right_line_no, Some(2));
+}

@@ -1,14 +1,24 @@
 import type {
+  CloneRequest_Deserialize,
   CommitDetail,
   CommitNode,
   DiffTarget,
+  GhItemKind,
   GraphSnapshot,
   RangeDetail,
   RefItem,
   RepoSummary,
+  WorkingTreeStatus,
 } from "../../generated/bindings";
 
 export type TreeOrientation = "vertical" | "horizontal";
+
+export interface RecentRepoEntry {
+  path: string;
+  name: string;
+  headBranch?: string | null;
+  lastOpenedAt: string;
+}
 
 export interface GraphScreenProps {
   repo: RepoSummary | null;
@@ -16,8 +26,27 @@ export interface GraphScreenProps {
   sidebarOpen: boolean;
   onToggleSidebar: () => void;
   onOpenDiff: (target?: DiffTarget) => void;
+  onOpenFileDiff?: (target: DiffTarget, filePath: string) => void;
   onBriefMe?: (target?: DiffTarget) => void;
+  onChangeOrientation?: (orientation: TreeOrientation) => void;
+  onOpenRepo?:
+    | ((path: string) => Promise<RepoSummary>)
+    | ((path: string) => Promise<void>)
+    | ((path: string) => void);
+  onCloneRepo?:
+    | ((request: CloneRequest_Deserialize) => Promise<RepoSummary>)
+    | ((request: CloneRequest_Deserialize) => Promise<void>)
+    | ((request: CloneRequest_Deserialize) => void);
+  onPickRepoFolder?: (() => Promise<string | null>) | (() => Promise<void>) | (() => void);
+  onSwitchWorktree?: ((worktreePath: string) => Promise<void>) | ((worktreePath: string) => void);
+  onSelectPrIssue?: ((item: PrIssueItem) => Promise<void>) | ((item: PrIssueItem) => void);
+  onRepoMutated?: ((summary?: RepoSummary) => Promise<void>) | ((summary?: RepoSummary) => void);
+  workingTreeStatus?: WorkingTreeStatus | null;
   prIssuesOverride?: PrIssueItem[];
+  prIssuesLoading?: boolean;
+  prIssuesError?: string | null;
+  ghAvailable?: boolean;
+  recentReposOverride?: RecentRepoEntry[];
   /** テストやストーリー用の任意スナップショット上書き */
   snapshotOverride?: GraphSnapshot;
   /** テスト用の任意コミット詳細上書き */
@@ -32,6 +61,10 @@ export interface PrIssueItem {
   number: number;
   title: string;
   branch?: string;
+  kind?: GhItemKind;
+  baseRef?: string | null;
+  url?: string | null;
+  state?: string;
 }
 
 export interface VerticalEdge {

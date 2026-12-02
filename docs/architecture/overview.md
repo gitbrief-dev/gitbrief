@@ -18,26 +18,32 @@ gitbrief/
     ui/                          # 確定3画面案 PNG と screens.md
     architecture/overview.md     # 本書
     performance/baseline.md      # LGTMP パフォーマンスベースライン & SLO 正本
-  src-tauri/src/
-    observability.rs             # ローカルJSONログ（既定・完全オフライン）+ 任意 OTLP/Pyroscope
-    bin/perf_bench.rs            # 1,000コミット・1万行超ファイル合成ベンチマーク
-    contracts/                   # IPC 公開型定義 (tauri-specta 正本)
-      error.rs                   # AppError
-      repo.rs                    # RepoSummary, GraphSnapshot, CommitDetail, RangeDetail 等
-      diff.rs                    # DiffRequest, FullFileDiff, ModuleDiffStream 等
-      ai.rs                      # AiProviderKind, EffortLevel, Briefing/SendFix/Voice 等
-    features/
-      repo_graph/                # Git リポジトリ読み込み・DAG・レーン計算
-      diff_engine/               # 全行/単語 Diff・モジュール連続ストリーム・ミニマップ
-      ai_providers/              # AiProvider トレイト + agy / claude / codex アダプター
-      briefing/                  # gh Issue/PR 取得・Brief Me・対話・Send Fix
-      voice/                     # VoiceAdapter トレイト + whisper-rs + オンデマンドDL
+  src-tauri/
+    Info.plist                   # macOS マイク利用説明 (NSMicrophoneUsageDescription)
+    icons/                       # アプリアイコン一式 (SVG / PNG / .icns / .ico)
+    src/
+      observability.rs           # ローカルJSONログ（既定・完全オフライン）+ 任意 OTLP/Pyroscope
+      bin/perf_bench.rs          # 1,000コミット・1万行超ファイル合成ベンチマーク
+      contracts/                 # IPC 公開型定義 (tauri-specta 正本)
+        error.rs                 # AppError
+        repo.rs                  # RepoSummary, GraphSnapshot, CloneRequest, WorkingTreeStatus, GitSyncResult 等
+        diff.rs                  # DiffRequest, FullFileDiff, ModuleDiffStream 等
+        ai.rs                    # AiProviderKind, EffortLevel, Briefing/SendFix/Voice 等
+      features/
+        repo_graph/              # Git リポジトリ読み込み・DAG・クローン・作業ツリー/コミット・同期・Stash
+        diff_engine/             # 全行/単語 Diff・モジュール連続ストリーム・ミニマップ
+        ai_providers/            # AiProvider トレイト + agy / claude / codex アダプター
+        briefing/                # gh Issue/PR 取得・PR 差分解決・Brief Me・対話・Send Fix
+        voice/                   # VoiceAdapter トレイト + whisper-rs + オンデマンドDL
+  packaging/
+    apt/                         # APT リポジトリ構築・install.sh・Ubuntu 24.04/26.04 Docker 実機検証
+    debian/                      # .deb 正規化 (t64 依存両対応)・desktop / metainfo
   src/
-    app/                         # テーマトークン・ErrorBoundary・共通レイアウト状態
+    app/                         # テーマトークン・ロゴ SVG・ErrorBoundary・共通レイアウト状態
     generated/bindings.ts        # just gen-types で自動生成 (手編集禁止)
     features/
-      graph/                     # Graph 画面 (縦/横ツリー + 開閉式左サイドバー)
-      diff/                      # Diff 画面 (Split/Unified + 開閉式左サイドバー + ミニマップ)
+      graph/                     # Welcome/Clone ハブ + Graph 画面 (縦/横ツリー・同期・Ref 操作・左サイドバー)
+      diff/                      # Diff 画面 (WorkingTree ステージ/コミット + Split/Unified + 折り返し + ミニマップ)
       briefing/                  # AI セレクタ (Provider/Model/Effort) + Brief Me + インラインカード
       voice/                     # 下端フローティング音声バー + 16kHz WAV エンコーダ
 ```

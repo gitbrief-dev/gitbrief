@@ -1,3 +1,4 @@
+import { MessageSquarePlus } from "lucide-react";
 import { type CSSProperties, type MouseEvent, memo } from "react";
 import type { SplitDiffRow, TokenSpan } from "../../generated/bindings";
 import { getSplitRowCells } from "./diffModel";
@@ -12,6 +13,7 @@ interface TokenizedLineProps {
   text: string;
   tokens: readonly TokenSpan[];
   tone: "neutral" | "delete" | "insert";
+  wrapLines?: boolean;
 }
 
 /**
@@ -21,9 +23,12 @@ export const TokenizedLine = memo(function TokenizedLine({
   text,
   tokens,
   tone,
+  wrapLines = false,
 }: TokenizedLineProps) {
+  const wrapClass = wrapLines ? "whitespace-pre-wrap break-words" : "whitespace-pre";
+
   if (tokens.length === 0) {
-    return <span className="whitespace-pre">{text}</span>;
+    return <span className={wrapClass}>{text}</span>;
   }
 
   const changedClass =
@@ -41,7 +46,7 @@ export const TokenizedLine = memo(function TokenizedLine({
   });
 
   return (
-    <span className="whitespace-pre">
+    <span className={wrapClass}>
       {keyedSpans.map(({ key, span }) =>
         span.changed ? (
           <mark key={key} className={`${changedClass} px-0.5`}>
@@ -59,16 +64,21 @@ interface SplitDiffRowViewProps {
   row: SplitDiffRow;
   isSelected: boolean;
   onSelectLine: (e: MouseEvent, lineNo: number | null) => void;
+  onStartInlineThread?: (lineNo: number) => void;
+  wrapLines?: boolean;
 }
 
 /**
  * Renders one synchronized left/right Split Diff row with line numbers,
- * changed token highlights, and diagonal hatching on empty opposing cells.
+ * changed token highlights, diagonal hatching on empty opposing cells,
+ * and a hover/focus-visible inline review trigger.
  */
 export const SplitDiffRowView = memo(function SplitDiffRowView({
   row,
   isSelected,
   onSelectLine,
+  onStartInlineThread,
+  wrapLines = false,
 }: SplitDiffRowViewProps) {
   const cells = getSplitRowCells(row);
 
@@ -85,85 +95,136 @@ export const SplitDiffRowView = memo(function SplitDiffRowView({
       : "bg-transparent";
 
   const selectionRing = isSelected ? "ring-1 ring-inset ring-[var(--gb-primary)]/70" : "";
+  const heightClass = wrapLines ? "min-h-[22px]" : "h-[22px]";
+  const codeBoxClass = wrapLines
+    ? "min-w-0 flex-1 break-words pr-2"
+    : "min-w-0 flex-1 overflow-x-auto overflow-y-hidden pr-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden";
+
+  const leftAnchorLine = cells.leftLineNo ?? cells.rightLineNo;
+  const rightAnchorLine = cells.rightLineNo ?? cells.leftLineNo;
 
   return (
     <div
-      className={`grid h-[22px] grid-cols-2 font-mono text-[12px] leading-[22px] ${selectionRing}`}
+      className={`grid ${heightClass} grid-cols-2 font-mono text-[12px] leading-[22px] ${selectionRing}`}
       data-row-kind={row.kind}
     >
       {/* Left Pane (Old / Deleted) */}
-      <button
-        type="button"
-        onClick={(e) => onSelectLine(e, cells.leftLineNo ?? cells.rightLineNo)}
+      <div
         style={cells.isLeftHatched ? HATCH_PATTERN_STYLE : undefined}
-        className={`flex min-w-0 items-center border-r border-[var(--gb-border)]/70 text-left hover:bg-white/[0.03] ${leftRowBg} ${
+        className={`group/pane relative flex min-w-0 items-stretch border-r border-[var(--gb-border)]/70 hover:bg-white/[0.03] ${leftRowBg} ${
           isSelected ? "border-l-2 border-l-[var(--gb-primary)]" : ""
         }`}
       >
-        <span
-          className={`w-11 shrink-0 select-none pr-2 text-right text-[11px] tabular-nums ${
-            cells.leftTone === "delete" ? "text-red-300/75" : "text-[var(--gb-muted)]/75"
-          }`}
+        {!cells.isLeftHatched && leftAnchorLine !== null && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onStartInlineThread?.(leftAnchorLine);
+            }}
+            data-testid="inline-thread-trigger"
+            aria-label={`L${leftAnchorLine} でインラインレビューを開始`}
+            title="この行で AI 質問・音声レビューを開始 (+)"
+            className="absolute top-0.5 left-1 z-10 flex h-[18px] w-[18px] items-center justify-center rounded bg-[var(--gb-primary)] text-white opacity-0 shadow-sm transition-opacity hover:brightness-110 focus:opacity-100 focus-visible:opacity-100 group-hover/pane:opacity-100 group-focus-within/pane:opacity-100"
+          >
+            <MessageSquarePlus className="h-3 w-3" />
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={(e) => onSelectLine(e, leftAnchorLine)}
+          className="flex min-w-0 flex-1 items-start text-left outline-none"
         >
-          {cells.leftLineNo ?? ""}
-        </span>
-        <span
-          className={`w-4 shrink-0 select-none text-center text-[11px] ${
-            cells.leftTone === "delete" && !cells.isLeftHatched
-              ? "text-red-400"
-              : "text-transparent"
-          }`}
-        >
-          {cells.leftTone === "delete" && !cells.isLeftHatched ? "-" : " "}
-        </span>
-        <div
-          className={`min-w-0 flex-1 overflow-hidden text-ellipsis pr-2 ${
-            cells.leftTone === "delete" ? "text-red-100/95" : "text-[var(--gb-fg)]/90"
-          }`}
-        >
-          {!cells.isLeftHatched && (
-            <TokenizedLine text={cells.leftText} tokens={cells.leftTokens} tone={cells.leftTone} />
-          )}
-        </div>
-      </button>
+          <span
+            className={`w-11 shrink-0 select-none pr-2 text-right text-[11px] tabular-nums ${
+              cells.leftTone === "delete" ? "text-red-300/75" : "text-[var(--gb-muted)]/75"
+            }`}
+          >
+            {cells.leftLineNo ?? ""}
+          </span>
+          <span
+            className={`w-4 shrink-0 select-none text-center text-[11px] ${
+              cells.leftTone === "delete" && !cells.isLeftHatched
+                ? "text-red-400"
+                : "text-transparent"
+            }`}
+          >
+            {cells.leftTone === "delete" && !cells.isLeftHatched ? "-" : " "}
+          </span>
+          <div
+            className={`${codeBoxClass} ${
+              cells.leftTone === "delete" ? "text-red-100/95" : "text-[var(--gb-fg)]/90"
+            }`}
+          >
+            {!cells.isLeftHatched && (
+              <TokenizedLine
+                text={cells.leftText}
+                tokens={cells.leftTokens}
+                tone={cells.leftTone}
+                wrapLines={wrapLines}
+              />
+            )}
+          </div>
+        </button>
+      </div>
 
       {/* Right Pane (New / Added) */}
-      <button
-        type="button"
-        onClick={(e) => onSelectLine(e, cells.rightLineNo ?? cells.leftLineNo)}
+      <div
         style={cells.isRightHatched ? HATCH_PATTERN_STYLE : undefined}
-        className={`flex min-w-0 items-center text-left hover:bg-white/[0.03] ${rightRowBg}`}
+        className={`group/pane relative flex min-w-0 items-stretch hover:bg-white/[0.03] ${rightRowBg}`}
       >
-        <span
-          className={`w-11 shrink-0 select-none pr-2 text-right text-[11px] tabular-nums ${
-            cells.rightTone === "insert" ? "text-emerald-300/75" : "text-[var(--gb-muted)]/75"
-          }`}
+        {!cells.isRightHatched && rightAnchorLine !== null && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onStartInlineThread?.(rightAnchorLine);
+            }}
+            data-testid="inline-thread-trigger"
+            aria-label={`L${rightAnchorLine} でインラインレビューを開始`}
+            title="この行で AI 質問・音声レビューを開始 (+)"
+            className="absolute top-0.5 left-1 z-10 flex h-[18px] w-[18px] items-center justify-center rounded bg-[var(--gb-primary)] text-white opacity-0 shadow-sm transition-opacity hover:brightness-110 focus:opacity-100 focus-visible:opacity-100 group-hover/pane:opacity-100 group-focus-within/pane:opacity-100"
+          >
+            <MessageSquarePlus className="h-3 w-3" />
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={(e) => onSelectLine(e, rightAnchorLine)}
+          className="flex min-w-0 flex-1 items-start text-left outline-none"
         >
-          {cells.rightLineNo ?? ""}
-        </span>
-        <span
-          className={`w-4 shrink-0 select-none text-center text-[11px] ${
-            cells.rightTone === "insert" && !cells.isRightHatched
-              ? "text-emerald-400"
-              : "text-transparent"
-          }`}
-        >
-          {cells.rightTone === "insert" && !cells.isRightHatched ? "+" : " "}
-        </span>
-        <div
-          className={`min-w-0 flex-1 overflow-hidden text-ellipsis pr-2 ${
-            cells.rightTone === "insert" ? "text-emerald-100/95" : "text-[var(--gb-fg)]/90"
-          }`}
-        >
-          {!cells.isRightHatched && (
-            <TokenizedLine
-              text={cells.rightText}
-              tokens={cells.rightTokens}
-              tone={cells.rightTone}
-            />
-          )}
-        </div>
-      </button>
+          <span
+            className={`w-11 shrink-0 select-none pr-2 text-right text-[11px] tabular-nums ${
+              cells.rightTone === "insert" ? "text-emerald-300/75" : "text-[var(--gb-muted)]/75"
+            }`}
+          >
+            {cells.rightLineNo ?? ""}
+          </span>
+          <span
+            className={`w-4 shrink-0 select-none text-center text-[11px] ${
+              cells.rightTone === "insert" && !cells.isRightHatched
+                ? "text-emerald-400"
+                : "text-transparent"
+            }`}
+          >
+            {cells.rightTone === "insert" && !cells.isRightHatched ? "+" : " "}
+          </span>
+          <div
+            className={`${codeBoxClass} ${
+              cells.rightTone === "insert" ? "text-emerald-100/95" : "text-[var(--gb-fg)]/90"
+            }`}
+          >
+            {!cells.isRightHatched && (
+              <TokenizedLine
+                text={cells.rightText}
+                tokens={cells.rightTokens}
+                tone={cells.rightTone}
+                wrapLines={wrapLines}
+              />
+            )}
+          </div>
+        </button>
+      </div>
     </div>
   );
 });
@@ -177,10 +238,13 @@ interface UnifiedDiffRowViewProps {
   tokens: readonly TokenSpan[];
   isSelected: boolean;
   onSelectLine: (e: MouseEvent, lineNo: number | null) => void;
+  onStartInlineThread?: (lineNo: number) => void;
+  wrapLines?: boolean;
 }
 
 /**
- * Renders a single Unified Diff row with old/new line numbers and +/- marker.
+ * Renders a single Unified Diff row with old/new line numbers, +/- marker,
+ * and a hover/focus-visible inline review trigger.
  */
 export const UnifiedDiffRowView = memo(function UnifiedDiffRowView({
   side,
@@ -191,6 +255,8 @@ export const UnifiedDiffRowView = memo(function UnifiedDiffRowView({
   tokens,
   isSelected,
   onSelectLine,
+  onStartInlineThread,
+  wrapLines = false,
 }: UnifiedDiffRowViewProps) {
   const rowBg =
     side === "delete"
@@ -214,34 +280,58 @@ export const UnifiedDiffRowView = memo(function UnifiedDiffRowView({
         : "text-[var(--gb-fg)]/90";
 
   const targetLine = side === "delete" ? (lineNoOld ?? lineNoNew) : (lineNoNew ?? lineNoOld);
+  const heightClass = wrapLines ? "min-h-[22px]" : "h-[22px]";
+  const codeBoxClass = wrapLines
+    ? "min-w-0 flex-1 break-words pr-3"
+    : "min-w-0 flex-1 overflow-x-auto overflow-y-hidden pr-3 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden";
 
   return (
-    <button
-      type="button"
-      onClick={(e) => onSelectLine(e, targetLine)}
+    <div
       data-unified-side={side}
-      className={`flex h-[22px] w-full min-w-0 items-center text-left font-mono text-[12px] leading-[22px] hover:bg-white/[0.03] ${rowBg} ${
+      className={`group/pane relative flex ${heightClass} w-full min-w-0 items-stretch font-mono text-[12px] leading-[22px] hover:bg-white/[0.03] ${rowBg} ${
         isSelected
           ? "border-l-2 border-l-[var(--gb-primary)] ring-1 ring-inset ring-[var(--gb-primary)]/70"
           : ""
       }`}
     >
-      <span className="w-11 shrink-0 select-none pr-2 text-right text-[11px] text-[var(--gb-muted)]/75 tabular-nums">
-        {lineNoOld ?? ""}
-      </span>
-      <span className="w-11 shrink-0 select-none border-r border-[var(--gb-border)]/60 pr-2 text-right text-[11px] text-[var(--gb-muted)]/75 tabular-nums">
-        {lineNoNew ?? ""}
-      </span>
-      <span className={`w-5 shrink-0 select-none text-center text-[11px] ${markerColor}`}>
-        {marker}
-      </span>
-      <div className={`min-w-0 flex-1 overflow-hidden text-ellipsis pr-3 ${textColor}`}>
-        <TokenizedLine
-          text={text}
-          tokens={tokens}
-          tone={side === "delete" ? "delete" : side === "insert" ? "insert" : "neutral"}
-        />
-      </div>
-    </button>
+      {targetLine !== null && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onStartInlineThread?.(targetLine);
+          }}
+          data-testid="inline-thread-trigger"
+          aria-label={`L${targetLine} でインラインレビューを開始`}
+          title="この行で AI 質問・音声レビューを開始 (+)"
+          className="absolute top-0.5 left-1 z-10 flex h-[18px] w-[18px] items-center justify-center rounded bg-[var(--gb-primary)] text-white opacity-0 shadow-sm transition-opacity hover:brightness-110 focus:opacity-100 focus-visible:opacity-100 group-hover/pane:opacity-100 group-focus-within/pane:opacity-100"
+        >
+          <MessageSquarePlus className="h-3 w-3" />
+        </button>
+      )}
+      <button
+        type="button"
+        onClick={(e) => onSelectLine(e, targetLine)}
+        className="flex min-w-0 flex-1 items-start text-left outline-none"
+      >
+        <span className="w-11 shrink-0 select-none pr-2 text-right text-[11px] text-[var(--gb-muted)]/75 tabular-nums">
+          {lineNoOld ?? ""}
+        </span>
+        <span className="w-11 shrink-0 select-none border-r border-[var(--gb-border)]/60 pr-2 text-right text-[11px] text-[var(--gb-muted)]/75 tabular-nums">
+          {lineNoNew ?? ""}
+        </span>
+        <span className={`w-5 shrink-0 select-none text-center text-[11px] ${markerColor}`}>
+          {marker}
+        </span>
+        <div className={`${codeBoxClass} ${textColor}`}>
+          <TokenizedLine
+            text={text}
+            tokens={tokens}
+            tone={side === "delete" ? "delete" : side === "insert" ? "insert" : "neutral"}
+            wrapLines={wrapLines}
+          />
+        </div>
+      </button>
+    </div>
   );
 });

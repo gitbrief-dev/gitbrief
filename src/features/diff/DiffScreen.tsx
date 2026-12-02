@@ -3,11 +3,15 @@ import {
   AlertCircle,
   ArrowDown,
   ArrowUp,
+  Check,
   ChevronRight,
+  Copy,
   FileCode2,
+  GitCommitHorizontal,
   Loader2,
   RefreshCw,
   UnfoldVertical,
+  WrapText,
 } from "lucide-react";
 import {
   type MouseEvent,
@@ -26,6 +30,7 @@ import {
   type ModuleDiffStream,
   type RepoSummary,
   type SplitDiffRow,
+  type WorkingTreeStatus,
 } from "../../generated/bindings";
 import { DiffMinimap } from "./DiffMinimap";
 import {
@@ -47,6 +52,7 @@ import {
 } from "./diffModel";
 import { type ModuleSelection, ModuleSidebar } from "./ModuleSidebar";
 import { SplitDiffRowView, UnifiedDiffRowView } from "./TokenizedLine";
+import { WorkingTreePanel } from "./WorkingTreePanel";
 
 export type { DiffLayoutMode };
 
@@ -66,6 +72,16 @@ export interface DiffScreenProps {
   onActiveFileChange?: (filePath: string | null) => void;
   renderInlineSlot?: (filePath: string, row: SplitDiffRow) => ReactNode;
   refreshKey?: number;
+  initialWrapLines?: boolean;
+  onStartInlineThread?: (anchor: CodeAnchor) => void;
+  workingTreeStatus?: WorkingTreeStatus | null;
+  onStageFile?: (path: string) => void | Promise<void>;
+  onUnstageFile?: (path: string) => void | Promise<void>;
+  onStageAll?: () => void | Promise<void>;
+  onUnstageAll?: () => void | Promise<void>;
+  onDiscardFile?: (path: string) => void | Promise<void>;
+  onCommit?: (message: string, amend: boolean) => void | Promise<void>;
+  onStashSave?: (message: string | null, includeUntracked: boolean) => void | Promise<void>;
 }
 
 const DEFAULT_TARGET: DiffTarget = { kind: "working_tree" };
@@ -102,6 +118,16 @@ export function DiffScreen({
   onActiveFileChange,
   renderInlineSlot,
   refreshKey = 0,
+  initialWrapLines = false,
+  onStartInlineThread,
+  workingTreeStatus,
+  onStageFile,
+  onUnstageFile,
+  onStageAll,
+  onUnstageAll,
+  onDiscardFile,
+  onCommit,
+  onStashSave,
 }: DiffScreenProps) {
   const effectiveTarget = target ?? DEFAULT_TARGET;
   const targetKey = JSON.stringify(effectiveTarget);
@@ -109,6 +135,8 @@ export function DiffScreen({
   const [selection, setSelection] = useState<ModuleSelection>({ kind: "all" });
   const [ignoreWhitespace, setIgnoreWhitespace] = useState(false);
   const [hunkOnly, setHunkOnly] = useState(false);
+  const [wrapLines, setWrapLines] = useState(initialWrapLines);
+  const [workingTreeOpen, setWorkingTreeOpen] = useState(true);
   const [expandedHunkIds, setExpandedHunkIds] = useState<ReadonlySet<string>>(() => new Set());
   const [internalAnchor, setInternalAnchor] = useState<CodeAnchor | null>(null);
 
@@ -126,6 +154,7 @@ export function DiffScreen({
   const requestSeqRef = useRef(0);
   const lastJumpNonceRef = useRef<number | null>(null);
   const lastAnchorJumpNonceRef = useRef<number | null>(null);
+  const pendingFileJumpRef = useRef<string | null>(null);
   const programmaticJumpBlockRef = useRef<number | null>(null);
   const prevRepoTargetRef = useRef<string>("");
   const onChangeBlockStatusRef = useRef(onChangeBlockStatus);
@@ -420,6 +449,53 @@ export function DiffScreen({
     [activeAnchor, commitAnchor],
   );
 
+  const handleStartInlineThread = useCallback(
+    (filePath: string, lineNo: number) => {
+      const anchor: CodeAnchor = {
+        file_path: filePath,
+        start_line: lineNo,
+        end_line: lineNo,
+      };
+      commitAnchor(anchor);
+      onStartInlineThread?.(anchor);
+    },
+    [commitAnchor, onStartInlineThread],
+  );
+
+  const handleJumpToFile = useCallback(
+    (filePath: string) => {
+      const vIdx = flattened.fileStartVirtualIndex.get(filePath);
+      if (vIdx !== undefined) {
+        programmaticJumpBlockRef.current = null;
+        pendingFileJumpRef.current = null;
+        scrollToVirtualIndex(vIdx);
+        return;
+      }
+      if (selection.kind !== "all") {
+        pendingFileJumpRef.current = filePath;
+        setSelection({ kind: "all" });
+      }
+    },
+    [flattened.fileStartVirtualIndex, scrollToVirtualIndex, selection.kind],
+  );
+
+  useEffect(() => {
+    const pendingPath = pendingFileJumpRef.current;
+    if (!pendingPath) return;
+    const vIdx = flattened.fileStartVirtualIndex.get(pendingPath);
+    if (vIdx !== undefined) {
+      pendingFileJumpRef.current = null;
+      programmaticJumpBlockRef.current = null;
+      scrollToVirtualIndex(vIdx);
+    }
+  }, [flattened.fileStartVirtualIndex, scrollToVirtualIndex]);
+
+  useEffect(() => {
+    void wrapLines;
+    void layoutMode;
+    virtualizer.measure();
+  }, [wrapLines, layoutMode, virtualizer]);
+
   const handleExpandHunk = useCallback((hunkId: string) => {
     setExpandedHunkIds((prev) => {
       const next = new Set(prev);
@@ -456,7 +532,7 @@ export function DiffScreen({
 
       {/* Main Full-Width Diff Pane */}
       <section className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        {/* Compact Diff Control Sub-bar (Change-Block Jump, Whitespace & Hunk Toggles) */}
+        {/* Compact Diff Control Sub-bar (Change-Block Jump, Wrap/Scroll, Whitespace & Hunk Toggles) */}
         <div className="flex h-8 shrink-0 items-center justify-between gap-2 border-b border-[var(--gb-border)] bg-[var(--gb-surface)]/80 px-3 text-[11px]">
           <div className="flex min-w-0 items-center gap-2">
             <span className="rounded bg-[var(--gb-elevated)] px-2 py-0.5 font-mono text-[var(--gb-fg)]">
@@ -493,6 +569,40 @@ export function DiffScreen({
                 ×
               </button>
             )}
+
+            {workingTreeStatus && (
+              <button
+                type="button"
+                onClick={() => setWorkingTreeOpen((prev) => !prev)}
+                aria-pressed={workingTreeOpen}
+                data-testid="working-tree-toggle"
+                className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] transition-colors ${
+                  workingTreeOpen
+                    ? "border-[var(--gb-teal)]/60 bg-[var(--gb-teal)]/15 text-[var(--gb-teal)]"
+                    : "border-[var(--gb-border)] bg-[var(--gb-elevated)] text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
+                }`}
+                title="変更ファイル・ステージング＆コミットパネルを表示/非表示"
+              >
+                <GitCommitHorizontal className="h-3 w-3" />
+                <span>Changes ({workingTreeStatus.files.length})</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setWrapLines((prev) => !prev)}
+              aria-pressed={wrapLines}
+              data-testid="diff-wrap-toggle"
+              className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] transition-colors ${
+                wrapLines
+                  ? "border-[var(--gb-primary)]/60 bg-[var(--gb-primary)]/20 text-[var(--gb-fg)]"
+                  : "border-[var(--gb-border)] bg-[var(--gb-elevated)] text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
+              }`}
+              title="行折り返し (Wrap) と横スクロール (Scroll) を切り替え"
+            >
+              <WrapText className="h-3 w-3" />
+              <span>{wrapLines ? "Wrap" : "Scroll"}</span>
+            </button>
 
             <button
               type="button"
@@ -567,6 +677,23 @@ export function DiffScreen({
             )}
           </div>
         </div>
+
+        {/* Optional Working Tree Staging & Commit Panel */}
+        {workingTreeStatus && workingTreeOpen && (
+          <WorkingTreePanel
+            status={workingTreeStatus}
+            activeFilePath={activeFilePath}
+            onToggleCollapse={() => setWorkingTreeOpen(false)}
+            onJumpToFile={handleJumpToFile}
+            onStageFile={onStageFile}
+            onUnstageFile={onUnstageFile}
+            onStageAll={onStageAll}
+            onUnstageAll={onUnstageAll}
+            onDiscardFile={onDiscardFile}
+            onCommit={onCommit}
+            onStashSave={onStashSave}
+          />
+        )}
 
         {/* Content Body */}
         {!repo ? (
@@ -651,7 +778,7 @@ export function DiffScreen({
                       <div
                         key={item.id}
                         data-index={virtualItem.index}
-                        ref={renderInlineSlot ? virtualizer.measureElement : undefined}
+                        ref={renderInlineSlot || wrapLines ? virtualizer.measureElement : undefined}
                         style={{
                           position: "absolute",
                           top: 0,
@@ -664,7 +791,9 @@ export function DiffScreen({
                           item={item}
                           targetLabel={targetLabel}
                           activeAnchor={activeAnchor}
+                          wrapLines={wrapLines}
                           onSelectLine={handleSelectLine}
+                          onStartInlineThread={handleStartInlineThread}
                           onExpandHunk={handleExpandHunk}
                           renderInlineSlot={renderInlineSlot}
                         />
@@ -695,8 +824,46 @@ interface FileStreamHeaderProps {
   sticky?: boolean;
 }
 
-function FileStreamHeader({ file, targetLabel, sticky = false }: FileStreamHeaderProps) {
+export function FileStreamHeader({ file, targetLabel, sticky = false }: FileStreamHeaderProps) {
   const meta = getFileStatusMeta(file.status);
+  const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const prevPathRef = useRef(file.path);
+
+  useEffect(() => {
+    if (prevPathRef.current !== file.path) {
+      prevPathRef.current = file.path;
+      setCopied(false);
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    }
+  }, [file.path]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopyPath = useCallback(async () => {
+    try {
+      await navigator.clipboard?.writeText(file.path);
+    } catch {
+      // Clipboard API may be unavailable in test environments.
+    }
+    setCopied(true);
+    if (copyTimerRef.current) {
+      clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = setTimeout(() => {
+      setCopied(false);
+    }, 1800);
+  }, [file.path]);
+
   return (
     <div
       style={{ height: `${FILE_HEADER_HEIGHT}px` }}
@@ -713,6 +880,31 @@ function FileStreamHeader({ file, targetLabel, sticky = false }: FileStreamHeade
         <span className="truncate font-mono font-medium text-[var(--gb-fg)]">
           {file.old_path ? `${file.old_path} → ${file.path}` : file.path}
         </span>
+        <button
+          type="button"
+          onClick={() => void handleCopyPath()}
+          data-testid="copy-path-btn"
+          data-copied={copied ? "true" : "false"}
+          aria-label={copied ? `${file.path} をコピー済み` : `${file.path} のパスをコピー`}
+          title="ファイルパスをコピー"
+          className={`inline-flex shrink-0 items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] transition-colors ${
+            copied
+              ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-300"
+              : "border-[var(--gb-border)] bg-[var(--gb-elevated)] text-[var(--gb-muted)] hover:border-[var(--gb-primary)]/60 hover:text-[var(--gb-fg)]"
+          }`}
+        >
+          {copied ? (
+            <>
+              <Check className="h-2.5 w-2.5 text-emerald-400" />
+              <span>Copied</span>
+            </>
+          ) : (
+            <>
+              <Copy className="h-2.5 w-2.5" />
+              <span>Copy Path</span>
+            </>
+          )}
+        </button>
         <span className="shrink-0 rounded-full border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2 py-0.5 font-mono text-[10px] text-[var(--gb-muted)]">
           {targetLabel}
         </span>
@@ -735,7 +927,9 @@ interface VirtualizedDiffRowProps {
   item: ReturnType<typeof flattenDiffStream>["items"][number];
   targetLabel: string;
   activeAnchor: CodeAnchor | null | undefined;
+  wrapLines: boolean;
   onSelectLine: (filePath: string, e: MouseEvent, lineNo: number | null) => void;
+  onStartInlineThread: (filePath: string, lineNo: number) => void;
   onExpandHunk: (hunkId: string) => void;
   renderInlineSlot?: (filePath: string, row: SplitDiffRow) => ReactNode;
 }
@@ -744,7 +938,9 @@ function VirtualizedDiffRow({
   item,
   targetLabel,
   activeAnchor,
+  wrapLines,
   onSelectLine,
+  onStartInlineThread,
   onExpandHunk,
   renderInlineSlot,
 }: VirtualizedDiffRowProps) {
@@ -762,7 +958,9 @@ function VirtualizedDiffRow({
           <SplitDiffRowView
             row={item.row}
             isSelected={isSelected}
+            wrapLines={wrapLines}
             onSelectLine={(e, clickedLine) => onSelectLine(item.file.path, e, clickedLine)}
+            onStartInlineThread={(targetLine) => onStartInlineThread(item.file.path, targetLine)}
           />
           {slot}
         </div>
@@ -786,7 +984,9 @@ function VirtualizedDiffRow({
             text={item.text}
             tokens={item.tokens}
             isSelected={isSelected}
+            wrapLines={wrapLines}
             onSelectLine={(e, clickedLine) => onSelectLine(item.file.path, e, clickedLine)}
+            onStartInlineThread={(targetLine) => onStartInlineThread(item.file.path, targetLine)}
           />
           {slot}
         </div>

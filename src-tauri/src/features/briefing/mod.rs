@@ -4,9 +4,10 @@ mod prompt;
 #[cfg(test)]
 mod tests;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
-use git2::Repository;
+use git2::{Oid, Repository};
 
 use crate::contracts::{
     AppError, BriefingRequest, DiffRequest, DiffTarget, GhContextItem, ModuleDiffStream,
@@ -15,12 +16,32 @@ use crate::contracts::{
 use crate::features::ai_providers::{create_provider, AiProvider, ProviderPromptRequest};
 use crate::features::diff_engine::get_module_diff;
 
-use self::gh::{fetch_issue_detail, fetch_pr_and_issues, fetch_pr_detail};
+use self::gh::{
+    fetch_issue_detail, fetch_pr_and_issues, fetch_pr_detail, fetch_pr_view, GhCliFailure, GhPrView,
+};
 use self::prompt::{
     briefing_json_schema, build_briefing_prompts, build_review_question_prompts,
     build_send_fix_prompts, build_send_fix_result, default_source_label,
     parse_review_briefing_response, parse_voice_review_reply, voice_review_json_schema,
 };
+
+/// Phase 3: resolve a PR number to a concrete `DiffTarget` via local refs or `gh` CLI.
+#[tauri::command]
+#[specta::specta]
+#[tracing::instrument(skip_all, fields(pr_number = pr_number))]
+pub fn resolve_pr_diff_target(repo_path: String, pr_number: u32) -> Result<DiffTarget, AppError> {
+    if pr_number == 0 {
+        return Err(AppError::InvalidRevision(
+            "PR番号には1以上の整数を指定してください。".to_string(),
+        ));
+    }
+
+    let repo = Repository::discover(Path::new(&repo_path))
+        .map_err(|err| AppError::RepoNotFound(format!("{repo_path}: {err}")))?;
+    let repo_root = repo_git_path(&repo);
+    let gh_result = fetch_pr_view(&repo_root, pr_number);
+    resolve_pr_diff_target_with_gh(&repo, &repo_root, pr_number, gh_result)
+}
 
 /// Phase 2 (Worker F): fetch open PRs and Issues from `gh` CLI for the given repository.
 #[tauri::command]
@@ -227,10 +248,427 @@ pub(crate) fn send_fix_to_agent_with_provider(
     Ok(result)
 }
 
-fn resolve_repo_root(repo_path: &str) -> Result<std::path::PathBuf, AppError> {
+#[tracing::instrument(
+    skip_all,
+    fields(
+        pr_number = pr_number,
+        resolution_source = tracing::field::Empty,
+        used_merge_base = tracing::field::Empty
+    )
+)]
+pub(crate) fn resolve_pr_diff_target_with_gh(
+    repo: &Repository,
+    repo_root: &Path,
+    pr_number: u32,
+    gh_result: Result<GhPrView, GhCliFailure>,
+) -> Result<DiffTarget, AppError> {
+    if pr_number == 0 {
+        return Err(AppError::InvalidRevision(
+            "PR番号には1以上の整数を指定してください。".to_string(),
+        ));
+    }
+
+    let remote_name = select_remote_name(repo);
+    let span = tracing::Span::current();
+
+    match gh_result {
+        Ok(view) => {
+            let (base_oid, head_oid, used_mb) =
+                resolve_pr_from_view(repo, repo_root, pr_number, remote_name.as_deref(), &view)?;
+            span.record("resolution_source", "gh_pr_view");
+            span.record("used_merge_base", used_mb);
+            Ok(DiffTarget::Range {
+                base_oid: base_oid.to_string(),
+                head_oid: head_oid.to_string(),
+            })
+        }
+        Err(gh_failure) => {
+            if let Some((base_oid, head_oid, used_mb)) = resolve_pr_from_local_or_fetch(
+                repo,
+                repo_root,
+                pr_number,
+                remote_name.as_deref(),
+                &gh_failure,
+            ) {
+                span.record("resolution_source", "local_ref_fallback");
+                span.record("used_merge_base", used_mb);
+                return Ok(DiffTarget::Range {
+                    base_oid: base_oid.to_string(),
+                    head_oid: head_oid.to_string(),
+                });
+            }
+
+            Err(format_gh_pr_resolution_error(pr_number, &gh_failure))
+        }
+    }
+}
+
+#[tracing::instrument(skip_all, fields(pr_number = pr_number, has_remote = remote_name.is_some()))]
+fn resolve_pr_from_view(
+    repo: &Repository,
+    repo_root: &Path,
+    pr_number: u32,
+    remote_name: Option<&str>,
+    view: &GhPrView,
+) -> Result<(Oid, Oid, bool), AppError> {
+    let head_oid = resolve_pr_head_oid(repo, repo_root, pr_number, remote_name, view);
+    let base_oid = resolve_pr_base_oid(repo, repo_root, remote_name, view);
+
+    match (base_oid, head_oid) {
+        (Some(base), Some(head)) => {
+            let (final_base, used_mb) = resolve_merge_base_or_fallback(repo, base, head);
+            Ok((final_base, head, used_mb))
+        }
+        _ => {
+            let base_hint = view.base_ref_name.as_deref().unwrap_or("不明");
+            let head_hint = view.head_ref_name.as_deref().unwrap_or("不明");
+            let remote_hint = remote_name.unwrap_or("origin");
+            Err(AppError::GitError(format!(
+                "PR #{pr_number} のベース（{base_hint}）またはヘッド（{head_hint}）コミットをローカル Git オブジェクトへ解決できませんでした。リモート \"{remote_hint}\" から fetch できる状態か確認してください。"
+            )))
+        }
+    }
+}
+
+#[tracing::instrument(skip_all, fields(pr_number = pr_number, resolved = tracing::field::Empty))]
+fn resolve_pr_from_local_or_fetch(
+    repo: &Repository,
+    repo_root: &Path,
+    pr_number: u32,
+    remote_name: Option<&str>,
+    gh_failure: &GhCliFailure,
+) -> Option<(Oid, Oid, bool)> {
+    let mut head_oid = resolve_local_pr_head_oid(repo, remote_name, pr_number);
+    if head_oid.is_none() && *gh_failure != GhCliFailure::NoRemote {
+        if let Some(remote) = remote_name {
+            if fetch_pr_head_ref(repo_root, remote, pr_number) {
+                head_oid = resolve_local_pr_head_oid(repo, Some(remote), pr_number);
+            }
+        }
+    }
+
+    let head = match head_oid {
+        Some(oid) => oid,
+        None => {
+            tracing::Span::current().record("resolved", false);
+            return None;
+        }
+    };
+
+    let base = match resolve_fallback_base_oid(repo, repo_root, remote_name, head) {
+        Some(oid) => oid,
+        None => {
+            tracing::Span::current().record("resolved", false);
+            return None;
+        }
+    };
+
+    let (final_base, used_mb) = resolve_merge_base_or_fallback(repo, base, head);
+    tracing::Span::current().record("resolved", true);
+    Some((final_base, head, used_mb))
+}
+
+fn resolve_pr_head_oid(
+    repo: &Repository,
+    repo_root: &Path,
+    pr_number: u32,
+    remote_name: Option<&str>,
+    view: &GhPrView,
+) -> Option<Oid> {
+    if let Some(oid_str) = view.head_ref_oid.as_deref() {
+        if let Some(oid) = resolve_commit_oid(repo, oid_str) {
+            return Some(oid);
+        }
+    }
+
+    if let Some(remote) = remote_name {
+        let _ = fetch_pr_head_ref(repo_root, remote, pr_number);
+        if let Some(oid_str) = view.head_ref_oid.as_deref() {
+            if let Some(oid) = resolve_commit_oid(repo, oid_str) {
+                return Some(oid);
+            }
+        }
+        if let Some(oid) = resolve_local_pr_head_oid(repo, Some(remote), pr_number) {
+            return Some(oid);
+        }
+
+        if let Some(head_ref) = view.head_ref_name.as_deref() {
+            if fetch_branch_ref(repo_root, remote, head_ref) {
+                if let Some(oid_str) = view.head_ref_oid.as_deref() {
+                    if let Some(oid) = resolve_commit_oid(repo, oid_str) {
+                        return Some(oid);
+                    }
+                }
+                let remote_ref = format!("refs/remotes/{remote}/{head_ref}");
+                if let Some(oid) = resolve_commit_oid(repo, &remote_ref) {
+                    return Some(oid);
+                }
+            }
+        }
+
+        if let Some(oid_str) = view.head_ref_oid.as_deref() {
+            if is_safe_git_ref_name(oid_str) && run_git_fetch(repo_root, remote, oid_str) {
+                if let Some(oid) = resolve_commit_oid(repo, oid_str) {
+                    return Some(oid);
+                }
+            }
+        }
+    }
+
+    if let Some(oid) = resolve_local_pr_head_oid(repo, remote_name, pr_number) {
+        return Some(oid);
+    }
+
+    if let Some(head_ref) = view.head_ref_name.as_deref() {
+        if let Some(remote) = remote_name {
+            let remote_ref = format!("refs/remotes/{remote}/{head_ref}");
+            if let Some(oid) = resolve_commit_oid(repo, &remote_ref) {
+                return Some(oid);
+            }
+        }
+        let local_ref = format!("refs/heads/{head_ref}");
+        if let Some(oid) = resolve_commit_oid(repo, &local_ref) {
+            return Some(oid);
+        }
+    }
+
+    None
+}
+
+fn resolve_pr_base_oid(
+    repo: &Repository,
+    repo_root: &Path,
+    remote_name: Option<&str>,
+    view: &GhPrView,
+) -> Option<Oid> {
+    if let Some(oid_str) = view.base_ref_oid.as_deref() {
+        if let Some(oid) = resolve_commit_oid(repo, oid_str) {
+            return Some(oid);
+        }
+    }
+
+    if let Some(base_ref) = view.base_ref_name.as_deref() {
+        if let Some(remote) = remote_name {
+            let remote_ref = format!("refs/remotes/{remote}/{base_ref}");
+            if view.base_ref_oid.is_none() {
+                if let Some(oid) = resolve_commit_oid(repo, &remote_ref) {
+                    return Some(oid);
+                }
+            }
+
+            if fetch_branch_ref(repo_root, remote, base_ref) {
+                if let Some(oid_str) = view.base_ref_oid.as_deref() {
+                    if let Some(oid) = resolve_commit_oid(repo, oid_str) {
+                        return Some(oid);
+                    }
+                }
+                if let Some(oid) = resolve_commit_oid(repo, &remote_ref) {
+                    return Some(oid);
+                }
+            }
+
+            if let Some(oid) = resolve_commit_oid(repo, &remote_ref) {
+                return Some(oid);
+            }
+        }
+
+        let origin_ref = format!("refs/remotes/origin/{base_ref}");
+        if let Some(oid) = resolve_commit_oid(repo, &origin_ref) {
+            return Some(oid);
+        }
+        let local_ref = format!("refs/heads/{base_ref}");
+        if let Some(oid) = resolve_commit_oid(repo, &local_ref) {
+            return Some(oid);
+        }
+    }
+
+    resolve_default_base_candidates(repo, remote_name, None)
+}
+
+fn resolve_local_pr_head_oid(
+    repo: &Repository,
+    remote_name: Option<&str>,
+    pr_number: u32,
+) -> Option<Oid> {
+    if let Some(remote) = remote_name {
+        let remote_pr = format!("refs/remotes/{remote}/pr/{pr_number}");
+        if let Some(oid) = resolve_commit_oid(repo, &remote_pr) {
+            return Some(oid);
+        }
+    }
+    let origin_pr = format!("refs/remotes/origin/pr/{pr_number}");
+    if let Some(oid) = resolve_commit_oid(repo, &origin_pr) {
+        return Some(oid);
+    }
+    let direct_pr = format!("refs/pull/{pr_number}/head");
+    resolve_commit_oid(repo, &direct_pr)
+}
+
+fn resolve_fallback_base_oid(
+    repo: &Repository,
+    repo_root: &Path,
+    remote_name: Option<&str>,
+    head_oid: Oid,
+) -> Option<Oid> {
+    if let Some(oid) = resolve_default_base_candidates(repo, remote_name, Some(head_oid)) {
+        return Some(oid);
+    }
+
+    if let Some(remote) = remote_name {
+        for branch in ["main", "master"] {
+            if fetch_branch_ref(repo_root, remote, branch) {
+                let remote_ref = format!("refs/remotes/{remote}/{branch}");
+                if let Some(oid) = resolve_commit_oid(repo, &remote_ref) {
+                    return Some(oid);
+                }
+            }
+        }
+    }
+
+    resolve_commit_oid(repo, "HEAD").filter(|oid| *oid != head_oid)
+}
+
+fn resolve_default_base_candidates(
+    repo: &Repository,
+    remote_name: Option<&str>,
+    exclude_oid: Option<Oid>,
+) -> Option<Oid> {
+    let mut candidates = Vec::new();
+    if let Some(remote) = remote_name {
+        candidates.push(format!("refs/remotes/{remote}/HEAD"));
+        candidates.push(format!("refs/remotes/{remote}/main"));
+        candidates.push(format!("refs/remotes/{remote}/master"));
+    }
+    candidates.push("refs/remotes/origin/HEAD".to_string());
+    candidates.push("refs/remotes/origin/main".to_string());
+    candidates.push("refs/remotes/origin/master".to_string());
+    candidates.push("refs/heads/main".to_string());
+    candidates.push("refs/heads/master".to_string());
+
+    for candidate in candidates {
+        if let Some(oid) = resolve_commit_oid(repo, &candidate) {
+            if exclude_oid.is_none_or(|excluded| excluded != oid) {
+                return Some(oid);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_merge_base_or_fallback(repo: &Repository, base: Oid, head: Oid) -> (Oid, bool) {
+    match repo.merge_base(base, head) {
+        Ok(mb) => (mb, true),
+        Err(_) => (base, false),
+    }
+}
+
+fn fetch_pr_head_ref(repo_root: &Path, remote: &str, pr_number: u32) -> bool {
+    let refspec = format!("+refs/pull/{pr_number}/head:refs/remotes/{remote}/pr/{pr_number}");
+    run_git_fetch(repo_root, remote, &refspec)
+}
+
+fn fetch_branch_ref(repo_root: &Path, remote: &str, branch: &str) -> bool {
+    if !is_safe_git_ref_name(branch) {
+        return false;
+    }
+    let refspec = format!("+refs/heads/{branch}:refs/remotes/{remote}/{branch}");
+    run_git_fetch(repo_root, remote, &refspec)
+}
+
+#[tracing::instrument(skip_all, fields(remote = remote, success = tracing::field::Empty))]
+fn run_git_fetch(repo_root: &Path, remote: &str, refspec: &str) -> bool {
+    let span = tracing::Span::current();
+    if !is_safe_git_ref_name(remote)
+        || refspec.trim().is_empty()
+        || refspec.starts_with('-')
+        || refspec.contains("..")
+        || refspec.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        span.record("success", false);
+        return false;
+    }
+
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["fetch", "--no-tags", "--", remote, refspec])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output();
+
+    let ok = match output {
+        Ok(out) => out.status.success(),
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to spawn git fetch");
+            false
+        }
+    };
+    span.record("success", ok);
+    ok
+}
+
+fn select_remote_name(repo: &Repository) -> Option<String> {
+    if repo.find_remote("origin").is_ok() {
+        return Some("origin".to_string());
+    }
+    if repo.find_remote("upstream").is_ok() {
+        return Some("upstream".to_string());
+    }
+    let remotes = repo.remotes().ok()?;
+    (0..remotes.len())
+        .find_map(|i| remotes.get(i).ok().flatten())
+        .map(str::to_string)
+}
+
+fn resolve_commit_oid(repo: &Repository, rev: &str) -> Option<Oid> {
+    let trimmed = rev.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    repo.revparse_single(trimmed)
+        .ok()
+        .and_then(|obj| obj.peel_to_commit().ok())
+        .map(|commit| commit.id())
+}
+
+fn is_safe_git_ref_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && !name.contains("..")
+        && !name.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+fn format_gh_pr_resolution_error(pr_number: u32, failure: &GhCliFailure) -> AppError {
+    let msg = match failure {
+        GhCliFailure::NotFound => format!(
+            "PR #{pr_number} の差分ターゲットを取得できませんでした。GitHub CLI (`gh`) が見つからず、ローカルの `refs/remotes/origin/pr/{pr_number}` も存在しません。`gh` をインストールして `gh auth login` で認証してください。"
+        ),
+        GhCliFailure::NotAuthenticated => format!(
+            "PR #{pr_number} の差分ターゲットを取得できませんでした（GitHub CLI が未認証です）。`gh auth login` でログインしてから再度お試しください。"
+        ),
+        GhCliFailure::NoRemote => format!(
+            "PR #{pr_number} の差分ターゲットを取得できませんでした（GitHub リモートが見つかりません）。`origin` リモートの設定を確認してください。"
+        ),
+        GhCliFailure::PrNotFound => format!(
+            "PR #{pr_number} が GitHub 上およびローカル参照に見つかりませんでした。PR番号を確認してください。"
+        ),
+        GhCliFailure::CommandFailed { reason, .. } => format!(
+            "PR #{pr_number} の差分ターゲットを取得できませんでした: {reason}"
+        ),
+        GhCliFailure::InvalidOutput(detail) => format!(
+            "PR #{pr_number} の GitHub CLI 応答を解析できませんでした: {detail}"
+        ),
+    };
+    AppError::GitError(msg)
+}
+
+fn repo_git_path(repo: &Repository) -> PathBuf {
+    repo.workdir().unwrap_or_else(|| repo.path()).to_path_buf()
+}
+
+fn resolve_repo_root(repo_path: &str) -> Result<PathBuf, AppError> {
     let repo = Repository::discover(Path::new(repo_path))
         .map_err(|err| AppError::RepoNotFound(format!("{repo_path}: {err}")))?;
-    Ok(repo.workdir().unwrap_or_else(|| repo.path()).to_path_buf())
+    Ok(repo_git_path(&repo))
 }
 
 fn load_target_diff(

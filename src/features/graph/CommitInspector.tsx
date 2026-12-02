@@ -1,11 +1,17 @@
 import {
+  Check,
   ChevronLeft,
   ChevronRight,
+  Copy,
+  CornerDownRight,
   Folder,
+  GitBranchPlus,
   GitCompareArrows,
   Loader2,
   Sparkles,
+  Tag,
 } from "lucide-react";
+import { type FormEvent, useEffect, useState } from "react";
 import type {
   ChangedModuleSummary,
   CommitDetail,
@@ -17,7 +23,7 @@ import type {
 import { formatRelativeTime } from "./graphLayout";
 import type { CompareRangeTarget } from "./types";
 
-interface CommitInspectorProps {
+export interface CommitInspectorProps {
   open: boolean;
   onToggleOpen: () => void;
   selectedCommit: CommitNode | null;
@@ -31,7 +37,20 @@ interface CommitInspectorProps {
   rangeError: string | null;
   onToggleCompare: () => void;
   onOpenDiff: (target?: DiffTarget) => void;
+  onOpenFileDiff?: (target: DiffTarget, filePath: string) => void;
   onBriefMe?: (target?: DiffTarget) => void;
+  onCheckoutCommit?: ((oid: string) => Promise<void>) | ((oid: string) => void);
+  onCreateBranchFromCommit?:
+    | ((branchName: string, targetOid: string, checkout: boolean) => Promise<boolean>)
+    | ((branchName: string, targetOid: string, checkout: boolean) => Promise<void>)
+    | ((branchName: string, targetOid: string, checkout: boolean) => boolean)
+    | ((branchName: string, targetOid: string, checkout: boolean) => void);
+  onCreateTagFromCommit?:
+    | ((tagName: string, targetOid: string, message: string | null) => Promise<boolean>)
+    | ((tagName: string, targetOid: string, message: string | null) => Promise<void>)
+    | ((tagName: string, targetOid: string, message: string | null) => boolean)
+    | ((tagName: string, targetOid: string, message: string | null) => void);
+  mutationBusy?: boolean;
 }
 
 const STATUS_BADGE: Record<FileChangeStatus, { letter: string; className: string }> = {
@@ -41,7 +60,10 @@ const STATUS_BADGE: Record<FileChangeStatus, { letter: string; className: string
   renamed: { letter: "R", className: "text-[var(--gb-primary)]" },
 };
 
-function renderModuleTree(modules: ChangedModuleSummary[]) {
+function renderModuleTree(
+  modules: ChangedModuleSummary[],
+  onSelectFile?: (filePath: string) => void,
+) {
   if (modules.length === 0) {
     return (
       <div className="rounded border border-[var(--gb-border)]/60 bg-[var(--gb-bg)]/50 px-3 py-2 text-xs text-[var(--gb-muted)]">
@@ -54,7 +76,12 @@ function renderModuleTree(modules: ChangedModuleSummary[]) {
     <div className="space-y-3">
       {modules.map((mod) => (
         <div key={mod.module_path} className="space-y-1">
-          <div className="flex items-center justify-between gap-2 text-xs font-medium text-[var(--gb-fg)]">
+          <button
+            type="button"
+            onClick={() => onSelectFile?.(mod.module_path)}
+            className="flex w-full items-center justify-between gap-2 rounded px-1 py-0.5 text-left text-xs font-medium text-[var(--gb-fg)] transition-colors hover:bg-[var(--gb-elevated)]/60"
+            title={`${mod.module_path} の Diff を開く`}
+          >
             <span className="flex min-w-0 items-center gap-1.5">
               <Folder className="h-3.5 w-3.5 shrink-0 text-[var(--gb-muted)]" />
               <span className="truncate font-mono text-[11.5px]">
@@ -64,16 +91,18 @@ function renderModuleTree(modules: ChangedModuleSummary[]) {
             <span className="shrink-0 font-mono text-[11px] text-[var(--gb-muted)]">
               {mod.files.length}
             </span>
-          </div>
+          </button>
 
           <div className="space-y-0.5 pl-4">
             {mod.files.map((file) => {
               const badge = STATUS_BADGE[file.status];
               return (
-                <div
+                <button
                   key={file.path}
-                  className="flex items-center justify-between gap-2 rounded px-1.5 py-0.5 text-xs hover:bg-[var(--gb-elevated)]/60"
-                  title={file.path}
+                  type="button"
+                  onClick={() => onSelectFile?.(file.path)}
+                  className="flex w-full items-center justify-between gap-2 rounded px-1.5 py-0.5 text-left text-xs transition-colors hover:bg-[var(--gb-elevated)]/80"
+                  title={`${file.path} の Diff を開く`}
                 >
                   <span className="flex min-w-0 items-center gap-1.5">
                     <span
@@ -96,7 +125,7 @@ function renderModuleTree(modules: ChangedModuleSummary[]) {
                       <span className="text-[var(--gb-error)]">-{file.deletions}</span>
                     </span>
                   )}
-                </div>
+                </button>
               );
             })}
           </div>
@@ -120,8 +149,26 @@ export function CommitInspector({
   rangeError,
   onToggleCompare,
   onOpenDiff,
+  onOpenFileDiff,
   onBriefMe,
+  onCheckoutCommit,
+  onCreateBranchFromCommit,
+  onCreateTagFromCommit,
+  mutationBusy = false,
 }: CommitInspectorProps) {
+  const [copiedSha, setCopiedSha] = useState(false);
+  const [activeActionForm, setActiveActionForm] = useState<"branch" | "tag" | null>(null);
+  const [branchName, setBranchName] = useState("");
+  const [checkoutNewBranch, setCheckoutNewBranch] = useState(true);
+  const [tagName, setTagName] = useState("");
+  const [tagMessage, setTagMessage] = useState("");
+
+  useEffect(() => {
+    void selectedCommit?.oid;
+    setCopiedSha(false);
+    setActiveActionForm(null);
+  }, [selectedCommit?.oid]);
+
   if (!open) {
     return (
       <div className="flex w-9 shrink-0 flex-col items-center border-l border-[var(--gb-border)] bg-[var(--gb-surface)] py-2">
@@ -166,8 +213,56 @@ export function CommitInspector({
     onOpenDiff(resolveActiveTarget());
   };
 
+  const handleSelectModuleFile = (filePath: string) => {
+    const target = resolveActiveTarget();
+    if (target && onOpenFileDiff) {
+      onOpenFileDiff(target, filePath);
+      return;
+    }
+    onOpenDiff(target);
+  };
+
   const handleBriefMeClick = () => {
     onBriefMe?.(resolveActiveTarget());
+  };
+
+  const handleCopySha = async () => {
+    if (!selectedCommit) return;
+    try {
+      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(selectedCommit.oid);
+      }
+      setCopiedSha(true);
+      setTimeout(() => setCopiedSha(false), 2000);
+    } catch {
+      setCopiedSha(true);
+      setTimeout(() => setCopiedSha(false), 2000);
+    }
+  };
+
+  const handleBranchSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!selectedCommit || !onCreateBranchFromCommit) return;
+    const trimmed = branchName.trim();
+    if (!trimmed) return;
+    const ok = await onCreateBranchFromCommit(trimmed, selectedCommit.oid, checkoutNewBranch);
+    if (ok !== false) {
+      setBranchName("");
+      setActiveActionForm(null);
+    }
+  };
+
+  const handleTagSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!selectedCommit || !onCreateTagFromCommit) return;
+    const trimmed = tagName.trim();
+    if (!trimmed) return;
+    const ok = await onCreateTagFromCommit(trimmed, selectedCommit.oid, tagMessage.trim() || null);
+    if (ok !== false) {
+      setTagName("");
+      setTagMessage("");
+      setActiveActionForm(null);
+    }
   };
 
   return (
@@ -179,14 +274,37 @@ export function CommitInspector({
         <span className="font-mono text-[11px] font-semibold tracking-wider text-[var(--gb-muted)]">
           COMMIT {selectedCommit ? selectedCommit.short_oid : "—"}
         </span>
-        <button
-          type="button"
-          onClick={onToggleOpen}
-          className="rounded p-1 text-[var(--gb-muted)] hover:bg-[var(--gb-elevated)] hover:text-[var(--gb-fg)]"
-          aria-label="コミットインスペクタを閉じる"
-        >
-          <ChevronRight className="h-3.5 w-3.5" />
-        </button>
+        <div className="flex items-center gap-1">
+          {selectedCommit && (
+            <button
+              type="button"
+              onClick={() => void handleCopySha()}
+              title={`SHA をコピー (${selectedCommit.oid})`}
+              aria-label="Copy SHA"
+              className="flex items-center gap-1 rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--gb-fg)] hover:border-[var(--gb-primary)]"
+            >
+              {copiedSha ? (
+                <>
+                  <Check className="h-2.5 w-2.5 text-[var(--gb-success)]" />
+                  <span className="text-[var(--gb-success)]">コピー済み</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="h-2.5 w-2.5 text-[var(--gb-muted)]" />
+                  <span>Copy SHA</span>
+                </>
+              )}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onToggleOpen}
+            className="rounded p-1 text-[var(--gb-muted)] hover:bg-[var(--gb-elevated)] hover:text-[var(--gb-fg)]"
+            aria-label="コミットインスペクタを閉じる"
+          >
+            <ChevronRight className="h-3.5 w-3.5" />
+          </button>
+        </div>
       </div>
 
       {!selectedCommit ? (
@@ -241,6 +359,134 @@ export function CommitInspector({
                   </span>
                 </span>
               </div>
+
+              {(onCreateBranchFromCommit || onCreateTagFromCommit || onCheckoutCommit) && (
+                <div className="space-y-2 pt-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {onCreateBranchFromCommit && (
+                      <button
+                        type="button"
+                        disabled={mutationBusy}
+                        onClick={() =>
+                          setActiveActionForm((prev) => (prev === "branch" ? null : "branch"))
+                        }
+                        className="flex items-center gap-1 rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2 py-1 text-[11px] font-medium text-[var(--gb-fg)] hover:border-[var(--gb-teal)] disabled:opacity-50"
+                      >
+                        <GitBranchPlus className="h-3 w-3 text-[var(--gb-teal)]" />
+                        <span>ブランチ作成</span>
+                      </button>
+                    )}
+                    {onCreateTagFromCommit && (
+                      <button
+                        type="button"
+                        disabled={mutationBusy}
+                        onClick={() =>
+                          setActiveActionForm((prev) => (prev === "tag" ? null : "tag"))
+                        }
+                        className="flex items-center gap-1 rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2 py-1 text-[11px] font-medium text-[var(--gb-fg)] hover:border-[var(--gb-amber)] disabled:opacity-50"
+                      >
+                        <Tag className="h-3 w-3 text-[var(--gb-amber)]" />
+                        <span>タグ作成</span>
+                      </button>
+                    )}
+                    {onCheckoutCommit && (
+                      <button
+                        type="button"
+                        disabled={mutationBusy}
+                        onClick={() => void onCheckoutCommit(selectedCommit.oid)}
+                        title="このコミットをチェックアウト (Detached HEAD)"
+                        className="flex items-center gap-1 rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2 py-1 text-[11px] font-medium text-[var(--gb-fg)] hover:border-[var(--gb-primary)] disabled:opacity-50"
+                      >
+                        <CornerDownRight className="h-3 w-3 text-[var(--gb-primary)]" />
+                        <span>チェックアウト (Detached)</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {activeActionForm === "branch" && onCreateBranchFromCommit && (
+                    <form
+                      onSubmit={(e) => void handleBranchSubmit(e)}
+                      className="space-y-2 rounded-md border border-[var(--gb-teal)]/40 bg-[var(--gb-bg)] p-2 text-xs"
+                    >
+                      <input
+                        type="text"
+                        value={branchName}
+                        onChange={(e) => setBranchName(e.target.value)}
+                        placeholder="feat/from-commit"
+                        aria-label="コミットから作成するブランチ名"
+                        className="w-full rounded border border-[var(--gb-border)] bg-[var(--gb-surface)] px-2 py-1 font-mono text-xs text-[var(--gb-fg)] outline-none focus:border-[var(--gb-teal)]"
+                      />
+                      <div className="flex items-center justify-between gap-2">
+                        <label className="flex items-center gap-1 text-[11px] text-[var(--gb-muted)]">
+                          <input
+                            type="checkbox"
+                            checked={checkoutNewBranch}
+                            onChange={(e) => setCheckoutNewBranch(e.target.checked)}
+                            className="accent-[var(--gb-teal)]"
+                          />
+                          <span>チェックアウト</span>
+                        </label>
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => setActiveActionForm(null)}
+                            className="rounded px-2 py-0.5 text-[11px] text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
+                          >
+                            取消
+                          </button>
+                          <button
+                            type="submit"
+                            disabled={mutationBusy || branchName.trim().length === 0}
+                            className="rounded bg-[var(--gb-teal)] px-2 py-0.5 text-[11px] font-semibold text-[#081312] disabled:opacity-50"
+                          >
+                            作成
+                          </button>
+                        </div>
+                      </div>
+                    </form>
+                  )}
+
+                  {activeActionForm === "tag" && onCreateTagFromCommit && (
+                    <form
+                      onSubmit={(e) => void handleTagSubmit(e)}
+                      className="space-y-2 rounded-md border border-[var(--gb-amber)]/40 bg-[var(--gb-bg)] p-2 text-xs"
+                    >
+                      <input
+                        type="text"
+                        value={tagName}
+                        onChange={(e) => setTagName(e.target.value)}
+                        placeholder="v0.2.1"
+                        aria-label="コミットに付けるタグ名"
+                        className="w-full rounded border border-[var(--gb-border)] bg-[var(--gb-surface)] px-2 py-1 font-mono text-xs text-[var(--gb-fg)] outline-none focus:border-[var(--gb-amber)]"
+                      />
+                      <input
+                        type="text"
+                        value={tagMessage}
+                        onChange={(e) => setTagMessage(e.target.value)}
+                        placeholder="注釈メッセージ（任意）"
+                        aria-label="コミットのタグ注釈メッセージ"
+                        className="w-full rounded border border-[var(--gb-border)] bg-[var(--gb-surface)] px-2 py-1 text-xs text-[var(--gb-fg)] outline-none focus:border-[var(--gb-amber)]"
+                      />
+                      <div className="flex items-center justify-end gap-1">
+                        <button
+                          type="button"
+                          onClick={() => setActiveActionForm(null)}
+                          className="rounded px-2 py-0.5 text-[11px] text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
+                        >
+                          取消
+                        </button>
+                        <button
+                          type="submit"
+                          disabled={mutationBusy || tagName.trim().length === 0}
+                          className="rounded bg-[var(--gb-amber)] px-2 py-0.5 text-[11px] font-semibold text-[#111] disabled:opacity-50"
+                        >
+                          タグ作成
+                        </button>
+                      </div>
+                    </form>
+                  )}
+                </div>
+              )}
             </div>
 
             {compareMode && rangeDetail && (
@@ -269,7 +515,7 @@ export function CommitInspector({
                   {activeError}
                 </div>
               ) : (
-                renderModuleTree(activeModules)
+                renderModuleTree(activeModules, handleSelectModuleFile)
               )}
             </div>
           </div>
