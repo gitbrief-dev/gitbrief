@@ -53,6 +53,7 @@ export const commands = {
 	submitPrReview: (request: SubmitPrReviewRequest, options?: InvokeOptions) => __TAURI_INVOKE<PrActionResult_Serialize>("submit_pr_review", { request }, options),
 	mergePullRequest: (request: MergePrRequest, options?: InvokeOptions) => __TAURI_INVOKE<PrActionResult_Serialize>("merge_pull_request", { request }, options),
 	closePullRequest: (request: ClosePrRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<PrActionResult_Serialize>("close_pull_request", { request }, options),
+	postPrInlineComment: (request: PostPrInlineCommentRequest, options?: InvokeOptions) => __TAURI_INVOKE<PostPrInlineCommentResult_Serialize>("post_pr_inline_comment", { request }, options),
 	/**  Inspect local voice recognition model availability in app data directory. */
 	getVoiceModelStatus: (options?: InvokeOptions) => __TAURI_INVOKE<VoiceModelStatus_Serialize>("get_voice_model_status", undefined, options),
 	/**  Download the quantized voice recognition model on demand with progress events. */
@@ -412,6 +413,8 @@ export type GhContextItem_Serialize = {
 	state: string,
 };
 
+export type GhDiffSide = "left" | "right";
+
 export type GhItemKind = "pull_request" | "issue";
 
 export type GitSyncResult = {
@@ -488,6 +491,32 @@ export type ModuleDiffStream_Serialize = {
 	total_additions: number,
 	total_deletions: number,
 	minimap: MinimapMarker[],
+};
+
+export type PostPrInlineCommentRequest = {
+	repo_path: string,
+	pr_number: number,
+	file_path: string,
+	start_line: number,
+	end_line: number,
+	side: GhDiffSide,
+	body: string,
+};
+
+export type PostPrInlineCommentResult = PostPrInlineCommentResult_Serialize | PostPrInlineCommentResult_Deserialize;
+
+export type PostPrInlineCommentResult_Deserialize = {
+	comment_id?: string | null,
+	pr_number: number,
+	url?: string | null,
+	summary: string,
+};
+
+export type PostPrInlineCommentResult_Serialize = {
+	comment_id: string | null,
+	pr_number: number,
+	url: string | null,
+	summary: string,
 };
 
 export type PrActionResult = PrActionResult_Serialize | PrActionResult_Deserialize;

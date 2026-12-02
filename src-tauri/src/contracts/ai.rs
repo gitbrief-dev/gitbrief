@@ -344,3 +344,29 @@ pub struct PrActionResult {
     pub head_ref: Option<String>,
     pub url: Option<String>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum GhDiffSide {
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct PostPrInlineCommentRequest {
+    pub repo_path: String,
+    pub pr_number: u32,
+    pub file_path: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub side: GhDiffSide,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct PostPrInlineCommentResult {
+    pub comment_id: Option<String>,
+    pub pr_number: u32,
+    pub url: Option<String>,
+    pub summary: String,
+}

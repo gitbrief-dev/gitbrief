@@ -11,9 +11,10 @@ use git2::{Oid, Repository};
 
 use crate::contracts::{
     AppError, BriefingRequest, ClosePrRequest, DiffRequest, DiffTarget, FileWalkthroughBriefing,
-    FileWalkthroughRequest, GhContextItem, MergePrRequest, ModuleDiffStream, PrActionResult,
-    PrOverviewBriefing, PrOverviewRequest, ReviewBriefing, SendFixRequest, SendFixResult,
-    SubmitPrReviewRequest, VoiceReviewReply, VoiceReviewRequest,
+    FileWalkthroughRequest, GhContextItem, MergePrRequest, ModuleDiffStream,
+    PostPrInlineCommentRequest, PostPrInlineCommentResult, PrActionResult, PrOverviewBriefing,
+    PrOverviewRequest, ReviewBriefing, SendFixRequest, SendFixResult, SubmitPrReviewRequest,
+    VoiceReviewReply, VoiceReviewRequest,
 };
 use crate::features::ai_providers::{create_provider, AiProvider, ProviderPromptRequest};
 use crate::features::diff_engine::get_module_diff_sync;
@@ -282,6 +283,43 @@ pub(crate) fn close_pull_request_with_runner(
     validate_pr_number(request.pr_number)?;
     let repo_root = resolve_repo_root(&request.repo_path)?;
     execute_close_pull_request(&repo_root, &request, gh_runner)
+}
+
+#[tauri::command]
+#[specta::specta]
+#[tracing::instrument(
+    skip_all,
+    fields(
+        pr_number = request.pr_number,
+        start_line = request.start_line,
+        end_line = request.end_line,
+        is_multiline = request.end_line > request.start_line,
+        side = ?request.side,
+        has_suggestion = request.body.contains("```suggestion"),
+        body_chars = request.body.trim().chars().count()
+    )
+)]
+pub async fn post_pr_inline_comment(
+    request: PostPrInlineCommentRequest,
+) -> Result<PostPrInlineCommentResult, AppError> {
+    crate::run_blocking(move || post_pr_inline_comment_sync(request)).await
+}
+
+pub(crate) fn post_pr_inline_comment_sync(
+    request: PostPrInlineCommentRequest,
+) -> Result<PostPrInlineCommentResult, AppError> {
+    post_pr_inline_comment_with_runner(request, &SystemGhRunner)
+}
+
+pub(crate) fn post_pr_inline_comment_with_runner(
+    request: PostPrInlineCommentRequest,
+    _gh_runner: &dyn GhRunner,
+) -> Result<PostPrInlineCommentResult, AppError> {
+    validate_pr_number(request.pr_number)?;
+    let _repo_root = resolve_repo_root(&request.repo_path)?;
+    Err(AppError::NotImplemented(
+        "post_pr_inline_comment handler pending backend implementation".to_string(),
+    ))
 }
 
 pub(crate) fn generate_pr_overview_with_deps(

@@ -10,8 +10,8 @@ use crate::features::{
     ai_providers::list_ai_providers,
     briefing::{
         ask_review_question, close_pull_request, generate_briefing, generate_file_walkthrough,
-        generate_pr_overview, list_pr_issues, merge_pull_request, resolve_pr_diff_target,
-        send_fix_to_agent, submit_pr_review,
+        generate_pr_overview, list_pr_issues, merge_pull_request, post_pr_inline_comment,
+        resolve_pr_diff_target, send_fix_to_agent, submit_pr_review,
     },
     diff_engine::get_module_diff,
     repo_graph::{
@@ -82,6 +82,7 @@ pub fn build_specta_builder() -> Builder<tauri::Wry> {
             submit_pr_review,
             merge_pull_request,
             close_pull_request,
+            post_pr_inline_comment,
             get_voice_model_status,
             prepare_voice_model,
             transcribe_audio,
