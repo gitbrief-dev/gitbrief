@@ -1,16 +1,18 @@
 import { AlertCircle, GitCompareArrows, Loader2, RefreshCw, Sparkles, Tag, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type {
-  CloneRequest_Deserialize,
-  CommitDetail,
-  CommitNode,
-  DiffTarget,
-  GraphSnapshot,
-  RangeDetail,
-  RefItem,
-  RepoSummary,
-  WorkingTreeStatus,
-  WorktreeStatusEntry,
+import {
+  type CloneRequest_Deserialize,
+  type CommitDetail,
+  type CommitNode,
+  commands,
+  type DiffTarget,
+  type GitSyncResult,
+  type GraphSnapshot,
+  type RangeDetail,
+  type RefItem,
+  type RepoSummary,
+  type WorkingTreeStatus,
+  type WorktreeStatusEntry,
 } from "../../generated/bindings";
 import {
   checkoutRef,
@@ -37,7 +39,7 @@ import {
   stashSave,
 } from "./api";
 import { CommitInspector } from "./CommitInspector";
-import { GraphToolbar, type InlineGraphFormKind } from "./GraphToolbar";
+import { type GraphSyncBusyAction, GraphToolbar, type InlineGraphFormKind } from "./GraphToolbar";
 import {
   buildGraphRangeBriefingContext,
   filterCommits,
@@ -55,9 +57,9 @@ import {
   removeRecentRepo,
 } from "./recentRepos";
 import type {
+  GraphScreenProps as BaseGraphScreenProps,
   GraphBriefingContext,
   GraphRangeSelection,
-  GraphScreenProps,
   PrIssueItem,
   RecentRepoEntry,
   SidebarSectionKey,
@@ -68,7 +70,17 @@ import { WelcomeRepoHub } from "./WelcomeRepoHub";
 import { WorktreeCleanupModal } from "./WorktreeCleanupModal";
 import { getWorktreeDeleteGuardReason, isWorktreeProtected } from "./worktreeModel";
 
-export type { GraphScreenProps, TreeOrientation } from "./types";
+export interface GraphScreenBotProps {
+  agentBotConfigured?: boolean;
+  botActorLogin?: string | null;
+  botSyncBusy?: boolean;
+  onGitPushAsBot?: () => void | Promise<void>;
+  onOpenCreateBotPr?: () => void;
+  onOpenAgentBotSetup?: () => void;
+}
+
+export type GraphScreenProps = BaseGraphScreenProps & GraphScreenBotProps;
+export type { TreeOrientation } from "./types";
 
 const DEFAULT_SNAPSHOT_LIMIT = 500;
 
@@ -260,6 +272,52 @@ export function dispatchGraphRangeBriefMe(params: {
   );
 }
 
+export async function executeGraphBotPush(params: {
+  activeRepoPath: string | null;
+  tauriActive: boolean;
+  onGitPushAsBot?: () => void | Promise<void>;
+  pushBranchAsBot?: (repoPath: string) => Promise<GitSyncResult>;
+  setSyncBusyAction: (action: GraphSyncBusyAction) => void;
+  setSyncStatusMessage: (msg: string | null) => void;
+  setSyncErrorMessage: (msg: string | null) => void;
+  onSyncCountsUpdated: (ahead: number, behind: number) => void;
+  refreshAfterMutation: () => Promise<void>;
+}): Promise<void> {
+  if (params.onGitPushAsBot) {
+    params.setSyncBusyAction("push_bot");
+    params.setSyncStatusMessage(null);
+    params.setSyncErrorMessage(null);
+    try {
+      await params.onGitPushAsBot();
+    } catch (err) {
+      params.setSyncErrorMessage(formatGraphError(err));
+    } finally {
+      params.setSyncBusyAction(null);
+    }
+    return;
+  }
+
+  if (!params.activeRepoPath || !params.tauriActive) {
+    params.setSyncErrorMessage("Bot 名義の Push 操作は Tauri デスクトップ起動時に動作します。");
+    return;
+  }
+
+  params.setSyncBusyAction("push_bot");
+  params.setSyncStatusMessage(null);
+  params.setSyncErrorMessage(null);
+  try {
+    const pushFn = params.pushBranchAsBot ?? ((path: string) => commands.pushBranchAsBot(path));
+    const result = await pushFn(params.activeRepoPath);
+    params.onSyncCountsUpdated(result.ahead, result.behind);
+    params.setSyncStatusMessage(result.summary || "Bot 名義で Push が完了しました");
+    await params.refreshAfterMutation();
+  } catch (err) {
+    params.setSyncErrorMessage(formatGraphError(err));
+  } finally {
+    params.setSyncBusyAction(null);
+  }
+}
+
 const INITIAL_COLLAPSED_SECTIONS: Record<SidebarSectionKey, boolean> = {
   local: false,
   remote: false,
@@ -300,6 +358,12 @@ export function GraphScreen({
   initialRangeSelection,
   detailOverride,
   rangeDetailOverride,
+  agentBotConfigured,
+  botActorLogin = null,
+  botSyncBusy = false,
+  onGitPushAsBot,
+  onOpenCreateBotPr,
+  onOpenAgentBotSetup,
 }: GraphScreenProps) {
   const tauriActive = isTauriRuntime();
 
@@ -402,7 +466,7 @@ export function GraphScreen({
   const [cleanupBranchFilter, setCleanupBranchFilter] = useState<string | null>(null);
   const lastCleanupNonceRef = useRef<number | null>(null);
 
-  const [syncBusyAction, setSyncBusyAction] = useState<"fetch" | "pull" | "push" | null>(null);
+  const [syncBusyAction, setSyncBusyAction] = useState<GraphSyncBusyAction>(null);
   const [mutationBusy, setMutationBusy] = useState<boolean>(false);
   const [syncStatusMessage, setSyncStatusMessage] = useState<string | null>(null);
   const [syncErrorMessage, setSyncErrorMessage] = useState<string | null>(null);
@@ -1054,6 +1118,23 @@ export function GraphScreen({
     [activeRepo, tauriActive, refreshAfterMutation],
   );
 
+  const handleGitPushAsBot = useCallback(async () => {
+    await executeGraphBotPush({
+      activeRepoPath: activeRepo?.path ?? null,
+      tauriActive,
+      onGitPushAsBot,
+      setSyncBusyAction,
+      setSyncStatusMessage,
+      setSyncErrorMessage,
+      onSyncCountsUpdated: (nextAhead, nextBehind) => {
+        setInternalWtStatus((prev) =>
+          prev ? { ...prev, ahead: nextAhead, behind: nextBehind } : prev,
+        );
+      },
+      refreshAfterMutation,
+    });
+  }, [activeRepo, tauriActive, onGitPushAsBot, refreshAfterMutation]);
+
   const handleCheckoutRef = useCallback(
     async (refName: string) => {
       if (!activeRepo || !tauriActive) {
@@ -1437,7 +1518,7 @@ export function GraphScreen({
         worktreesLoading={worktreesLoading}
         onRemoveWorktree={handleRemoveWorktree}
         onOpenWorktreeCleanup={() => handleOpenWorktreeCleanup(null)}
-        mutationBusy={mutationBusy || syncBusyAction !== null}
+        mutationBusy={mutationBusy || syncBusyAction !== null || Boolean(botSyncBusy)}
       />
 
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
@@ -1473,6 +1554,9 @@ export function GraphScreen({
           behind={behind}
           remoteName={remoteName}
           syncBusyAction={syncBusyAction}
+          botSyncBusy={botSyncBusy}
+          agentBotConfigured={agentBotConfigured}
+          botActorLogin={botActorLogin}
           syncStatusMessage={syncStatusMessage}
           syncErrorMessage={syncErrorMessage}
           onDismissSyncMessage={() => {
@@ -1482,6 +1566,9 @@ export function GraphScreen({
           onGitFetch={() => void handleGitSync("fetch")}
           onGitPull={() => void handleGitSync("pull")}
           onGitPush={() => void handleGitSync("push")}
+          onGitPushAsBot={() => void handleGitPushAsBot()}
+          onOpenCreateBotPr={onOpenCreateBotPr}
+          onOpenAgentBotSetup={onOpenAgentBotSetup}
           onOpenWorkingTreeDiff={handleOpenWorkingTreeDiff}
           onCreateBranch={handleCreateBranch}
           onCreateTag={handleCreateTag}
@@ -1489,7 +1576,7 @@ export function GraphScreen({
           defaultTargetLabel={selectedCommit?.short_oid ?? null}
           activeInlineForm={activeInlineForm}
           onChangeActiveInlineForm={setActiveInlineForm}
-          mutationBusy={mutationBusy || syncBusyAction !== null}
+          mutationBusy={mutationBusy || syncBusyAction !== null || Boolean(botSyncBusy)}
         />
 
         {rangeSelection && (
@@ -1668,7 +1755,7 @@ export function GraphScreen({
               onCheckoutCommit={handleCheckoutRef}
               onCreateBranchFromCommit={handleCreateBranch}
               onCreateTagFromCommit={handleCreateTag}
-              mutationBusy={mutationBusy || syncBusyAction !== null}
+              mutationBusy={mutationBusy || syncBusyAction !== null || Boolean(botSyncBusy)}
             />
           </div>
         ) : (
