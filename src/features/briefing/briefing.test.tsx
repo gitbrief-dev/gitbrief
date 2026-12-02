@@ -17,12 +17,16 @@ import {
   buildPreviewBriefing,
   formatCodeAnchorChip,
   formatCodeAnchorLines,
+  formatGhBranchSummary,
+  formatGhItemOptionLabel,
   getAlternativeProviders,
   getAuthStatusMeta,
   invokeAskReviewQuestion,
   invokeGenerateBriefing,
   invokeSendFixToAgent,
   isOverlayDismissKey,
+  isSafeExternalUrl,
+  NO_REPO_BRIEFING_NOTICE,
   resolveModelId,
   resolveModelLabel,
   resolveProviderSelection,
@@ -322,6 +326,81 @@ describe("BriefingOverlay rendering", () => {
     expect(openHtml).toContain("3. What to Verify");
     expect(openHtml).toContain("fullFileRenderer.ts L48–L52");
     expect(openHtml).toContain("Esc");
+    expect(openHtml).toContain("src/diff-engine/fullFileRenderer.ts L48 へジャンプ");
+  });
+
+  it("shows real-repo guidance instead of dummy preview data when repoPath is null or outside Tauri", () => {
+    const noRepoHtml = renderToStaticMarkup(
+      createElement(BriefingOverlay, {
+        isOpen: true,
+        onClose: vi.fn(),
+        repoPath: null,
+        target: { kind: "working_tree" },
+        provider: "agy",
+        modelId: "gemini-2.5-pro",
+        effort: "high",
+      }),
+    );
+
+    expect(noRepoHtml).toContain('data-testid="briefing-no-repo-notice"');
+    expect(noRepoHtml).toContain(NO_REPO_BRIEFING_NOTICE);
+    expect(noRepoHtml).not.toContain("src/diff-engine/fullFileRenderer.ts");
+    expect(noRepoHtml).not.toContain("Preview Demo");
+    expect(noRepoHtml).not.toContain("computeWordDiff");
+    expect(noRepoHtml).toContain('data-testid="briefing-generate-btn"');
+    expect(noRepoHtml).toContain("disabled");
+
+    const nonTauriWithRepoHtml = renderToStaticMarkup(
+      createElement(BriefingOverlay, {
+        isOpen: true,
+        onClose: vi.fn(),
+        repoPath: "/repo/gitbrief",
+        target: { kind: "working_tree" },
+        provider: "agy",
+        modelId: "gemini-2.5-pro",
+        effort: "high",
+      }),
+    );
+
+    expect(nonTauriWithRepoHtml).toContain('data-testid="briefing-tauri-notice"');
+    expect(nonTauriWithRepoHtml).not.toContain("src/diff-engine/fullFileRenderer.ts");
+    expect(nonTauriWithRepoHtml).not.toContain("Preview Demo");
+  });
+
+  it("displays GhContextItem base_ref, url, and PR diff jump controls when selected", () => {
+    expect(formatGhBranchSummary(SAMPLE_GH_ITEMS[0])).toBe("feat/full-module-diff → main");
+    expect(formatGhBranchSummary(SAMPLE_GH_ITEMS[1])).toBeNull();
+    expect(formatGhItemOptionLabel(SAMPLE_GH_ITEMS[0])).toBe(
+      "PR #42: Full Module Diff & Voice Review (feat/full-module-diff → main)",
+    );
+    expect(isSafeExternalUrl("https://github.com/gitbrief-dev/gitbrief/pull/42")).toBe(true);
+    expect(isSafeExternalUrl("javascript:alert(1)")).toBe(false);
+
+    const selectedPrHtml = renderToStaticMarkup(
+      createElement(BriefingOverlay, {
+        isOpen: true,
+        onClose: vi.fn(),
+        repoPath: "/repo/gitbrief",
+        target: { kind: "range", base_oid: "main", head_oid: "HEAD" },
+        provider: "agy",
+        modelId: "gemini-2.5-pro",
+        effort: "high",
+        ghItems: SAMPLE_GH_ITEMS,
+        selectedGhItem: SAMPLE_GH_ITEMS[0],
+        onSelectGhItem: vi.fn(),
+        onOpenPrDiff: vi.fn(),
+      }),
+    );
+
+    expect(selectedPrHtml).toContain('data-testid="briefing-selected-gh-meta"');
+    expect(selectedPrHtml).toContain("PR #42 · OPEN");
+    expect(selectedPrHtml).toContain('data-testid="briefing-gh-branch-ref"');
+    expect(selectedPrHtml).toContain("feat/full-module-diff → main");
+    expect(selectedPrHtml).toContain('data-testid="briefing-gh-url"');
+    expect(selectedPrHtml).toContain('href="https://github.com/gitbrief-dev/gitbrief/pull/42"');
+    expect(selectedPrHtml).toContain('data-testid="briefing-open-pr-diff-btn"');
+    expect(selectedPrHtml).toContain("PR 差分を表示");
+    expect(selectedPrHtml).toContain("Brief Me 生成");
   });
 });
 

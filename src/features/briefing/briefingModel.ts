@@ -246,6 +246,30 @@ export function formatCodeAnchorChip(anchor: CodeAnchor): string {
   return `${fileName} ${formatCodeAnchorLines(anchor)}`;
 }
 
+export const NO_REPO_BRIEFING_NOTICE =
+  "ローカルリポジトリを開くかクローンすると、変更差分と PR/Issue から実際のブリーフィングを生成できます。";
+
+export function isSafeExternalUrl(url: string | null | undefined): url is string {
+  return typeof url === "string" && (url.startsWith("https://") || url.startsWith("http://"));
+}
+
+export function formatGhBranchSummary(item: GhContextItem): string | null {
+  const head = item.head_ref?.trim() || null;
+  const base = item.base_ref?.trim() || null;
+  if (head && base) return `${head} → ${base}`;
+  if (base) return `base: ${base}`;
+  if (head) return `head: ${head}`;
+  return null;
+}
+
+export function formatGhItemOptionLabel(item: GhContextItem): string {
+  const kindLabel = item.kind === "pull_request" ? "PR" : "Issue";
+  const branchSummary = formatGhBranchSummary(item);
+  return branchSummary
+    ? `${kindLabel} #${item.number}: ${item.title} (${branchSummary})`
+    : `${kindLabel} #${item.number}: ${item.title}`;
+}
+
 export function formatTargetBadge(target: DiffTarget): string {
   switch (target.kind) {
     case "working_tree":
@@ -257,6 +281,9 @@ export function formatTargetBadge(target: DiffTarget): string {
   }
 }
 
+/**
+ * @internal Test fixture helper only — never call from production UI paths.
+ */
 export function buildPreviewBriefing(params: {
   target: DiffTarget;
   provider: AiProviderKind;
