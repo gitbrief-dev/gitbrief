@@ -94,7 +94,7 @@ fn init_test_repo(guard: &TempRepoGuard) -> Repository {
 
 #[test]
 fn open_repository_discovers_current_repo() {
-    let summary = open_repository(env!("CARGO_MANIFEST_DIR").to_string())
+    let summary = open_repository_sync(env!("CARGO_MANIFEST_DIR").to_string())
         .expect("should open current git repository");
     assert!(!summary.path.is_empty());
     assert!(!summary.name.is_empty());
@@ -102,10 +102,10 @@ fn open_repository_discovers_current_repo() {
 
 #[test]
 fn open_repository_returns_error_for_nonexistent_path() {
-    let result = open_repository("/nonexistent/path/for/gitbrief/test".to_string());
+    let result = open_repository_sync("/nonexistent/path/for/gitbrief/test".to_string());
     assert!(matches!(result, Err(AppError::RepoNotFound(_))));
 
-    let empty = open_repository("   ".to_string());
+    let empty = open_repository_sync("   ".to_string());
     assert!(matches!(empty, Err(AppError::RepoNotFound(_))));
 }
 
@@ -121,7 +121,7 @@ fn get_graph_snapshot_handles_empty_unborn_repo() {
     let guard = TempRepoGuard::new("empty");
     let _repo = init_test_repo(&guard);
 
-    let snapshot = get_graph_snapshot(guard.path_str(), 100).expect("snapshot on unborn repo");
+    let snapshot = get_graph_snapshot_sync(guard.path_str(), 100).expect("snapshot on unborn repo");
     assert!(snapshot.commits.is_empty());
     assert!(!snapshot.has_more);
     assert!(snapshot.repo.head_branch.is_none());
@@ -196,7 +196,7 @@ fn get_graph_snapshot_collects_branches_merge_tags_and_respects_limit() {
     .unwrap();
 
     // Full snapshot
-    let snapshot = get_graph_snapshot(guard.path_str(), 50).expect("snapshot");
+    let snapshot = get_graph_snapshot_sync(guard.path_str(), 50).expect("snapshot");
     assert!(!snapshot.has_more);
     assert_eq!(snapshot.commits.len(), 5);
     assert_eq!(snapshot.repo.head_branch.as_deref(), Some("main"));
@@ -261,7 +261,7 @@ fn get_graph_snapshot_collects_branches_merge_tags_and_respects_limit() {
         .any(|r| r.kind == RefKind::Tag && r.short_name == "v0.1.0-light"));
 
     // Limit / has_more verification
-    let paged = get_graph_snapshot(guard.path_str(), 2).expect("paged snapshot");
+    let paged = get_graph_snapshot_sync(guard.path_str(), 2).expect("paged snapshot");
     assert_eq!(paged.commits.len(), 2);
     assert!(paged.has_more);
 }
@@ -303,7 +303,7 @@ fn get_graph_snapshot_collects_stashes_and_worktrees() {
     repo.worktree("wt-feature", &wt_path, Some(&wt_opts))
         .expect("create linked worktree");
 
-    let snapshot = get_graph_snapshot(guard.path_str(), 50).expect("snapshot with stash & wt");
+    let snapshot = get_graph_snapshot_sync(guard.path_str(), 50).expect("snapshot with stash & wt");
 
     let stash_ref = snapshot
         .refs
@@ -325,7 +325,7 @@ fn get_graph_snapshot_collects_stashes_and_worktrees() {
 
     // Also inspect the stash commit directly via get_commit_detail
     let stash_detail =
-        get_commit_detail(guard.path_str(), stash_oid.to_string()).expect("stash detail");
+        get_commit_detail_sync(guard.path_str(), stash_oid.to_string()).expect("stash detail");
     assert_eq!(stash_detail.commit.oid, stash_oid.to_string());
     assert!(!stash_detail.modules.is_empty());
 }
@@ -364,7 +364,8 @@ fn get_commit_detail_and_range_detail_cover_modules_renames_deletes_and_binary()
     let c2_oid = commit_index(&repo, "feat: multi-module changes", &[&c1], ts);
 
     // Root commit detail
-    let root_detail = get_commit_detail(guard.path_str(), c1_oid.to_string()).expect("root detail");
+    let root_detail =
+        get_commit_detail_sync(guard.path_str(), c1_oid.to_string()).expect("root detail");
     assert_eq!(root_detail.commit.parent_oids.len(), 0);
     assert_eq!(root_detail.commit.changed_files_count, 3);
     assert!(root_detail.modules.iter().any(|m| m.module_path == "."));
@@ -375,7 +376,7 @@ fn get_commit_detail_and_range_detail_cover_modules_renames_deletes_and_binary()
 
     // Commit 2 detail (supports short OID too)
     let short_c2 = c2_oid.to_string()[..7].to_string();
-    let c2_detail = get_commit_detail(guard.path_str(), short_c2).expect("c2 detail");
+    let c2_detail = get_commit_detail_sync(guard.path_str(), short_c2).expect("c2 detail");
     assert_eq!(c2_detail.commit.oid, c2_oid.to_string());
     assert_eq!(c2_detail.commit.changed_files_count, 4);
 
@@ -418,7 +419,7 @@ fn get_commit_detail_and_range_detail_cover_modules_renames_deletes_and_binary()
     assert_eq!(assets_mod.files[0].status, FileChangeStatus::Added);
 
     // Range detail with branch names
-    let range_by_branch = get_range_detail(
+    let range_by_branch = get_range_detail_sync(
         guard.path_str(),
         "main".to_string(),
         "feat/diff".to_string(),
@@ -429,7 +430,7 @@ fn get_commit_detail_and_range_detail_cover_modules_renames_deletes_and_binary()
     assert_eq!(range_by_branch.changed_files_count, 4);
 
     // Range detail with revspec `main..feat/diff`
-    let range_by_revspec = get_range_detail(
+    let range_by_revspec = get_range_detail_sync(
         guard.path_str(),
         "main..feat/diff".to_string(),
         "".to_string(),
@@ -440,10 +441,10 @@ fn get_commit_detail_and_range_detail_cover_modules_renames_deletes_and_binary()
     assert_eq!(range_by_revspec.changed_files_count, 4);
 
     // Error cases
-    let invalid_commit = get_commit_detail(guard.path_str(), "nonexistent-ref".to_string());
+    let invalid_commit = get_commit_detail_sync(guard.path_str(), "nonexistent-ref".to_string());
     assert!(matches!(invalid_commit, Err(AppError::InvalidRevision(_))));
 
-    let invalid_range = get_range_detail(
+    let invalid_range = get_range_detail_sync(
         guard.path_str(),
         "main".to_string(),
         "missing-branch".to_string(),
@@ -487,7 +488,7 @@ fn get_graph_snapshot_scales_past_1000_commits() {
         parent_oid = Some(oid);
     }
 
-    let snapshot = get_graph_snapshot(guard.path_str(), 1000).expect("snapshot 1000");
+    let snapshot = get_graph_snapshot_sync(guard.path_str(), 1000).expect("snapshot 1000");
     assert_eq!(snapshot.commits.len(), 1000);
     assert!(snapshot.has_more);
     assert_eq!(snapshot.commits[0].changed_files_count, 1);

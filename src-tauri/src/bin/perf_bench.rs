@@ -4,8 +4,10 @@ use std::time::Instant;
 
 use git2::{IndexAddOption, Repository, Signature};
 use gitbrief_lib::contracts::{DiffRequest, DiffTarget};
-use gitbrief_lib::features::diff_engine::get_module_diff;
-use gitbrief_lib::features::repo_graph::{get_commit_detail, get_graph_snapshot, open_repository};
+use gitbrief_lib::features::diff_engine::get_module_diff_sync;
+use gitbrief_lib::features::repo_graph::{
+    get_commit_detail_sync, get_graph_snapshot_sync, open_repository_sync,
+};
 use gitbrief_lib::observability;
 
 struct TempDirGuard(PathBuf);
@@ -180,15 +182,17 @@ fn main() {
         gen_start.elapsed().as_secs_f64() * 1000.0
     );
 
-    measure("open_repository", || open_repository(repo_path.clone()));
+    measure("open_repository", || {
+        open_repository_sync(repo_path.clone())
+    });
     measure("get_graph_snapshot(1000)", || {
-        get_graph_snapshot(repo_path.clone(), 1000)
+        get_graph_snapshot_sync(repo_path.clone(), 1000)
     });
     measure("get_commit_detail(head)", || {
-        get_commit_detail(repo_path.clone(), head_oid.clone())
+        get_commit_detail_sync(repo_path.clone(), head_oid.clone())
     });
     measure("get_module_diff(single_module:src/core)", || {
-        get_module_diff(DiffRequest {
+        get_module_diff_sync(DiffRequest {
             repo_path: repo_path.clone(),
             target: DiffTarget::Commit {
                 oid: head_oid.clone(),
@@ -199,7 +203,7 @@ fn main() {
         })
     });
     measure("get_module_diff(large_module:src/diff)", || {
-        get_module_diff(DiffRequest {
+        get_module_diff_sync(DiffRequest {
             repo_path: repo_path.clone(),
             target: DiffTarget::Commit {
                 oid: head_oid.clone(),

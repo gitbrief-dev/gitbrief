@@ -5,60 +5,91 @@ pub mod observability;
 use tauri::Manager;
 use tauri_specta::{collect_commands, Builder};
 
+use crate::contracts::{AppError, VoiceWaveformPayload};
 use crate::features::{
     ai_providers::list_ai_providers,
     briefing::{
-        ask_review_question, generate_briefing, list_pr_issues, resolve_pr_diff_target,
-        send_fix_to_agent,
+        ask_review_question, close_pull_request, generate_briefing, generate_file_walkthrough,
+        generate_pr_overview, list_pr_issues, merge_pull_request, resolve_pr_diff_target,
+        send_fix_to_agent, submit_pr_review,
     },
     diff_engine::get_module_diff,
     repo_graph::{
-        checkout_ref, clone_repository, create_branch, create_commit, create_tag, delete_branch,
-        discard_file_changes, get_commit_detail, get_graph_snapshot, get_range_detail,
-        get_working_tree_status, git_fetch, git_pull, git_push, open_repository, stage_all,
-        stage_file, stash_apply, stash_drop, stash_save, unstage_all, unstage_file,
+        checkout_ref, cleanup_worktrees, clone_repository, create_branch, create_commit,
+        create_tag, delete_branch, discard_file_changes, get_commit_detail, get_graph_snapshot,
+        get_range_detail, get_working_tree_status, git_fetch, git_pull, git_push, list_worktrees,
+        open_repository, remove_worktree, stage_all, stage_file, stash_apply, stash_drop,
+        stash_save, unstage_all, unstage_file,
     },
     voice::{
-        get_voice_model_status, prepare_voice_model, transcribe_audio, transcribe_audio_base64,
+        cancel_voice_recording, get_voice_model_status, prepare_voice_model, start_voice_recording,
+        stop_and_transcribe_voice, transcribe_audio, transcribe_audio_base64,
     },
 };
 
+pub(crate) async fn run_blocking<T, F>(task: F) -> Result<T, AppError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, AppError> + Send + 'static,
+{
+    let span = tracing::Span::current();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _entered = span.enter();
+        task()
+    })
+    .await
+    .map_err(|err| AppError::IoError(format!("Background task join failed: {err}")))?
+}
+
 pub fn build_specta_builder() -> Builder<tauri::Wry> {
-    Builder::<tauri::Wry>::new().commands(collect_commands![
-        open_repository,
-        clone_repository,
-        get_graph_snapshot,
-        get_commit_detail,
-        get_range_detail,
-        get_working_tree_status,
-        stage_file,
-        unstage_file,
-        stage_all,
-        unstage_all,
-        discard_file_changes,
-        create_commit,
-        checkout_ref,
-        create_branch,
-        delete_branch,
-        create_tag,
-        git_fetch,
-        git_pull,
-        git_push,
-        stash_save,
-        stash_apply,
-        stash_drop,
-        get_module_diff,
-        list_ai_providers,
-        list_pr_issues,
-        resolve_pr_diff_target,
-        generate_briefing,
-        ask_review_question,
-        send_fix_to_agent,
-        get_voice_model_status,
-        prepare_voice_model,
-        transcribe_audio,
-        transcribe_audio_base64,
-    ])
+    Builder::<tauri::Wry>::new()
+        .typ::<VoiceWaveformPayload>()
+        .commands(collect_commands![
+            open_repository,
+            clone_repository,
+            get_graph_snapshot,
+            get_commit_detail,
+            get_range_detail,
+            get_working_tree_status,
+            stage_file,
+            unstage_file,
+            stage_all,
+            unstage_all,
+            discard_file_changes,
+            create_commit,
+            checkout_ref,
+            create_branch,
+            delete_branch,
+            create_tag,
+            git_fetch,
+            git_pull,
+            git_push,
+            stash_save,
+            stash_apply,
+            stash_drop,
+            list_worktrees,
+            remove_worktree,
+            cleanup_worktrees,
+            get_module_diff,
+            list_ai_providers,
+            list_pr_issues,
+            resolve_pr_diff_target,
+            generate_briefing,
+            generate_pr_overview,
+            generate_file_walkthrough,
+            ask_review_question,
+            send_fix_to_agent,
+            submit_pr_review,
+            merge_pull_request,
+            close_pull_request,
+            get_voice_model_status,
+            prepare_voice_model,
+            transcribe_audio,
+            transcribe_audio_base64,
+            start_voice_recording,
+            stop_and_transcribe_voice,
+            cancel_voice_recording,
+        ])
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -98,5 +129,22 @@ mod tests {
         build_specta_builder()
             .export(Typescript::default(), &out_path)
             .expect("failed to export TypeScript bindings");
+    }
+
+    #[test]
+    fn run_blocking_executes_on_background_thread_and_preserves_error() {
+        let caller_thread = std::thread::current().id();
+        let worker_thread = tauri::async_runtime::block_on(async {
+            super::run_blocking(|| Ok(std::thread::current().id())).await
+        })
+        .expect("run_blocking should return worker thread id");
+        assert_ne!(worker_thread, caller_thread);
+
+        let err = tauri::async_runtime::block_on(async {
+            super::run_blocking::<(), _>(|| Err(super::AppError::NotImplemented("stub".into())))
+                .await
+        })
+        .expect_err("run_blocking should propagate AppError");
+        assert!(matches!(err, super::AppError::NotImplemented(_)));
     }
 }

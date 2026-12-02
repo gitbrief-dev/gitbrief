@@ -20,11 +20,11 @@ use super::prompt::{
     parse_review_briefing_response, parse_voice_review_reply, summarize_module_diff,
 };
 use super::{
-    ask_review_question_with_provider, generate_briefing_with_provider, resolve_pr_diff_target,
-    resolve_pr_diff_target_with_gh, send_fix_to_agent_with_provider,
+    ask_review_question_with_provider, generate_briefing_with_provider,
+    resolve_pr_diff_target_sync, resolve_pr_diff_target_with_gh, send_fix_to_agent_with_provider,
 };
 use crate::contracts::DiffRequest;
-use crate::features::diff_engine::get_module_diff;
+use crate::features::diff_engine::get_module_diff_sync;
 
 #[derive(Clone)]
 struct MockAiProvider {
@@ -681,7 +681,7 @@ fn resolve_pr_diff_target_fetches_missing_pr_and_base_refs_and_uses_merge_base()
 
     // Verify fetched PR ref exists locally and get_module_diff shows only PR files.
     assert!(repo.revparse_single("refs/remotes/origin/pr/42").is_ok());
-    let stream = get_module_diff(DiffRequest {
+    let stream = get_module_diff_sync(DiffRequest {
         repo_path: clone_path.to_string_lossy().into_owned(),
         target,
         module_filter: None,
@@ -740,10 +740,10 @@ fn resolve_pr_diff_target_returns_clear_japanese_errors_when_unresolvable() {
     let repo_path = temp.path().to_string_lossy().into_owned();
     let repo = Repository::open(temp.path()).expect("open temp repo");
 
-    let zero_err = resolve_pr_diff_target(repo_path.clone(), 0).expect_err("pr 0 rejected");
+    let zero_err = resolve_pr_diff_target_sync(repo_path.clone(), 0).expect_err("pr 0 rejected");
     assert!(matches!(zero_err, AppError::InvalidRevision(_)));
 
-    let missing_repo_err = resolve_pr_diff_target("/nonexistent/gitbrief/repo".into(), 12)
+    let missing_repo_err = resolve_pr_diff_target_sync("/nonexistent/gitbrief/repo".into(), 12)
         .expect_err("missing repo rejected");
     assert!(matches!(missing_repo_err, AppError::RepoNotFound(_)));
 

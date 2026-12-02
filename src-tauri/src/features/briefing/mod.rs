@@ -10,11 +10,13 @@ use std::process::Command;
 use git2::{Oid, Repository};
 
 use crate::contracts::{
-    AppError, BriefingRequest, DiffRequest, DiffTarget, GhContextItem, ModuleDiffStream,
-    ReviewBriefing, SendFixRequest, SendFixResult, VoiceReviewReply, VoiceReviewRequest,
+    AppError, BriefingRequest, ClosePrRequest, DiffRequest, DiffTarget, FileWalkthroughBriefing,
+    FileWalkthroughRequest, GhContextItem, MergePrRequest, ModuleDiffStream, PrActionResult,
+    PrOverviewBriefing, PrOverviewRequest, ReviewBriefing, SendFixRequest, SendFixResult,
+    SubmitPrReviewRequest, VoiceReviewReply, VoiceReviewRequest,
 };
 use crate::features::ai_providers::{create_provider, AiProvider, ProviderPromptRequest};
-use crate::features::diff_engine::get_module_diff;
+use crate::features::diff_engine::get_module_diff_sync;
 
 use self::gh::{
     fetch_issue_detail, fetch_pr_and_issues, fetch_pr_detail, fetch_pr_view, GhCliFailure, GhPrView,
@@ -29,7 +31,17 @@ use self::prompt::{
 #[tauri::command]
 #[specta::specta]
 #[tracing::instrument(skip_all, fields(pr_number = pr_number))]
-pub fn resolve_pr_diff_target(repo_path: String, pr_number: u32) -> Result<DiffTarget, AppError> {
+pub async fn resolve_pr_diff_target(
+    repo_path: String,
+    pr_number: u32,
+) -> Result<DiffTarget, AppError> {
+    crate::run_blocking(move || resolve_pr_diff_target_sync(repo_path, pr_number)).await
+}
+
+pub(crate) fn resolve_pr_diff_target_sync(
+    repo_path: String,
+    pr_number: u32,
+) -> Result<DiffTarget, AppError> {
     if pr_number == 0 {
         return Err(AppError::InvalidRevision(
             "PR番号には1以上の整数を指定してください。".to_string(),
@@ -47,7 +59,11 @@ pub fn resolve_pr_diff_target(repo_path: String, pr_number: u32) -> Result<DiffT
 #[tauri::command]
 #[specta::specta]
 #[tracing::instrument(skip_all, fields(items_count = tracing::field::Empty))]
-pub fn list_pr_issues(repo_path: String) -> Result<Vec<GhContextItem>, AppError> {
+pub async fn list_pr_issues(repo_path: String) -> Result<Vec<GhContextItem>, AppError> {
+    crate::run_blocking(move || list_pr_issues_sync(repo_path)).await
+}
+
+pub(crate) fn list_pr_issues_sync(repo_path: String) -> Result<Vec<GhContextItem>, AppError> {
     let repo_root = resolve_repo_root(&repo_path)?;
     let items = fetch_pr_and_issues(&repo_root)?;
     tracing::Span::current().record("items_count", items.len());
@@ -68,7 +84,11 @@ pub fn list_pr_issues(repo_path: String) -> Result<Vec<GhContextItem>, AppError>
         key_changes_count = tracing::field::Empty
     )
 )]
-pub fn generate_briefing(request: BriefingRequest) -> Result<ReviewBriefing, AppError> {
+pub async fn generate_briefing(request: BriefingRequest) -> Result<ReviewBriefing, AppError> {
+    crate::run_blocking(move || generate_briefing_sync(request)).await
+}
+
+pub(crate) fn generate_briefing_sync(request: BriefingRequest) -> Result<ReviewBriefing, AppError> {
     let provider = create_provider(request.provider);
     generate_briefing_with_provider(request, provider.as_ref())
 }
@@ -86,7 +106,15 @@ pub fn generate_briefing(request: BriefingRequest) -> Result<ReviewBriefing, App
         has_suggested_fix = tracing::field::Empty
     )
 )]
-pub fn ask_review_question(request: VoiceReviewRequest) -> Result<VoiceReviewReply, AppError> {
+pub async fn ask_review_question(
+    request: VoiceReviewRequest,
+) -> Result<VoiceReviewReply, AppError> {
+    crate::run_blocking(move || ask_review_question_sync(request)).await
+}
+
+pub(crate) fn ask_review_question_sync(
+    request: VoiceReviewRequest,
+) -> Result<VoiceReviewReply, AppError> {
     let provider = create_provider(request.provider);
     ask_review_question_with_provider(request, provider.as_ref())
 }
@@ -104,9 +132,102 @@ pub fn ask_review_question(request: VoiceReviewRequest) -> Result<VoiceReviewRep
         applied = tracing::field::Empty
     )
 )]
-pub fn send_fix_to_agent(request: SendFixRequest) -> Result<SendFixResult, AppError> {
+pub async fn send_fix_to_agent(request: SendFixRequest) -> Result<SendFixResult, AppError> {
+    crate::run_blocking(move || send_fix_to_agent_sync(request)).await
+}
+
+pub(crate) fn send_fix_to_agent_sync(request: SendFixRequest) -> Result<SendFixResult, AppError> {
     let provider = create_provider(request.provider);
     send_fix_to_agent_with_provider(request, provider.as_ref())
+}
+
+#[tauri::command]
+#[specta::specta]
+#[tracing::instrument(
+    skip_all,
+    fields(
+        provider = ?request.provider,
+        has_pr = request.pr_number.is_some(),
+        has_issue = request.issue_number.is_some(),
+        mode = ?request.mode
+    )
+)]
+pub async fn generate_pr_overview(
+    request: PrOverviewRequest,
+) -> Result<PrOverviewBriefing, AppError> {
+    let _ = request;
+    Err(AppError::NotImplemented(
+        "generate_pr_overview is not implemented yet".to_string(),
+    ))
+}
+
+#[tauri::command]
+#[specta::specta]
+#[tracing::instrument(
+    skip_all,
+    fields(
+        provider = ?request.provider,
+        has_pr = request.pr_number.is_some(),
+        has_issue = request.issue_number.is_some(),
+        include_hunk_walkthrough = request.include_hunk_walkthrough
+    )
+)]
+pub async fn generate_file_walkthrough(
+    request: FileWalkthroughRequest,
+) -> Result<FileWalkthroughBriefing, AppError> {
+    let _ = request;
+    Err(AppError::NotImplemented(
+        "generate_file_walkthrough is not implemented yet".to_string(),
+    ))
+}
+
+#[tauri::command]
+#[specta::specta]
+#[tracing::instrument(
+    skip_all,
+    fields(
+        pr_number = request.pr_number,
+        verdict = ?request.verdict
+    )
+)]
+pub async fn submit_pr_review(request: SubmitPrReviewRequest) -> Result<PrActionResult, AppError> {
+    let _ = request;
+    Err(AppError::NotImplemented(
+        "submit_pr_review is not implemented yet".to_string(),
+    ))
+}
+
+#[tauri::command]
+#[specta::specta]
+#[tracing::instrument(
+    skip_all,
+    fields(
+        pr_number = request.pr_number,
+        method = ?request.method,
+        delete_branch = request.delete_branch
+    )
+)]
+pub async fn merge_pull_request(request: MergePrRequest) -> Result<PrActionResult, AppError> {
+    let _ = request;
+    Err(AppError::NotImplemented(
+        "merge_pull_request is not implemented yet".to_string(),
+    ))
+}
+
+#[tauri::command]
+#[specta::specta]
+#[tracing::instrument(
+    skip_all,
+    fields(
+        pr_number = request.pr_number,
+        delete_branch = request.delete_branch
+    )
+)]
+pub async fn close_pull_request(request: ClosePrRequest) -> Result<PrActionResult, AppError> {
+    let _ = request;
+    Err(AppError::NotImplemented(
+        "close_pull_request is not implemented yet".to_string(),
+    ))
 }
 
 pub(crate) fn generate_briefing_with_provider(
@@ -676,7 +797,7 @@ fn load_target_diff(
     target: &DiffTarget,
     file_filter: Option<&str>,
 ) -> Result<ModuleDiffStream, AppError> {
-    get_module_diff(DiffRequest {
+    get_module_diff_sync(DiffRequest {
         repo_path: repo_path.to_string(),
         target: target.clone(),
         module_filter: None,

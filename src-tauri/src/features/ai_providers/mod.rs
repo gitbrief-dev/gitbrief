@@ -63,7 +63,11 @@ pub(crate) fn create_provider_with_runner(
 #[tauri::command]
 #[specta::specta]
 #[tracing::instrument(skip_all, fields(providers_count = tracing::field::Empty))]
-pub fn list_ai_providers() -> Result<Vec<ProviderStatus>, AppError> {
+pub async fn list_ai_providers() -> Result<Vec<ProviderStatus>, AppError> {
+    crate::run_blocking(list_ai_providers_sync).await
+}
+
+pub(crate) fn list_ai_providers_sync() -> Result<Vec<ProviderStatus>, AppError> {
     let runner: Arc<dyn CommandRunner> = Arc::new(SystemCommandRunner);
     list_ai_providers_with_runner(runner)
 }

@@ -27,7 +27,30 @@ use self::stream_builder::build_module_stream;
         total_deletions = tracing::field::Empty,
     )
 )]
-pub fn get_module_diff(request: DiffRequest) -> Result<ModuleDiffStream, AppError> {
+pub async fn get_module_diff(request: DiffRequest) -> Result<ModuleDiffStream, AppError> {
+    let stream = crate::run_blocking(move || get_module_diff_sync(request)).await?;
+    let span = tracing::Span::current();
+    span.record("file_count", stream.files.len());
+    span.record("total_rows", stream.total_rows);
+    span.record("total_additions", stream.total_additions);
+    span.record("total_deletions", stream.total_deletions);
+    Ok(stream)
+}
+
+#[tracing::instrument(
+    skip_all,
+    fields(
+        target_kind = target_kind_label(&request.target),
+        has_module_filter = request.module_filter.is_some(),
+        has_file_filter = request.file_filter.is_some(),
+        ignore_whitespace = request.ignore_whitespace,
+        file_count = tracing::field::Empty,
+        total_rows = tracing::field::Empty,
+        total_additions = tracing::field::Empty,
+        total_deletions = tracing::field::Empty,
+    )
+)]
+pub fn get_module_diff_sync(request: DiffRequest) -> Result<ModuleDiffStream, AppError> {
     let loaded_files = collect_changed_files(&request)?;
     let full_files = loaded_files
         .into_iter()
