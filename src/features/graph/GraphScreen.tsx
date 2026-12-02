@@ -1,9 +1,10 @@
-import { AlertCircle, Loader2, RefreshCw } from "lucide-react";
+import { AlertCircle, GitCompareArrows, Loader2, RefreshCw, Sparkles, Tag, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   CloneRequest_Deserialize,
   CommitDetail,
   CommitNode,
+  DiffTarget,
   GraphSnapshot,
   RangeDetail,
   RefItem,
@@ -37,7 +38,14 @@ import {
 } from "./api";
 import { CommitInspector } from "./CommitInspector";
 import { GraphToolbar, type InlineGraphFormKind } from "./GraphToolbar";
-import { filterCommits, isCommitHead, resolveCompareBaseTarget } from "./graphLayout";
+import {
+  buildGraphRangeBriefingContext,
+  filterCommits,
+  isCommitHead,
+  normalizeCommitRange,
+  resolveCompareBaseTarget,
+  resolvePreviousTagRange,
+} from "./graphLayout";
 import { HorizontalGraphView } from "./HorizontalGraphView";
 import { RefsSidebar } from "./RefsSidebar";
 import {
@@ -47,6 +55,8 @@ import {
   removeRecentRepo,
 } from "./recentRepos";
 import type {
+  GraphBriefingContext,
+  GraphRangeSelection,
   GraphScreenProps,
   PrIssueItem,
   RecentRepoEntry,
@@ -80,6 +90,174 @@ export function dispatchGraphMutationRefresh(params: {
       params.onBackgroundError?.(err);
     });
   }
+}
+
+export function resolveInitialSelectedCommitOid(params: {
+  snapshot?: GraphSnapshot | null;
+  orientation: TreeOrientation;
+  initialSelectedCommitOid?: string | null;
+  initialRangeSelection?: GraphRangeSelection | null;
+}): string | null {
+  if (params.initialSelectedCommitOid !== undefined) {
+    return params.initialSelectedCommitOid;
+  }
+  if (params.initialRangeSelection) {
+    return params.initialRangeSelection.headOid;
+  }
+  if (!params.snapshot || params.orientation === "horizontal") {
+    return null;
+  }
+  return (
+    params.snapshot.commits.find((c) => isCommitHead(c))?.oid ??
+    params.snapshot.commits[0]?.oid ??
+    null
+  );
+}
+
+export function resolveCommitClickTransition(params: {
+  commits: CommitNode[];
+  refs: RefItem[];
+  clickedCommit: CommitNode;
+  shiftKey: boolean;
+  rangePickerActive: boolean;
+  rangeAnchorOid: string | null;
+  selectedCommitOid: string | null;
+}): {
+  selectedCommitOid: string;
+  rangeSelection: GraphRangeSelection | null;
+  rangePickerActive: boolean;
+  rangeAnchorOid: string | null;
+} {
+  const {
+    commits,
+    refs,
+    clickedCommit,
+    shiftKey,
+    rangePickerActive,
+    rangeAnchorOid,
+    selectedCommitOid,
+  } = params;
+
+  if (rangePickerActive) {
+    if (!rangeAnchorOid || rangeAnchorOid === clickedCommit.oid) {
+      return {
+        selectedCommitOid: clickedCommit.oid,
+        rangeSelection: null,
+        rangePickerActive: true,
+        rangeAnchorOid: clickedCommit.oid,
+      };
+    }
+    const normalized = normalizeCommitRange(commits, refs, rangeAnchorOid, clickedCommit.oid);
+    return {
+      selectedCommitOid: normalized?.headOid ?? clickedCommit.oid,
+      rangeSelection: normalized,
+      rangePickerActive: false,
+      rangeAnchorOid: null,
+    };
+  }
+
+  if (shiftKey) {
+    if (selectedCommitOid && selectedCommitOid !== clickedCommit.oid) {
+      const normalized = normalizeCommitRange(commits, refs, selectedCommitOid, clickedCommit.oid);
+      return {
+        selectedCommitOid: normalized?.headOid ?? clickedCommit.oid,
+        rangeSelection: normalized,
+        rangePickerActive: false,
+        rangeAnchorOid: null,
+      };
+    }
+    return {
+      selectedCommitOid: clickedCommit.oid,
+      rangeSelection: null,
+      rangePickerActive: true,
+      rangeAnchorOid: clickedCommit.oid,
+    };
+  }
+
+  return {
+    selectedCommitOid: clickedCommit.oid,
+    rangeSelection: null,
+    rangePickerActive: false,
+    rangeAnchorOid: null,
+  };
+}
+
+export function resolveRangeToHeadTransition(params: {
+  commits: CommitNode[];
+  refs: RefItem[];
+  fromOid: string;
+  headCommitOid: string | null;
+}): {
+  selectedCommitOid: string;
+  rangeSelection: GraphRangeSelection | null;
+} {
+  const { commits, refs, fromOid, headCommitOid } = params;
+  if (!headCommitOid || fromOid === headCommitOid) {
+    return { selectedCommitOid: fromOid, rangeSelection: null };
+  }
+  const normalized = normalizeCommitRange(commits, refs, fromOid, headCommitOid);
+  return {
+    selectedCommitOid: normalized?.headOid ?? headCommitOid,
+    rangeSelection: normalized,
+  };
+}
+
+export function resolveSelectionAfterOrientationSwitch(params: {
+  prevOrientation: TreeOrientation;
+  nextOrientation: TreeOrientation;
+  selectedCommitOid: string | null;
+  rangeSelection: GraphRangeSelection | null;
+  rangePickerActive: boolean;
+  snapshot: GraphSnapshot | null;
+}): {
+  shouldUpdate: boolean;
+  selectedCommitOid: string | null;
+  userHasSelected: boolean;
+} {
+  const {
+    prevOrientation,
+    nextOrientation,
+    selectedCommitOid,
+    rangeSelection,
+    rangePickerActive,
+    snapshot,
+  } = params;
+  if (
+    prevOrientation === "vertical" &&
+    nextOrientation === "horizontal" &&
+    !rangeSelection &&
+    !rangePickerActive
+  ) {
+    return { shouldUpdate: true, selectedCommitOid: null, userHasSelected: false };
+  }
+  if (
+    prevOrientation === "horizontal" &&
+    nextOrientation === "vertical" &&
+    !selectedCommitOid &&
+    !rangeSelection &&
+    snapshot
+  ) {
+    const headOrFirst =
+      snapshot.commits.find((c) => isCommitHead(c))?.oid ?? snapshot.commits[0]?.oid ?? null;
+    return { shouldUpdate: true, selectedCommitOid: headOrFirst, userHasSelected: false };
+  }
+  return { shouldUpdate: false, selectedCommitOid, userHasSelected: false };
+}
+
+export function dispatchGraphRangeBriefMe(params: {
+  commits: CommitNode[];
+  range: GraphRangeSelection;
+  onBriefMe?: (target?: DiffTarget, context?: GraphBriefingContext) => void;
+}): void {
+  if (!params.onBriefMe) return;
+  params.onBriefMe(
+    {
+      kind: "range",
+      base_oid: params.range.baseOid,
+      head_oid: params.range.headOid,
+    },
+    buildGraphRangeBriefingContext(params.commits, params.range),
+  );
 }
 
 const INITIAL_COLLAPSED_SECTIONS: Record<SidebarSectionKey, boolean> = {
@@ -118,6 +296,8 @@ export function GraphScreen({
   onWorktreesMutated,
   recentReposOverride,
   snapshotOverride,
+  initialSelectedCommitOid,
+  initialRangeSelection,
   detailOverride,
   rangeDetailOverride,
 }: GraphScreenProps) {
@@ -139,6 +319,9 @@ export function GraphScreen({
     setLocalOrientation(orientation);
   }, [orientation]);
   const effectiveOrientation = onChangeOrientation ? orientation : localOrientation;
+  const effectiveOrientationRef = useRef<TreeOrientation>(effectiveOrientation);
+  effectiveOrientationRef.current = effectiveOrientation;
+  const prevOrientationRef = useRef<TreeOrientation>(effectiveOrientation);
 
   const handleChangeOrientation = useCallback(
     (next: TreeOrientation) => {
@@ -171,14 +354,25 @@ export function GraphScreen({
     INITIAL_COLLAPSED_SECTIONS,
   );
 
-  const [selectedCommitOid, setSelectedCommitOid] = useState<string | null>(() => {
-    if (!snapshotOverride) return null;
-    return (
-      snapshotOverride.commits.find((c) => isCommitHead(c))?.oid ??
-      snapshotOverride.commits[0]?.oid ??
-      null
-    );
-  });
+  const [userHasSelected, setUserHasSelected] = useState<boolean>(
+    () => initialSelectedCommitOid !== undefined || Boolean(initialRangeSelection),
+  );
+  const userHasSelectedRef = useRef<boolean>(userHasSelected);
+  userHasSelectedRef.current = userHasSelected;
+
+  const [selectedCommitOid, setSelectedCommitOid] = useState<string | null>(() =>
+    resolveInitialSelectedCommitOid({
+      snapshot: snapshotOverride,
+      orientation: effectiveOrientation,
+      initialSelectedCommitOid,
+      initialRangeSelection,
+    }),
+  );
+  const [rangeSelection, setRangeSelection] = useState<GraphRangeSelection | null>(
+    () => initialRangeSelection ?? null,
+  );
+  const [rangePickerActive, setRangePickerActive] = useState<boolean>(false);
+  const [rangeAnchorOid, setRangeAnchorOid] = useState<string | null>(null);
   const [activeRefName, setActiveRefName] = useState<string | null>(null);
   const [scrollRequest, setScrollRequest] = useState<{
     oid: string;
@@ -223,6 +417,15 @@ export function GraphScreen({
     setDetailCache({});
     setRangeCache({});
     setCompareMode(false);
+    setRangeSelection(initialRangeSelection ?? null);
+    setRangePickerActive(false);
+    setRangeAnchorOid(null);
+    setUserHasSelected(initialSelectedCommitOid !== undefined || Boolean(initialRangeSelection));
+    setSelectedCommitOid(
+      initialSelectedCommitOid !== undefined
+        ? initialSelectedCommitOid
+        : (initialRangeSelection?.headOid ?? null),
+    );
     setActiveRefName(null);
     setSnapshotError(null);
     setDetailError(null);
@@ -233,7 +436,28 @@ export function GraphScreen({
     setInternalWorktrees(null);
     setCleanupModalOpen(false);
     setCleanupBranchFilter(null);
-  }, [activeRepoPath]);
+  }, [activeRepoPath, initialSelectedCommitOid, initialRangeSelection]);
+
+  // Clear horizontal single-commit selection when switching vertical -> horizontal (unless range is active)
+  useEffect(() => {
+    const prev = prevOrientationRef.current;
+    prevOrientationRef.current = effectiveOrientation;
+    const transition = resolveSelectionAfterOrientationSwitch({
+      prevOrientation: prev,
+      nextOrientation: effectiveOrientation,
+      selectedCommitOid,
+      rangeSelection,
+      rangePickerActive,
+      snapshot,
+    });
+    if (!transition.shouldUpdate) return;
+    setSelectedCommitOid(transition.selectedCommitOid);
+    setUserHasSelected(transition.userHasSelected);
+    if (effectiveOrientation === "horizontal") {
+      setActiveRefName(null);
+      setCompareMode(false);
+    }
+  }, [effectiveOrientation, selectedCommitOid, rangeSelection, rangePickerActive, snapshot]);
 
   // Open WorktreeCleanupModal when triggered externally (e.g. after PR merge/close)
   useEffect(() => {
@@ -251,13 +475,19 @@ export function GraphScreen({
       setSnapshot(snapshotOverride);
       setSnapshotLoading(false);
       setSnapshotError(null);
-      setSelectedCommitOid((prev) =>
-        prev && snapshotOverride.commits.some((c) => c.oid === prev)
-          ? prev
-          : (snapshotOverride.commits.find((c) => isCommitHead(c))?.oid ??
-            snapshotOverride.commits[0]?.oid ??
-            null),
-      );
+      setSelectedCommitOid((prev) => {
+        if (prev && snapshotOverride.commits.some((c) => c.oid === prev)) {
+          return prev;
+        }
+        if (effectiveOrientationRef.current === "horizontal" && !userHasSelectedRef.current) {
+          return null;
+        }
+        return (
+          snapshotOverride.commits.find((c) => isCommitHead(c))?.oid ??
+          snapshotOverride.commits[0]?.oid ??
+          null
+        );
+      });
       return;
     }
 
@@ -280,6 +510,9 @@ export function GraphScreen({
         setSelectedCommitOid((prev) => {
           if (prev && nextSnapshot.commits.some((c) => c.oid === prev)) {
             return prev;
+          }
+          if (effectiveOrientationRef.current === "horizontal" && !userHasSelectedRef.current) {
+            return null;
           }
           return (
             nextSnapshot.commits.find((c) => isCommitHead(c))?.oid ??
@@ -475,11 +708,22 @@ export function GraphScreen({
     };
   }, [detailOverride, selectedCommitOid, detailCache, isLiveRepo, activeRepo]);
 
-  // Fetch range detail when Compare mode is enabled
-  const rangeKey = compareTarget ? `${compareTarget.baseOid}..${compareTarget.headOid}` : null;
+  // Fetch range detail automatically when rangeSelection or Compare mode is active
+  const activeRangeTarget = useMemo(
+    () =>
+      rangeSelection
+        ? { baseOid: rangeSelection.baseOid, headOid: rangeSelection.headOid }
+        : compareMode && compareTarget
+          ? { baseOid: compareTarget.baseOid, headOid: compareTarget.headOid }
+          : null,
+    [rangeSelection, compareMode, compareTarget],
+  );
+  const rangeKey = activeRangeTarget
+    ? `${activeRangeTarget.baseOid}..${activeRangeTarget.headOid}`
+    : null;
 
   useEffect(() => {
-    if (rangeDetailOverride || !compareMode || !compareTarget || !rangeKey) {
+    if (rangeDetailOverride || !activeRangeTarget || !rangeKey) {
       return;
     }
     if (rangeCache[rangeKey]) {
@@ -495,7 +739,7 @@ export function GraphScreen({
     setRangeLoading(true);
     setRangeError(null);
 
-    void fetchRangeDetail(activeRepo.path, compareTarget.baseOid, compareTarget.headOid)
+    void fetchRangeDetail(activeRepo.path, activeRangeTarget.baseOid, activeRangeTarget.headOid)
       .then((detail) => {
         if (cancelled) return;
         setRangeCache((prev) => ({
@@ -516,14 +760,67 @@ export function GraphScreen({
     return () => {
       cancelled = true;
     };
+  }, [rangeDetailOverride, activeRangeTarget, rangeKey, rangeCache, isLiveRepo, activeRepo]);
+
+  const clearSelectionAndRange = useCallback(() => {
+    setRangeSelection(null);
+    setRangePickerActive(false);
+    setRangeAnchorOid(null);
+    setSelectedCommitOid(null);
+    setActiveRefName(null);
+    setCompareMode(false);
+    setUserHasSelected(false);
+  }, []);
+
+  const clearRangeOnly = useCallback(() => {
+    setRangeSelection(null);
+    setRangePickerActive(false);
+    setRangeAnchorOid(null);
+    setActiveRefName(null);
+    if (effectiveOrientationRef.current === "horizontal") {
+      setSelectedCommitOid(null);
+      setUserHasSelected(false);
+    }
+  }, []);
+
+  // Esc key cancels range picker or clears active range/commit selection
+  useEffect(() => {
+    if (typeof window === "undefined" || cleanupModalOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      if (activeInlineForm !== null) {
+        setActiveInlineForm(null);
+        return;
+      }
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (rangePickerActive) {
+        setRangePickerActive(false);
+        setRangeAnchorOid(null);
+        return;
+      }
+      if (rangeSelection !== null || selectedCommitOid !== null || compareMode) {
+        clearSelectionAndRange();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
   }, [
-    rangeDetailOverride,
+    cleanupModalOpen,
+    activeInlineForm,
+    rangePickerActive,
+    rangeSelection,
+    selectedCommitOid,
     compareMode,
-    compareTarget,
-    rangeKey,
-    rangeCache,
-    isLiveRepo,
-    activeRepo,
+    clearSelectionAndRange,
   ]);
 
   const handleToggleSection = useCallback((section: SidebarSectionKey) => {
@@ -533,23 +830,93 @@ export function GraphScreen({
     }));
   }, []);
 
-  const handleSelectCommit = useCallback((commit: CommitNode) => {
-    setSelectedCommitOid(commit.oid);
-    setActiveRefName(null);
-    setCompareMode(false);
-    setInspectorOpen(true);
-  }, []);
+  const handleSelectCommit = useCallback(
+    (commit: CommitNode, options?: { shiftKey?: boolean }) => {
+      const commits = snapshot?.commits ?? [];
+      const refs = snapshot?.refs ?? [];
+      const transition = resolveCommitClickTransition({
+        commits,
+        refs,
+        clickedCommit: commit,
+        shiftKey: Boolean(options?.shiftKey),
+        rangePickerActive,
+        rangeAnchorOid,
+        selectedCommitOid,
+      });
+      setSelectedCommitOid(transition.selectedCommitOid);
+      setRangeSelection(transition.rangeSelection);
+      setRangePickerActive(transition.rangePickerActive);
+      setRangeAnchorOid(transition.rangeAnchorOid);
+      setUserHasSelected(true);
+      setActiveRefName(null);
+      setCompareMode(false);
+      setInspectorOpen(true);
+    },
+    [snapshot, rangePickerActive, rangeAnchorOid, selectedCommitOid],
+  );
 
-  const handleSelectRef = useCallback((refItem: RefItem) => {
-    setActiveRefName(refItem.name);
-    setSelectedCommitOid(refItem.target_oid);
-    setCompareMode(false);
-    setInspectorOpen(true);
-    setScrollRequest((prev) => ({
-      oid: refItem.target_oid,
-      nonce: (prev?.nonce ?? 0) + 1,
-    }));
-  }, []);
+  const handleSelectRangeToHead = useCallback(
+    (fromOid: string) => {
+      if (!snapshot) return;
+      const transition = resolveRangeToHeadTransition({
+        commits: snapshot.commits,
+        refs: snapshot.refs,
+        fromOid,
+        headCommitOid,
+      });
+      setSelectedCommitOid(transition.selectedCommitOid);
+      setRangeSelection(transition.rangeSelection);
+      setRangePickerActive(false);
+      setRangeAnchorOid(null);
+      setUserHasSelected(true);
+      setActiveRefName(null);
+      setCompareMode(false);
+      setInspectorOpen(true);
+    },
+    [snapshot, headCommitOid],
+  );
+
+  const handleCompareTagWithPrevious = useCallback(
+    (refItem: RefItem) => {
+      if (!snapshot) return;
+      const tagRange = resolvePreviousTagRange(snapshot.commits, snapshot.refs, refItem);
+      setActiveRefName(refItem.name);
+      setSelectedCommitOid(refItem.target_oid);
+      setRangeSelection(tagRange);
+      setRangePickerActive(false);
+      setRangeAnchorOid(null);
+      setUserHasSelected(true);
+      setCompareMode(false);
+      setInspectorOpen(true);
+      setScrollRequest((prev) => ({
+        oid: refItem.target_oid,
+        nonce: (prev?.nonce ?? 0) + 1,
+      }));
+    },
+    [snapshot],
+  );
+
+  const handleSelectRef = useCallback(
+    (refItem: RefItem) => {
+      if (refItem.kind === "tag") {
+        handleCompareTagWithPrevious(refItem);
+        return;
+      }
+      setActiveRefName(refItem.name);
+      setSelectedCommitOid(refItem.target_oid);
+      setRangeSelection(null);
+      setRangePickerActive(false);
+      setRangeAnchorOid(null);
+      setUserHasSelected(true);
+      setCompareMode(false);
+      setInspectorOpen(true);
+      setScrollRequest((prev) => ({
+        oid: refItem.target_oid,
+        nonce: (prev?.nonce ?? 0) + 1,
+      }));
+    },
+    [handleCompareTagWithPrevious],
+  );
 
   const handleJumpToHead = useCallback(() => {
     if (!headCommitOid) return;
@@ -557,14 +924,30 @@ export function GraphScreen({
       setSearchQuery("");
     }
     setActiveRefName(null);
+    setRangeSelection(null);
+    setRangePickerActive(false);
+    setRangeAnchorOid(null);
     setCompareMode(false);
     setSelectedCommitOid(headCommitOid);
+    setUserHasSelected(true);
     setInspectorOpen(true);
     setScrollRequest((prev) => ({
       oid: headCommitOid,
       nonce: (prev?.nonce ?? 0) + 1,
     }));
   }, [headCommitOid, searchQuery, filteredCommits]);
+
+  const handleToggleRangePicker = useCallback(() => {
+    setRangePickerActive((prev) => {
+      const next = !prev;
+      if (!next) {
+        setRangeAnchorOid(null);
+      } else {
+        setRangeAnchorOid(selectedCommitOid);
+      }
+      return next;
+    });
+  }, [selectedCommitOid]);
 
   const handleOpenWorkingTreeDiff = useCallback(() => {
     onOpenDiff({ kind: "working_tree" });
@@ -938,6 +1321,22 @@ export function GraphScreen({
   const activeRangeDetail =
     rangeDetailOverride ?? (rangeKey ? (rangeCache[rangeKey] ?? null) : null);
 
+  const rangeBriefingContext = useMemo(
+    () =>
+      snapshot && rangeSelection
+        ? buildGraphRangeBriefingContext(snapshot.commits, rangeSelection)
+        : null,
+    [snapshot, rangeSelection],
+  );
+
+  const rangeAnchorCommit = useMemo(
+    () =>
+      rangeAnchorOid && snapshot
+        ? (snapshot.commits.find((c) => c.oid === rangeAnchorOid) ?? null)
+        : null,
+    [rangeAnchorOid, snapshot],
+  );
+
   // When snapshot === null and not currently loading, render WelcomeRepoHub (or error recovery)
   if (snapshot === null) {
     if (snapshotLoading) {
@@ -1023,6 +1422,7 @@ export function GraphScreen({
         collapsedSections={collapsedSections}
         onToggleSection={handleToggleSection}
         onSelectRef={handleSelectRef}
+        onCompareTagWithPrevious={handleCompareTagWithPrevious}
         onOpenWorkingTreeDiff={handleOpenWorkingTreeDiff}
         onSelectPrIssue={handleSelectPrIssue}
         onCheckoutRef={handleCheckoutRef}
@@ -1051,6 +1451,21 @@ export function GraphScreen({
           filteredCommitCount={filteredCommits.length}
           hasHeadCommit={headCommitOid !== null}
           onJumpToHead={handleJumpToHead}
+          rangePickerActive={rangePickerActive}
+          rangeAnchorLabel={rangeAnchorCommit?.short_oid ?? null}
+          rangeAnchorIsHead={
+            rangeAnchorOid !== null && headCommitOid !== null && rangeAnchorOid === headCommitOid
+          }
+          onToggleRangePicker={handleToggleRangePicker}
+          onSelectRangeToHead={() => {
+            if (rangeAnchorOid) {
+              handleSelectRangeToHead(rangeAnchorOid);
+            }
+          }}
+          onCancelRangePicker={() => {
+            setRangePickerActive(false);
+            setRangeAnchorOid(null);
+          }}
           isDirty={isDirty}
           stagedCount={stagedCount}
           unstagedCount={unstagedCount}
@@ -1076,6 +1491,110 @@ export function GraphScreen({
           onChangeActiveInlineForm={setActiveInlineForm}
           mutationBusy={mutationBusy || syncBusyAction !== null}
         />
+
+        {rangeSelection && (
+          <div
+            data-testid="graph-range-banner"
+            className={`flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-3 py-2 text-xs ${
+              rangeSelection.scenario === "release_notes"
+                ? "border-[var(--gb-amber)]/40 bg-[var(--gb-amber)]/10"
+                : "border-[var(--gb-teal)]/40 bg-[var(--gb-teal)]/10"
+            }`}
+          >
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              {rangeSelection.scenario === "release_notes" ? (
+                <Tag className="h-3.5 w-3.5 shrink-0 text-[var(--gb-amber)]" />
+              ) : (
+                <GitCompareArrows className="h-3.5 w-3.5 shrink-0 text-[var(--gb-teal)]" />
+              )}
+              <span
+                className={`shrink-0 rounded border px-1.5 py-0.5 text-[10.5px] font-semibold ${
+                  rangeSelection.scenario === "release_notes"
+                    ? "border-[var(--gb-amber)]/50 bg-[var(--gb-amber)]/20 text-[#fde68a]"
+                    : "border-[var(--gb-teal)]/50 bg-[var(--gb-teal)]/20 text-[var(--gb-teal)]"
+                }`}
+              >
+                {rangeSelection.scenario === "release_notes"
+                  ? "リリース変更点"
+                  : "範囲キャッチアップ"}
+              </span>
+              <span className="truncate font-mono text-[11.5px] font-semibold text-[var(--gb-fg)]">
+                {rangeSelection.scenario === "release_notes"
+                  ? `リリース差分: ${rangeSelection.baseLabel} .. ${rangeSelection.headLabel}`
+                  : `${rangeSelection.baseLabel} .. ${rangeSelection.headLabel}`}
+              </span>
+              <span className="shrink-0 font-mono text-[11px] text-[var(--gb-muted)]">
+                {rangeSelection.commitCount} commits
+              </span>
+              {rangeBriefingContext && (rangeBriefingContext.detectedPrCount ?? 0) > 0 && (
+                <span className="shrink-0 rounded border border-[var(--gb-border)] bg-[var(--gb-bg)]/60 px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--gb-fg)]">
+                  {rangeBriefingContext.detectedPrCount} PRs
+                </span>
+              )}
+              {rangeLoading && !activeRangeDetail ? (
+                <span className="flex items-center gap-1 text-[11px] text-[var(--gb-muted)]">
+                  <Loader2 className="h-3 w-3 animate-spin text-[var(--gb-primary)]" />
+                  <span>統計を取得中...</span>
+                </span>
+              ) : activeRangeDetail ? (
+                <span className="flex shrink-0 items-center gap-1.5 font-mono text-[11px] text-[var(--gb-muted)]">
+                  <span>{activeRangeDetail.changed_files_count} files</span>
+                  <span className="text-[var(--gb-success)]">+{activeRangeDetail.additions}</span>
+                  <span className="text-[var(--gb-error)]">-{activeRangeDetail.deletions}</span>
+                </span>
+              ) : rangeError ? (
+                <span className="truncate text-[11px] text-[var(--gb-error)]">{rangeError}</span>
+              ) : null}
+            </div>
+
+            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                data-testid="graph-range-brief-me-btn"
+                disabled={!onBriefMe}
+                onClick={() => {
+                  dispatchGraphRangeBriefMe({
+                    commits: snapshot.commits,
+                    range: rangeSelection,
+                    onBriefMe,
+                  });
+                }}
+                title={
+                  onBriefMe
+                    ? "この範囲の変更を AI がシナリオに合わせて要約・案内します"
+                    : "AI ブリーフィング接続準備中"
+                }
+                className={`flex items-center gap-1 rounded-md border border-[var(--gb-teal)]/50 bg-[var(--gb-teal)]/20 px-2.5 py-1 text-xs font-semibold text-[var(--gb-teal)] ${
+                  onBriefMe ? "hover:bg-[var(--gb-teal)]/30" : "opacity-80"
+                }`}
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                <span>この範囲を Brief Me</span>
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  onOpenDiff({
+                    kind: "range",
+                    base_oid: rangeSelection.baseOid,
+                    head_oid: rangeSelection.headOid,
+                  })
+                }
+                className="rounded-md bg-[var(--gb-primary)] px-2.5 py-1 text-xs font-semibold text-white hover:opacity-90"
+              >
+                Diff を見る
+              </button>
+              <button
+                type="button"
+                onClick={clearRangeOnly}
+                className="flex items-center gap-1 rounded-md border border-[var(--gb-border)] bg-[var(--gb-surface)] px-2 py-1 text-xs text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
+              >
+                <X className="h-3 w-3" />
+                <span>解除</span>
+              </button>
+            </div>
+          </div>
+        )}
 
         {snapshotError && (
           <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--gb-error)]/40 bg-[var(--gb-error)]/15 px-3 py-1.5 text-xs text-[var(--gb-error)]">
@@ -1113,6 +1632,8 @@ export function GraphScreen({
               scrollRequest={scrollRequest}
               hasMore={snapshot.has_more && searchQuery.trim().length === 0}
               loadingMore={snapshotLoading}
+              rangeSelection={rangeSelection}
+              rangeAnchorOid={rangeAnchorOid}
               onSelectCommit={handleSelectCommit}
               onLoadMore={() => setLimit((prev) => prev + 500)}
             />
@@ -1120,15 +1641,27 @@ export function GraphScreen({
               open={inspectorOpen}
               onToggleOpen={() => setInspectorOpen((prev) => !prev)}
               selectedCommit={selectedCommit}
+              isHeadCommit={
+                selectedCommit !== null &&
+                headCommitOid !== null &&
+                selectedCommit.oid === headCommitOid
+              }
               commitDetail={activeCommitDetail}
               detailLoading={detailLoading}
               detailError={detailError}
               compareMode={compareMode}
               compareTarget={compareTarget}
+              rangeSelection={rangeSelection}
+              rangeBriefingContext={rangeBriefingContext}
               rangeDetail={activeRangeDetail}
               rangeLoading={rangeLoading}
               rangeError={rangeError}
-              onToggleCompare={() => setCompareMode((prev) => !prev)}
+              onToggleCompare={() => {
+                setRangeSelection(null);
+                setCompareMode((prev) => !prev);
+              }}
+              onSelectRangeToHead={handleSelectRangeToHead}
+              onClearRange={clearRangeOnly}
               onOpenDiff={onOpenDiff}
               onOpenFileDiff={onOpenFileDiff}
               onBriefMe={onBriefMe}
@@ -1143,15 +1676,23 @@ export function GraphScreen({
             commits={filteredCommits}
             refs={snapshot.refs}
             selectedCommitOid={selectedCommitOid}
+            headCommitOid={headCommitOid}
             scrollRequest={scrollRequest}
             commitDetail={activeCommitDetail}
             detailLoading={detailLoading}
             compareMode={compareMode}
             compareTarget={compareTarget}
+            rangeSelection={rangeSelection}
+            rangeAnchorOid={rangeAnchorOid}
             rangeDetail={activeRangeDetail}
             rangeLoading={rangeLoading}
             onSelectCommit={handleSelectCommit}
-            onToggleCompare={() => setCompareMode((prev) => !prev)}
+            onClearSelection={clearSelectionAndRange}
+            onSelectRangeToHead={handleSelectRangeToHead}
+            onToggleCompare={() => {
+              setRangeSelection(null);
+              setCompareMode((prev) => !prev);
+            }}
             onOpenDiff={onOpenDiff}
             onBriefMe={onBriefMe}
           />
