@@ -68,6 +68,8 @@ export const commands = {
 	stopAndTranscribeVoice: (recordingId: string, initialPrompt: string | null, options?: InvokeOptions) => __TAURI_INVOKE<TranscriptionResult_Serialize>("stop_and_transcribe_voice", { recordingId, initialPrompt }, options),
 	cancelVoiceRecording: (recordingId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("cancel_voice_recording", { recordingId }, options),
 	getAgentBotStatus: (options?: InvokeOptions) => __TAURI_INVOKE<AgentBotStatus_Serialize>("get_agent_bot_status", undefined, options),
+	/**  Open the installation flow for a GitHub App without accepting an arbitrary external URL. */
+	openAgentInstallation: (url: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("open_agent_installation", { url }, options),
 	refreshAgentBotStatus: (options?: InvokeOptions) => __TAURI_INVOKE<AgentBotStatus_Serialize>("refresh_agent_bot_status", undefined, options),
 	startGithubAppManifestSetup: (request: StartManifestSetupRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<AgentBotStatus_Serialize>("start_github_app_manifest_setup", { request }, options),
 	cancelGithubAppManifestSetup: (options?: InvokeOptions) => __TAURI_INVOKE<null>("cancel_github_app_manifest_setup", undefined, options),

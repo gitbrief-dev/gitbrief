@@ -26,6 +26,7 @@ import type {
   StartManifestSetupRequest,
   TestAgentBotTokenResult,
 } from "../../generated/bindings";
+import { commands } from "../../generated/bindings";
 import {
   buildRegisterManualAppRequest,
   buildStartManifestSetupRequest,
@@ -674,18 +675,23 @@ export function AgentBotSetupModal({
                 {/* Secondary actions: All repositories install link, manual form toggle, disconnect */}
                 <div className="flex flex-wrap items-center gap-2">
                   {installAllUrl ? (
-                    <a
-                      href={installAllUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setError(null);
+                        void commands
+                          .openAgentInstallation(installAllUrl)
+                          .catch((err) => setError(formatAgentAuthError(err)));
+                      }}
                       data-testid="agent-install-all-repos-link"
                       className="inline-flex items-center gap-1.5 rounded-md border border-[var(--gb-teal)]/50 bg-[var(--gb-teal)]/15 px-3 py-1.5 font-medium text-[11px] text-[var(--gb-teal)] transition-colors hover:bg-[var(--gb-teal)]/25"
                     >
                       <ExternalLink className="h-3 w-3 shrink-0" />
                       <span>All repositories 導入・確認</span>
-                    </a>
+                    </button>
                   ) : (
                     <span
+                      title="GitHub App の作成または手動登録が必要です"
                       data-testid="agent-install-all-repos-disabled"
                       className="inline-flex items-center gap-1.5 rounded-md border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-3 py-1.5 text-[11px] text-[var(--gb-muted)] opacity-60"
                     >
