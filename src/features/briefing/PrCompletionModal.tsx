@@ -109,13 +109,20 @@ export function PrCompletionModal({
   const [error, setError] = useState<string | null>(null);
   const [actionResult, setActionResult] = useState<PrActionResult | null>(initialActionResult);
 
+  const targetPrNumber = prItem?.number ?? null;
   const approval = resolvePrApprovalEligibility(prItem, agentBotStatus);
   const effectiveVerdict: PrReviewVerdict =
     !approval.canApprove && verdict === "approve" ? "comment" : verdict;
 
   useEffect(() => {
     setActionResult(initialActionResult);
-  }, [initialActionResult]);
+    if (!isOpen && targetPrNumber === null) return;
+    setError(null);
+    setReviewBody("");
+    setCloseComment("");
+    setSubmittingAction(null);
+    setVerdict("approve");
+  }, [isOpen, targetPrNumber, initialActionResult]);
 
   useEffect(() => {
     if (!approval.canApprove && verdict === "approve") {

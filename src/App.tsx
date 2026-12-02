@@ -1691,8 +1691,8 @@ export function App() {
   return (
     <div className="relative flex h-screen flex-col overflow-hidden bg-[var(--gb-bg)] text-[var(--gb-fg)]">
       {/* Shared Top Toolbar */}
-      <header className="relative flex h-11 shrink-0 items-center justify-between gap-1.5 border-b border-[var(--gb-border)] bg-[var(--gb-surface)] px-2 xl:gap-2 xl:px-3">
-        <div className="flex min-w-0 shrink-0 items-center gap-1.5 xl:gap-2">
+      <header className="relative flex min-h-11 shrink-0 flex-wrap items-center justify-between gap-x-1.5 gap-y-1 border-b border-[var(--gb-border)] bg-[var(--gb-surface)] px-2 py-1 2xl:h-11 2xl:flex-nowrap 2xl:gap-2 2xl:px-3 2xl:py-0">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5 xl:gap-2">
           <button
             type="button"
             onClick={() => setScreen("graph")}
@@ -1700,14 +1700,14 @@ export function App() {
             title="Graph ビューへ移動"
           >
             <GitBriefLogo className="h-5 w-5" />
-            <span>GitBrief</span>
+            <span className="hidden sm:inline">GitBrief</span>
           </button>
 
           {repo && (
             <button
               type="button"
               onClick={() => setRepoPickerOpen((prev) => !prev)}
-              className="hidden max-w-24 truncate rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--gb-muted)] hover:border-[var(--gb-primary)] hover:text-[var(--gb-fg)] sm:inline-block xl:max-w-40 xl:px-2"
+              className="hidden max-w-20 truncate rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--gb-muted)] hover:border-[var(--gb-primary)] hover:text-[var(--gb-fg)] sm:inline-block 2xl:max-w-40 xl:px-2"
               title={`${repo.path}（クリックでリポジトリ切替 / Welcome Hub）`}
             >
               {repo.name}
@@ -1790,7 +1790,7 @@ export function App() {
             aria-label="リポジトリを開く / 切替 / Clone"
           >
             <FolderOpen className="h-3.5 w-3.5 text-[var(--gb-teal)]" />
-            <span className="hidden xl:inline">{repo ? "切替" : "Open"}</span>
+            <span className="hidden 2xl:inline">{repo ? "切替" : "Open"}</span>
           </button>
 
           {repoPickerOpen && (
@@ -1872,7 +1872,7 @@ export function App() {
         </div>
 
         {/* Contextual Center Controls */}
-        <div className="flex shrink-0 items-center gap-1.5 text-xs xl:gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs xl:gap-2">
           {screen === "graph" ? (
             <div className="flex shrink-0 items-center rounded-md border border-[var(--gb-border)] bg-[var(--gb-elevated)] p-0.5">
               <button
@@ -1924,8 +1924,8 @@ export function App() {
                   Unified
                 </button>
               </div>
-              <span className="shrink-0 whitespace-nowrap rounded-full border border-[var(--gb-success)]/40 bg-[var(--gb-success)]/15 px-2 py-0.5 text-[11px] font-medium text-[var(--gb-success)] xl:px-2.5 xl:text-xs">
-                <span className="hidden xl:inline">FULL MODULE · </span>0 LINES HIDDEN
+              <span className="hidden shrink-0 whitespace-nowrap rounded-full border border-[var(--gb-success)]/40 bg-[var(--gb-success)]/15 px-2 py-0.5 text-[11px] font-medium text-[var(--gb-success)] sm:inline-block 2xl:px-2.5 2xl:text-xs">
+                <span className="hidden 2xl:inline">FULL MODULE · </span>0 LINES HIDDEN
               </span>
               <div className="flex shrink-0 items-center gap-0.5 whitespace-nowrap rounded-md border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--gb-fg)] xl:gap-1 xl:px-2">
                 <span>
@@ -1957,7 +1957,7 @@ export function App() {
         </div>
 
         {/* Right: AI Subscription Selector, PR Completion & Brief Me */}
-        <div className="flex shrink-0 items-center gap-1.5 xl:gap-2">
+        <div className="flex min-w-0 flex-wrap items-center justify-end gap-1.5 xl:gap-2">
           <AiProviderPill
             provider={provider}
             modelId={modelId}
@@ -1989,7 +1989,7 @@ export function App() {
                 agentBotConfigured ? "text-[var(--gb-teal)]" : "text-[var(--gb-muted)]"
               }`}
             />
-            <span className="hidden md:inline">
+            <span className="hidden max-w-28 truncate md:inline">
               {agentBotConfigured ? (agentBotStatus?.app_slug ?? "Bot 連携中") : "Bot 設定"}
             </span>
             <span className="md:hidden">Bot</span>
@@ -1999,7 +1999,7 @@ export function App() {
               type="button"
               onClick={() => handleOpenPrCompletion(primaryPrItem)}
               data-testid="topbar-pr-completion-btn"
-              className="hidden shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--gb-teal)]/45 bg-[var(--gb-teal)]/15 px-2 py-1 text-xs font-medium text-teal-200 hover:bg-[var(--gb-teal)]/25 md:inline-flex"
+              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--gb-teal)]/45 bg-[var(--gb-teal)]/15 px-2 py-1 text-xs font-medium text-teal-200 hover:bg-[var(--gb-teal)]/25"
               title={`PR #${primaryPrItem.number} のレビュー提出・マージ・クローズ`}
             >
               <GitPullRequest className="h-3.5 w-3.5 text-[var(--gb-teal)]" />
@@ -2021,7 +2021,7 @@ export function App() {
             <span>
               {tourIsActive ? "Brief Me (案内中)" : "Brief Me"}
               {!tourIsActive && primaryGhNumber !== undefined && (
-                <span className="hidden xl:inline"> (#{primaryGhNumber})</span>
+                <span className="hidden 2xl:inline"> (#{primaryGhNumber})</span>
               )}
             </span>
           </button>
