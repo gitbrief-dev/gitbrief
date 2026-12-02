@@ -709,10 +709,13 @@ export function App() {
           repo_path: activeRepoPath,
           target: targetOverride ?? tourRootTargetRef.current,
           commit_oid: commitOid,
+          unit_target: entry.step.unit_target ?? null,
+          unit_label: entry.step.short_oid,
           pr_number:
-            snapshotTour.selectedGhItem?.kind === "pull_request"
+            entry.step.pr_number ??
+            (snapshotTour.selectedGhItem?.kind === "pull_request"
               ? snapshotTour.selectedGhItem.number
-              : null,
+              : null),
           issue_number:
             snapshotTour.selectedGhItem?.kind === "issue"
               ? snapshotTour.selectedGhItem.number
@@ -917,6 +920,8 @@ export function App() {
           scope: params.scope,
           mode: params.mode,
           granularity: params.granularity,
+          scenario: "pr_review",
+          range_label: null,
           provider,
           model_id: modelId,
           effort,

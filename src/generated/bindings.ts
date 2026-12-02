@@ -82,7 +82,7 @@ export type AppError = { code: "repo_not_found"; message: string } | { code: "gi
 
 export type BriefingGenerationMode = "on_demand" | "eager_all";
 
-export type BriefingGranularity = "by_file" | "by_commit";
+export type BriefingGranularity = "by_file" | "by_commit" | "by_pull_request";
 
 export type BriefingHighlight = BriefingHighlight_Serialize | BriefingHighlight_Deserialize;
 
@@ -117,6 +117,8 @@ export type BriefingRequest_Serialize = {
 	model_id: string,
 	effort: EffortLevel,
 };
+
+export type BriefingScenario = "pr_review" | "catch_up_range" | "release_notes";
 
 export type BriefingScopeOptions = {
 	include_pr_overview: boolean,
@@ -306,6 +308,8 @@ export type CommitWalkthroughRequest_Deserialize = {
 	repo_path: string,
 	target: DiffTarget,
 	commit_oid: string,
+	unit_target?: DiffTarget | null,
+	unit_label?: string | null,
 	pr_number?: number | null,
 	issue_number?: number | null,
 	include_file_guide: boolean,
@@ -322,6 +326,8 @@ export type CommitWalkthroughRequest_Serialize = {
 	repo_path: string,
 	target: DiffTarget,
 	commit_oid: string,
+	unit_target: DiffTarget | null,
+	unit_label: string | null,
 	pr_number: number | null,
 	issue_number: number | null,
 	include_file_guide: boolean,
@@ -561,6 +567,24 @@ export type ModuleDiffStream_Serialize = {
 	minimap: MinimapMarker[],
 };
 
+export type OverviewChangeCategory = "new_feature" | "bug_fix" | "improvement" | "breaking_or_note";
+
+export type OverviewHighlightItem = OverviewHighlightItem_Serialize | OverviewHighlightItem_Deserialize;
+
+export type OverviewHighlightItem_Deserialize = {
+	category: OverviewChangeCategory,
+	title: string,
+	detail: string,
+	related_ref?: string | null,
+};
+
+export type OverviewHighlightItem_Serialize = {
+	category: OverviewChangeCategory,
+	title: string,
+	detail: string,
+	related_ref: string | null,
+};
+
 export type PostPrInlineCommentRequest = {
 	repo_path: string,
 	pr_number: number,
@@ -614,8 +638,11 @@ export type PrOverviewBriefing_Deserialize = {
 	who_and_problem: string,
 	overall_approach: string,
 	granularity: BriefingGranularity,
+	scenario: BriefingScenario,
+	granularity_note?: string | null,
+	highlights: OverviewHighlightItem_Deserialize[],
 	file_order: RecommendedFileStep[],
-	commit_order: RecommendedCommitStep[],
+	commit_order: RecommendedCommitStep_Deserialize[],
 	provider: AiProviderKind,
 	model_id: string,
 	effort: EffortLevel,
@@ -629,8 +656,11 @@ export type PrOverviewBriefing_Serialize = {
 	who_and_problem: string,
 	overall_approach: string,
 	granularity: BriefingGranularity,
+	scenario: BriefingScenario,
+	granularity_note: string | null,
+	highlights: OverviewHighlightItem_Serialize[],
 	file_order: RecommendedFileStep[],
-	commit_order: RecommendedCommitStep[],
+	commit_order: RecommendedCommitStep_Serialize[],
 	provider: AiProviderKind,
 	model_id: string,
 	effort: EffortLevel,
@@ -647,6 +677,8 @@ export type PrOverviewRequest_Deserialize = {
 	scope: BriefingScopeOptions,
 	mode: BriefingGenerationMode,
 	granularity: BriefingGranularity,
+	scenario: BriefingScenario,
+	range_label?: string | null,
 	provider: AiProviderKind,
 	model_id: string,
 	effort: EffortLevel,
@@ -660,6 +692,8 @@ export type PrOverviewRequest_Serialize = {
 	scope: BriefingScopeOptions,
 	mode: BriefingGenerationMode,
 	granularity: BriefingGranularity,
+	scenario: BriefingScenario,
+	range_label: string | null,
 	provider: AiProviderKind,
 	model_id: string,
 	effort: EffortLevel,
@@ -707,7 +741,9 @@ export type RangeDetail_Serialize = {
 	changed_files_count: number,
 };
 
-export type RecommendedCommitStep = {
+export type RecommendedCommitStep = RecommendedCommitStep_Serialize | RecommendedCommitStep_Deserialize;
+
+export type RecommendedCommitStep_Deserialize = {
 	step_index: number,
 	oid: string,
 	short_oid: string,
@@ -718,6 +754,23 @@ export type RecommendedCommitStep = {
 	changed_files_count: number,
 	additions: number,
 	deletions: number,
+	pr_number?: number | null,
+	unit_target?: DiffTarget | null,
+};
+
+export type RecommendedCommitStep_Serialize = {
+	step_index: number,
+	oid: string,
+	short_oid: string,
+	message_subject: string,
+	priority: FileStepPriority,
+	reason: string,
+	default_skip: boolean,
+	changed_files_count: number,
+	additions: number,
+	deletions: number,
+	pr_number: number | null,
+	unit_target: DiffTarget | null,
 };
 
 export type RecommendedFileStep = {

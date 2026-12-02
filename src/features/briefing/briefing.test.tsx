@@ -180,6 +180,9 @@ const SAMPLE_OVERVIEW: PrOverviewBriefing_Serialize = {
   overall_approach:
     "重い処理を裏側へ切り離しつつ、まずPR全体と追う順番を案内し、各ファイルは必要な時だけ説明を生成します。",
   granularity: "by_file",
+  scenario: "pr_review",
+  granularity_note: null,
+  highlights: [],
   commit_order: [],
   file_order: [
     {
@@ -387,6 +390,8 @@ describe("briefingModel: provider sorting, auth badges, models & anchors", () =>
       scope: DEFAULT_BRIEFING_SCOPE,
       mode: DEFAULT_BRIEFING_MODE,
       granularity: "by_file",
+      scenario: "pr_review",
+      range_label: null,
       provider: "agy",
       model_id: "gemini-2.5-pro",
       effort: "high",
@@ -1228,6 +1233,9 @@ const SAMPLE_BY_COMMIT_OVERVIEW: PrOverviewBriefing_Serialize = {
   overall_approach:
     "土台となる型定義の追加からUI実装、最後に定型更新の順でコミットごとに案内します。",
   granularity: "by_commit",
+  scenario: "pr_review",
+  granularity_note: null,
+  highlights: [],
   file_order: [],
   commit_order: [
     {
@@ -1241,6 +1249,8 @@ const SAMPLE_BY_COMMIT_OVERVIEW: PrOverviewBriefing_Serialize = {
       changed_files_count: 2,
       additions: 65,
       deletions: 12,
+      pr_number: null,
+      unit_target: null,
     },
     {
       step_index: 2,
@@ -1253,6 +1263,8 @@ const SAMPLE_BY_COMMIT_OVERVIEW: PrOverviewBriefing_Serialize = {
       changed_files_count: 1,
       additions: 120,
       deletions: 4,
+      pr_number: null,
+      unit_target: null,
     },
     {
       step_index: 3,
@@ -1265,6 +1277,8 @@ const SAMPLE_BY_COMMIT_OVERVIEW: PrOverviewBriefing_Serialize = {
       changed_files_count: 1,
       additions: 48,
       deletions: 6,
+      pr_number: null,
+      unit_target: null,
     },
   ],
   provider: "agy",
@@ -1366,6 +1380,8 @@ describe("Commit-by-commit Review Mode (Frontend Briefing)", () => {
       repo_path: "/repo/gitbrief",
       target: { kind: "range", base_oid: "main", head_oid: "HEAD" },
       commit_oid: SAMPLE_COMMIT_WALKTHROUGH_1.commit_oid,
+      unit_target: null,
+      unit_label: null,
       pr_number: 42,
       issue_number: null,
       include_file_guide: true,

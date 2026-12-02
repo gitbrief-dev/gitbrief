@@ -302,7 +302,9 @@ pub(crate) fn pr_overview_json_schema() -> String {
 pub(crate) fn pr_overview_json_schema_for_granularity(granularity: BriefingGranularity) -> String {
     let (order_field, order_key) = match granularity {
         BriefingGranularity::ByFile => ("file_order", "file_path"),
-        BriefingGranularity::ByCommit => ("commit_order", "oid"),
+        BriefingGranularity::ByCommit | BriefingGranularity::ByPullRequest => {
+            ("commit_order", "oid")
+        }
     };
 
     serde_json::json!({
@@ -520,7 +522,7 @@ pub(crate) fn build_pr_overview_prompts_for_commits(
 ロックファイル（`Cargo.lock`, `pnpm-lock.yaml` 等）、自動生成ファイル、テスト用スナップショット／フィクスチャは \
 `skip_recommended` かつ `default_skip: true` に設定し、中核の変更ファイルを先に並べてください。"
         }
-        BriefingGranularity::ByCommit => {
+        BriefingGranularity::ByCommit | BriefingGranularity::ByPullRequest => {
             "- `commit_order`: レビュアーが追うべきコミット順序の配列。`oid` には提示されたコミットの OID をそのまま使い、\
 `priority` は `must_review`（必読）/ `related`（関連）/ `skip_recommended`（定型・スキップ推奨）から選んでください。\
 土台となる設計変更や中核機能のコミットを先に並べ、定型フォーマット修正・依存ロック更新・自動生成物のみのコミットは \
@@ -558,6 +560,8 @@ pub(crate) fn build_pr_overview_prompts_for_commits(
         match request.granularity {
             BriefingGranularity::ByFile => "ファイル単位で追う",
             BriefingGranularity::ByCommit => "コミット単位で順番を決めて細かく追う",
+            BriefingGranularity::ByPullRequest =>
+                "PR単位で順番を決めて追う（スカッシュ時はコミット単位）",
         }
     );
     let _ = writeln!(
@@ -582,7 +586,7 @@ pub(crate) fn build_pr_overview_prompts_for_commits(
             let diff_summary = summarize_module_diff(diff_stream, BRIEFING_DIFF_CHAR_BUDGET);
             let _ = writeln!(prompt, "\n## 変更ファイルと差分概要\n{diff_summary}");
         }
-        BriefingGranularity::ByCommit => {
+        BriefingGranularity::ByCommit | BriefingGranularity::ByPullRequest => {
             append_commit_list_summary(&mut prompt, commits);
             let overview = summarize_file_overview(diff_stream);
             if !overview.is_empty() {
@@ -695,7 +699,7 @@ pub(crate) fn parse_pr_overview_response_for_commits(
                 reconcile_file_order(parsed.file_order, diff_stream, true),
                 Vec::new(),
             ),
-            BriefingGranularity::ByCommit => (
+            BriefingGranularity::ByCommit | BriefingGranularity::ByPullRequest => (
                 Vec::new(),
                 reconcile_commit_order(parsed.commit_order, commits, true),
             ),
@@ -713,6 +717,9 @@ pub(crate) fn parse_pr_overview_response_for_commits(
             who_and_problem,
             overall_approach,
             granularity: request.granularity,
+            scenario: request.scenario,
+            granularity_note: None,
+            highlights: Vec::new(),
             file_order,
             commit_order,
             provider: request.provider,
@@ -727,7 +734,7 @@ pub(crate) fn parse_pr_overview_response_for_commits(
             reconcile_file_order(Vec::new(), diff_stream, false),
             Vec::new(),
         ),
-        BriefingGranularity::ByCommit => (
+        BriefingGranularity::ByCommit | BriefingGranularity::ByPullRequest => (
             Vec::new(),
             reconcile_commit_order(Vec::new(), commits, false),
         ),
@@ -744,6 +751,9 @@ pub(crate) fn parse_pr_overview_response_for_commits(
         who_and_problem: fallback_who,
         overall_approach: trimmed.to_string(),
         granularity: request.granularity,
+        scenario: request.scenario,
+        granularity_note: None,
+        highlights: Vec::new(),
         file_order,
         commit_order,
         provider: request.provider,
@@ -1519,6 +1529,8 @@ fn build_commit_step(
         changed_files_count: commit.changed_files_count,
         additions: commit.additions,
         deletions: commit.deletions,
+        pr_number: None,
+        unit_target: None,
     }
 }
 

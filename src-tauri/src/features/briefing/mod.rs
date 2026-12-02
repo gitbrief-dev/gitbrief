@@ -523,7 +523,7 @@ pub(crate) fn generate_pr_overview_with_deps(
 
     let repo_root = resolve_repo_root(&request.repo_path)?;
     let commits = match request.granularity {
-        BriefingGranularity::ByCommit => {
+        BriefingGranularity::ByCommit | BriefingGranularity::ByPullRequest => {
             collect_target_commits(&request.repo_path, &request.target)?
         }
         BriefingGranularity::ByFile => Vec::new(),

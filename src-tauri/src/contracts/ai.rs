@@ -189,6 +189,33 @@ pub enum BriefingGranularity {
     #[default]
     ByFile,
     ByCommit,
+    ByPullRequest,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum BriefingScenario {
+    #[default]
+    PrReview,
+    CatchUpRange,
+    ReleaseNotes,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum OverviewChangeCategory {
+    NewFeature,
+    BugFix,
+    Improvement,
+    BreakingOrNote,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct OverviewHighlightItem {
+    pub category: OverviewChangeCategory,
+    pub title: String,
+    pub detail: String,
+    pub related_ref: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -222,6 +249,8 @@ pub struct RecommendedCommitStep {
     pub changed_files_count: u32,
     pub additions: u32,
     pub deletions: u32,
+    pub pr_number: Option<u32>,
+    pub unit_target: Option<DiffTarget>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -233,6 +262,8 @@ pub struct PrOverviewRequest {
     pub scope: BriefingScopeOptions,
     pub mode: BriefingGenerationMode,
     pub granularity: BriefingGranularity,
+    pub scenario: BriefingScenario,
+    pub range_label: Option<String>,
     pub provider: AiProviderKind,
     pub model_id: String,
     pub effort: EffortLevel,
@@ -246,6 +277,9 @@ pub struct PrOverviewBriefing {
     pub who_and_problem: String,
     pub overall_approach: String,
     pub granularity: BriefingGranularity,
+    pub scenario: BriefingScenario,
+    pub granularity_note: Option<String>,
+    pub highlights: Vec<OverviewHighlightItem>,
     pub file_order: Vec<RecommendedFileStep>,
     pub commit_order: Vec<RecommendedCommitStep>,
     pub provider: AiProviderKind,
@@ -429,6 +463,8 @@ pub struct CommitWalkthroughRequest {
     pub repo_path: String,
     pub target: DiffTarget,
     pub commit_oid: String,
+    pub unit_target: Option<DiffTarget>,
+    pub unit_label: Option<String>,
     pub pr_number: Option<u32>,
     pub issue_number: Option<u32>,
     pub include_file_guide: bool,
