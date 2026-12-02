@@ -17,12 +17,22 @@ export const commands = {
 	getModuleDiff: (request: DiffRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<ModuleDiffStream_Serialize>("get_module_diff", { request }, options),
 	/**  Phase 2 (Worker E): detect installed CLIs (`agy`, `claude`, `codex`), subscription auth readiness, and available models. */
 	listAiProviders: (options?: InvokeOptions) => __TAURI_INVOKE<ProviderStatus_Serialize[]>("list_ai_providers", undefined, options),
+	/**  Phase 2 (Worker F): fetch open PRs and Issues from `gh` CLI for the given repository. */
+	listPrIssues: (repoPath: string, options?: InvokeOptions) => __TAURI_INVOKE<GhContextItem_Serialize[]>("list_pr_issues", { repoPath }, options),
 	/**  Phase 2 (Worker F): gather Issue/PR context and generate a structured reviewer briefing. */
 	generateBriefing: (request: BriefingRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<ReviewBriefing_Serialize>("generate_briefing", { request }, options),
 	/**  Phase 2 (Worker F): answer an anchored review question or turn spoken feedback into an actionable fix plan. */
 	askReviewQuestion: (request: VoiceReviewRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<VoiceReviewReply_Serialize>("ask_review_question", { request }, options),
-	/**  Phase 2 (Worker F): transcribe recorded PCM/WAV audio locally with optional code-symbol hint prompt. */
+	/**  Phase 2 (Worker F): forward a review note/fix instruction to the selected CLI agent to edit the working tree. */
+	sendFixToAgent: (request: SendFixRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<SendFixResult_Serialize>("send_fix_to_agent", { request }, options),
+	/**  Phase 2 (Worker F): inspect local Whisper model availability in app data directory. */
+	getVoiceModelStatus: (options?: InvokeOptions) => __TAURI_INVOKE<VoiceModelStatus_Serialize>("get_voice_model_status", undefined, options),
+	/**  Phase 2 (Worker F): download the quantized Whisper model on demand with progress events. */
+	prepareVoiceModel: (options?: InvokeOptions) => __TAURI_INVOKE<VoiceModelStatus_Serialize>("prepare_voice_model", undefined, options),
+	/**  Phase 2 (Worker F): transcribe recorded PCM/WAV audio file locally with optional code-symbol hint prompt. */
 	transcribeAudio: (audioPath: string, initialPrompt: string | null, options?: InvokeOptions) => __TAURI_INVOKE<TranscriptionResult_Serialize>("transcribe_audio", { audioPath, initialPrompt }, options),
+	/**  Phase 2 (Worker F): transcribe base64-encoded WAV audio captured in WebView locally. */
+	transcribeAudioBase64: (wavBase64: string, initialPrompt: string | null, options?: InvokeOptions) => __TAURI_INVOKE<TranscriptionResult_Serialize>("transcribe_audio_base64", { wavBase64, initialPrompt }, options),
 };
 
 /* Types */
@@ -224,6 +234,26 @@ export type FullFileDiff_Serialize = {
 	rows: SplitDiffRow_Serialize[],
 };
 
+export type GhContextItem = GhContextItem_Serialize | GhContextItem_Deserialize;
+
+export type GhContextItem_Deserialize = {
+	number: number,
+	kind: GhItemKind,
+	title: string,
+	head_ref?: string | null,
+	state: string,
+};
+
+export type GhContextItem_Serialize = {
+	number: number,
+	kind: GhItemKind,
+	title: string,
+	head_ref: string | null,
+	state: string,
+};
+
+export type GhItemKind = "pull_request" | "issue";
+
 export type GraphSnapshot = GraphSnapshot_Serialize | GraphSnapshot_Deserialize;
 
 export type GraphSnapshot_Deserialize = {
@@ -379,6 +409,44 @@ export type ReviewBriefing_Serialize = {
 	session_id: string | null,
 };
 
+export type SendFixRequest = SendFixRequest_Serialize | SendFixRequest_Deserialize;
+
+export type SendFixRequest_Deserialize = {
+	repo_path: string,
+	target: DiffTarget,
+	anchor?: CodeAnchor | null,
+	instruction: string,
+	session_id?: string | null,
+	provider: AiProviderKind,
+	model_id: string,
+	effort: EffortLevel,
+};
+
+export type SendFixRequest_Serialize = {
+	repo_path: string,
+	target: DiffTarget,
+	anchor: CodeAnchor | null,
+	instruction: string,
+	session_id: string | null,
+	provider: AiProviderKind,
+	model_id: string,
+	effort: EffortLevel,
+};
+
+export type SendFixResult = SendFixResult_Serialize | SendFixResult_Deserialize;
+
+export type SendFixResult_Deserialize = {
+	summary: string,
+	session_id?: string | null,
+	applied: boolean,
+};
+
+export type SendFixResult_Serialize = {
+	summary: string,
+	session_id: string | null,
+	applied: boolean,
+};
+
 export type SplitDiffRow = SplitDiffRow_Serialize | SplitDiffRow_Deserialize;
 
 export type SplitDiffRow_Deserialize = {
@@ -420,6 +488,30 @@ export type TranscriptionResult_Serialize = {
 	text: string,
 	language: string | null,
 	duration_ms: number,
+};
+
+export type VoiceModelState = "ready" | "downloading" | "not_downloaded" | "error";
+
+export type VoiceModelStatus = VoiceModelStatus_Serialize | VoiceModelStatus_Deserialize;
+
+export type VoiceModelStatus_Deserialize = {
+	model_id: string,
+	state: VoiceModelState,
+	model_path?: string | null,
+	downloaded_bytes: number,
+	total_bytes: number,
+	progress_pct: number,
+	message?: string | null,
+};
+
+export type VoiceModelStatus_Serialize = {
+	model_id: string,
+	state: VoiceModelState,
+	model_path: string | null,
+	downloaded_bytes: number,
+	total_bytes: number,
+	progress_pct: number,
+	message: string | null,
 };
 
 export type VoiceReviewReply = VoiceReviewReply_Serialize | VoiceReviewReply_Deserialize;

@@ -28,6 +28,7 @@ interface HorizontalGraphViewProps {
   onSelectCommit: (commit: CommitNode) => void;
   onToggleCompare: () => void;
   onOpenDiff: (target?: DiffTarget) => void;
+  onBriefMe?: (target?: DiffTarget) => void;
 }
 
 const STICKY_LANE_COL_WIDTH = 208;
@@ -49,6 +50,7 @@ export function HorizontalGraphView({
   onSelectCommit,
   onToggleCompare,
   onOpenDiff,
+  onBriefMe,
 }: HorizontalGraphViewProps) {
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const rafRef = useRef<number | null>(null);
@@ -552,9 +554,29 @@ export function HorizontalGraphView({
                   </button>
                   <button
                     type="button"
-                    disabled
-                    title="Phase 2 で AI レビュー説明生成（Brief Me）を接続します"
-                    className="flex items-center gap-1 rounded-md border border-[var(--gb-teal)]/45 bg-[var(--gb-teal)]/15 px-3 py-1.5 text-xs font-semibold text-[var(--gb-teal)] opacity-85"
+                    disabled={!onBriefMe}
+                    onClick={() => {
+                      if (!onBriefMe) return;
+                      if (compareMode && compareTarget) {
+                        onBriefMe({
+                          kind: "range",
+                          base_oid: compareTarget.baseOid,
+                          head_oid: compareTarget.headOid,
+                        });
+                      } else if (selectedNode) {
+                        onBriefMe({ kind: "commit", oid: selectedNode.commit.oid });
+                      } else {
+                        onBriefMe();
+                      }
+                    }}
+                    title={
+                      onBriefMe
+                        ? "選択中のコミット／範囲を AI がレビュー説明します"
+                        : "AI ブリーフィング接続準備中"
+                    }
+                    className={`flex items-center gap-1 rounded-md border border-[var(--gb-teal)]/45 bg-[var(--gb-teal)]/15 px-3 py-1.5 text-xs font-semibold text-[var(--gb-teal)] ${
+                      onBriefMe ? "hover:bg-[var(--gb-teal)]/25" : "opacity-85"
+                    }`}
                   >
                     <Sparkles className="h-3.5 w-3.5" />
                     <span>Brief Me</span>

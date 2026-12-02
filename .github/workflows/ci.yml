@@ -26,7 +26,10 @@ jobs:
             librsvg2-dev \
             patchelf \
             pkg-config \
-            libssl-dev
+            libssl-dev \
+            cmake \
+            clang \
+            libclang-dev
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4

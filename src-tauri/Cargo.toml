@@ -29,6 +29,10 @@ tauri-specta = { version = "=2.0.0-rc.29", features = ["derive", "typescript"] }
 git2 = "0.21"
 similar = "3.2"
 dirs = "6"
+base64 = "0.22"
+hound = "3.5"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"] }
+whisper-rs = { version = "0.16", features = ["tracing_backend"] }
 tokio = { version = "1", features = ["rt-multi-thread"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json", "registry"] }

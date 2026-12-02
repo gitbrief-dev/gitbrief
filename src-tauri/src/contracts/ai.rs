@@ -111,3 +111,58 @@ pub struct TranscriptionResult {
     pub language: Option<String>,
     pub duration_ms: u32,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum GhItemKind {
+    PullRequest,
+    Issue,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct GhContextItem {
+    pub number: u32,
+    pub kind: GhItemKind,
+    pub title: String,
+    pub head_ref: Option<String>,
+    pub state: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct SendFixRequest {
+    pub repo_path: String,
+    pub target: DiffTarget,
+    pub anchor: Option<CodeAnchor>,
+    pub instruction: String,
+    pub session_id: Option<String>,
+    pub provider: AiProviderKind,
+    pub model_id: String,
+    pub effort: EffortLevel,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct SendFixResult {
+    pub summary: String,
+    pub session_id: Option<String>,
+    pub applied: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceModelState {
+    Ready,
+    Downloading,
+    NotDownloaded,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct VoiceModelStatus {
+    pub model_id: String,
+    pub state: VoiceModelState,
+    pub model_path: Option<String>,
+    pub downloaded_bytes: u32,
+    pub total_bytes: u32,
+    pub progress_pct: u32,
+    pub message: Option<String>,
+}

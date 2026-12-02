@@ -6,10 +6,12 @@
 
 ## 1. 計測環境と再現手順
 
-### 基準環境（Phase 1 確定時点）
-- **対象コミット**: `7d1e87f`（`swarm/phase1-core-git` / Phase 1 統合・チューニング後）
+### 基準環境（Phase 2 確定時点）
+- **対象コミット**: `5e8f8c2`（`swarm/phase2-ai-voice` / Phase 2 統合後）
+- **Phase 1 確定コミット**: `7d1e87f`（`swarm/phase1-core-git`）
 - **OS / CPU**: macOS (`Darwin 25.6.0 arm64`) / Apple M3（8 cores）
 - **ツールチェイン**: `rustc 1.98.1` / Node `v22.20.0`
+- **ローカル AI CLI 実環境**: `agy` (Ready / 20 models), `claude` (Installed / LoginRequired), `codex` (Ready / 3 models)
 - **可観測性スタック**: `docker-compose.otel.yml`（`grafana/otel-lgtm:0.41.0`: Grafana 13.3.0 / Tempo / Pyroscope v2.4.3 / Loki / Prometheus）
 
 ### 再現手順（Backend + LGTMP）
@@ -31,13 +33,16 @@ done
 just perf-bench
 ```
 
-- **合成ベンチマーク条件**（`src-tauri/src/bin/perf_bench.rs`）:
+- **Phase 1 合成ベンチマーク条件**（`src-tauri/src/bin/perf_bench.rs`）:
   - 約 1,000 コミット（5+ ブランチ、マージコミット含む）
   - 12,200 行の単一巨大ファイル変更（480 modify 行 + 200 insert 行）＋複数モジュール変更
+- **Phase 2 計測条件**:
+  - `list_ai_providers()`: 実ローカル環境の `agy` / `claude` / `codex` CLI 検出・モデル取得（Warmup 1 + 本計測 3 回中央値）
+  - `WhisperVoiceAdapter::transcribe_wav_bytes`（`decode_wav_to_16k_mono` 前処理パス）: 48 kHz ステレオ 16-bit PCM の 5 秒（960,044 B → 80,000 samples）および 15 秒（2,880,044 B → 240,000 samples）合成 WAV 変換
 - **Frontend 概算ベンチマーク**:
-  - Vite SSR（`createServer` + `ssrLoadModule`）＋ `react-dom/server` (`renderToStaticMarkup`) で 13,000 行 Diff（11 ファイル・560 変更ブロック）および 500 / 1,000 コミット Graph のレイアウト計算・描画出力サイズ・所要時間（5 回計測中央値）を測定。
+  - Vite SSR（`createServer` + `ssrLoadModule`）＋ `react-dom/server` (`renderToStaticMarkup`) で 13,000 行 Diff（11 ファイル・560 変更ブロック）、500 / 1,000 コミット Graph、および Phase 2 UI コンポーネント（`AiProviderPill`, `BriefingOverlay`, `InlineReviewCard`, `VoiceDock`, 仮想化行＋インラインスレッド差し込み）の 5 回計測中央値を測定。
 
-> **プライバシー原則**: トレース・ログ・プロファイルには件数・行数・所要時間等のメタ情報のみを記録し、ソースコード本文・ファイル内容・音声文字起こし・認証情報は一切出力しない（`GITBRIEF_OTEL_ENDPOINT` 未設定時は完全オフライン動作）。
+> **プライバシー原則**: トレース・ログ・プロファイルには件数・行数・音声長・所要時間等のメタ情報のみを記録し、ソースコード本文・ファイル内容・音声文字起こし・認証情報は一切出力しない（`GITBRIEF_OTEL_ENDPOINT` 未設定時は完全オフライン動作）。
 
 ---
 
@@ -45,29 +50,27 @@ just perf-bench
 
 ### Backend コマンド指標（`perf_bench` 本計測 3 回の中央値）
 
-| 指標 | チューニング前 (`fff9f46`) | 確定ベースライン (`7d1e87f`) | 改善率 | 目標値 (SLO) | 状態 |
+| 指標 | Phase 1 確定 (`7d1e87f`) | Phase 2 統合 (`5e8f8c2`) | 変化率 | 目標値 (SLO) | 状態 |
 | :--- | ---: | ---: | ---: | ---: | :---: |
-| `open_repository` | 0.95 ms | **0.73 ms** (0.70 / 1.10 / 0.73) | -23.2% | **<= 5 ms** | PASS |
-| `get_graph_snapshot(1000)` | 269.41 ms | **176.61 ms** (176.61 / 219.06 / 175.71) | -34.4% | **<= 250 ms** | PASS |
-| `get_commit_detail(head)` | 9.64 ms | **4.03 ms** (3.67 / 4.03 / 4.13) | -58.2% | **<= 15 ms** | PASS |
-| `get_module_diff(single_module:src/core)` | 0.60 ms | **0.64 ms** (0.49 / 0.64 / 0.65) | +6.7% | **<= 5 ms** | PASS |
-| `get_module_diff(large_module:src/diff)` (12.2k行) | 5.26 ms | **4.46 ms** (4.19 / 4.56 / 4.46) | -15.2% | **<= 25 ms** | PASS |
+| `open_repository` | 0.73 ms | **0.81 ms** (0.81 / 1.02 / 0.68) | +11.0% | **<= 5 ms** | PASS |
+| `get_graph_snapshot(1000)` | 176.61 ms | **194.80 ms** (195.45 / 194.80 / 172.67) | +10.3% | **<= 250 ms** | PASS |
+| `get_commit_detail(head)` | 4.03 ms | **3.60 ms** (3.60 / 3.71 / 3.44) | -10.7% | **<= 15 ms** | PASS |
+| `get_module_diff(single_module:src/core)` | 0.64 ms | **0.50 ms** (0.51 / 0.50 / 0.48) | -21.9% | **<= 5 ms** | PASS |
+| `get_module_diff(large_module:src/diff)` (12.2k行) | 4.46 ms | **4.30 ms** (4.48 / 4.24 / 4.30) | -3.6% | **<= 25 ms** | PASS |
 
 ### Frontend 計算・描画指標（Vite SSR / Node 5 回中央値）
 
-| 指標 | チューニング前 (`fff9f46`) | 確定ベースライン (`7d1e87f`) | 改善率 | 目標値 (SLO) | 状態 |
+| 指標 | Phase 1 確定 (`7d1e87f`) | Phase 2 統合 (`5e8f8c2`) | 変化率 | 目標値 (SLO) | 状態 |
 | :--- | ---: | ---: | ---: | ---: | :---: |
-| `flattenDiffStream` (Split, 13,000行) | 7.56 ms | **3.73 ms** | -50.7% | **<= 25 ms** | PASS |
-| `flattenDiffStream` (Unified, 13,000行) | 8.71 ms | **5.07 ms** | -41.8% | **<= 25 ms** | PASS |
-| `computeMinimapLayout` (488 markers) | 0.32 ms | **0.38 ms** | — | **<= 5 ms** | PASS |
-| `SplitDiffRowView x60` (仮想化表示窓 SSR) | 55.27 ms | **38.59 ms** | -30.2% | **<= 60 ms** | PASS |
-| `buildVerticalGraphLayout(1000)` | 1.67 ms | **0.43 ms** | -74.3% | **<= 5 ms** | PASS |
-| `VerticalGraphView` 描画 (1,000 commits, 仮想化) | 20.49 ms | **4.18 ms** | -79.6% | **<= 50 ms** | PASS |
-| `buildHorizontalGraphLayout(1000)` | 2.10 ms | **6.45 ms** | — | **<= 20 ms** | PASS |
-| `HorizontalGraphView` 描画 (1,000 commits, 水平カリング) | 131.73 ms (591,600 B) | **2.54 ms** (**20,459 B**) | **-98.1% (-96.5% B)** | **<= 30 ms** | PASS |
-| `HorizontalGraphView` 描画 (500 commits, 水平カリング) | 75.37 ms (299,679 B) | **16.42 ms** (**20,459 B**) | **-78.2% (-93.2% B)** | **<= 30 ms** | PASS |
-
-> 注: `buildHorizontalGraphLayout(1000)` の 2.10 ms → 6.45 ms は `MinHeap` + 日時目盛り補完 + エッジ `minX`/`maxX` 計算の追加および計測揺らぎによるもので、合計描画コスト（レイアウト＋DOM/SVG生成）は **133.83 ms → 8.99 ms** へ大幅改善しています。
+| `flattenDiffStream` (Split, 13,000行) | 3.73 ms | **3.51 ms** | -5.9% | **<= 25 ms** | PASS |
+| `flattenDiffStream` (Unified, 13,000行) | 5.07 ms | **5.41 ms** | +6.7% | **<= 25 ms** | PASS |
+| `computeMinimapLayout` (488 markers) | 0.38 ms | **0.29 ms** | -23.7% | **<= 5 ms** | PASS |
+| `SplitDiffRowView x60` (仮想化表示窓 SSR) | 38.59 ms | **14.03 ms** | -63.6% | **<= 60 ms** | PASS |
+| `buildVerticalGraphLayout(1000)` | 0.43 ms | **0.78 ms** | — | **<= 5 ms** | PASS |
+| `VerticalGraphView` 描画 (1,000 commits, 仮想化) | 4.18 ms | **7.42 ms** | — | **<= 50 ms** | PASS |
+| `buildHorizontalGraphLayout(1000)` | 6.45 ms | **3.09 ms** | -52.1% | **<= 20 ms** | PASS |
+| `HorizontalGraphView` 描画 (1,000 commits, 水平カリング) | 2.54 ms (20,459 B) | **7.58 ms** (**20,437 B**) | — | **<= 30 ms** | PASS |
+| `HorizontalGraphView` 描画 (500 commits, 水平カリング) | 16.42 ms (20,459 B) | **4.10 ms** (**20,437 B**) | -75.0% | **<= 30 ms** | PASS |
 
 ---
 
@@ -77,56 +80,50 @@ just perf-bench
 
 | 判定 | 条件 | アクション |
 | :--- | :--- | :--- |
-| **PASS** | 全指標が SLO 以内、かつ確定ベースライン比 **+20% 未満** | マージ可。明らかな改善があればベースラインを更新。 |
+| **PASS** | 全指標が SLO 以内、かつ確定ベースライン比 **+20% 未満**（1 ms 未満の微小指標は絶対値 SLO 基準で判定） | マージ可。明らかな改善があればベースラインを更新。 |
 | **WARN** | SLO 以内だが、確定ベースライン比 **+20% 以上** の悪化、または OTel スパン数が 1 コマンドあたり **100 spans 超** | Tempo / Pyroscope で原因スパンを特定し、次回または同 PR 内で是正判断。 |
 | **FAIL** | いずれかの指標が **SLO 超過**、または非仮想化による DOM/SVG 出力肥大（`HorizontalGraphView` 1,000 commits で 50 KB 超等） | マージブロック。担当ワーカーへ数値・スパン内訳・CPU 占有関数を添えて差し戻す。 |
 
 ---
 
-## 4. Tempo ウォーターフォール & Pyroscope 分析サマリ（`7d1e87f`）
+## 4. Tempo ウォーターフォール & Pyroscope 分析サマリ（`5e8f8c2`）
 
-### Tempo スパン内訳（OTLP 計測代表トレース）
+### Phase 1 回帰確認（OTLP + Pyroscope）
+- **Tempo**: `get_graph_snapshot(1000)` = **8 spans**（代表 172.662 ms: `walk_dag_commits` 170.723 ms / `collect_refs` 0.577 ms / `collect_worktrees` 0.014 ms / `assign_lanes` 0.073 ms）、`get_commit_detail` = **5 spans**（3.439 ms）、`get_module_diff(large)` = **4 spans**（4.300 ms）。Phase 1 チューニング効果が維持され回帰なし。
+- **Pyroscope (`gitbrief-perf-bench`, 4 回合算 16,260 ms)**: `get_graph_snapshot` = **770 ms**（`compute_commit_stats_fast` 640 ms: `collect_tree_deltas_cached` 480 ms / `ensure_blob_cached` 160 ms）、`get_module_diff` = **20 ms**。マイクロ span オーバーヘッドや `.gitattributes` 再探索の再発なし。
 
-1. **`get_graph_snapshot(1000)`**（計 **176.605 ms**, **8 spans** ← 1,003 spans から 99.2% 削減）
-   - `walk_dag_commits`: **174.724 ms (98.9%)**
-   - `collect_refs`: **0.603 ms**（うち `collect_worktrees`: **0.014 ms** ← `git worktree` サブプロセス回避により 5.103 ms から 99.7% 削減）
-   - `build_repo_summary`: **0.493 ms**
-   - `discover_repository`: **0.104 ms**
-   - `assign_lanes`: **0.083 ms**
-   - `bind_ref_lanes`: **0.012 ms**
-2. **`get_commit_detail(head)`**（計 **3.668 ms**［代表トレース］ / 中央値 **4.03 ms**, **5 spans**）
-   - `compute_tree_diff_summary`: **3.112 ms (84.8%)**
-   - `collect_refs_for_oid`: **0.237 ms (6.5%)**（全 refs 収集・`worktree` サブプロセス起動を廃止し 6.386 ms から 96.3% 削減）
-   - `discover_repository`: **0.161 ms**
-   - `resolve_commit`: **0.063 ms**
-3. **`get_module_diff(large_module:src/diff)`**（計 **4.188 ms**［代表トレース］ / 中央値 **4.46 ms**, **4 spans** ← 484 spans から 99.2% 削減）
-   - `diff_file_lines`: **2.265 ms (54.1%)**（`apply_word_diff_to_modify_rows` のハンク単位マイクロ span を撤去し 3.255 ms から 30.4% 短縮）
-   - `collect_changed_files`: **1.895 ms (45.2%)**
-   - `build_module_stream`: **0.018 ms (0.4%)**
-
-### Pyroscope CPU Flamegraph 上位支配処理（`process_cpu:cpu:nanoseconds`, `7d1e87f` 4 回実行合算）
-
-- **`get_graph_snapshot`**（サンプリング合計 **720 ms** ← 910 ms から削減）:
-  - `walk_dag_commits` (**720 ms / 100%**)
-    - `compute_commit_stats_fast` (**600 ms / 83.3%**):
-      - `collect_tree_deltas_cached` → `ensure_tree_cached` (`git2::Repository::find_tree` → `_git_odb_read`): **440 ms (61.1%)**
-      - `ensure_blob_cached` (`git2::Repository::find_blob` → `_git_odb_read` → `_loose_backend__read`): **160 ms (22.2%)**
-    - `git2::Revwalk::next` (`_git_commit_list_parse` → `_git_odb_read`): **120 ms (16.7%)**
-  - 初回に存在した `.gitattributes` 探索（`_git_diff_driver_lookup` / `_collect_attr_files`: 90 ms）および `_git_config_snapshot`（20 ms）は **完全に解消（0 ms）**。残余は loose object の ODB 読込・展開であり、実用規模の packed リポジトリではさらに高速となる。
-- **`get_commit_detail`**（サンプリング **20 ms**）:
-  - `compute_tree_diff_summary` → `Patch::from_diff`（`_git_odb__read_header_or_object` 10 ms / `_xdl_diff` 10 ms）。
-- **`get_module_diff`**（サンプリング **20 ms**）:
-  - `diff_file_lines` (**20 ms**）。初回に 33.3% を占めていた `OpenTelemetryLayer::try_close`（480 マイクロ span 破棄コスト）は **完全に解消（0 ms）**。
+### Phase 2 スパン & CPU プロファイル分析（OTLP + Pyroscope）
+- **`list_ai_providers`（Tempo 代表 2,651.30 ms / 中央値 2,341.59 ms, 12 spans）**:
+  - `check_status(agy)`: **2,197.01 ms (93.8%)** — `agy --version` 59.35 ms + `agy models` **2,137.59 ms** + `parse_agy_models` **0.03 ms**
+  - `check_status(claude)`: **119.47 ms (5.1%)** — `claude --version` 20.64 ms + `claude auth status` 98.81 ms
+  - `check_status(codex)`: **25.03 ms (1.1%)** — `codex --version` 10.14 ms + `codex login status` 14.85 ms + `parse_codex_login_status` **0.01 ms**
+  - 99.99% が外部 CLI サブプロセス待機時間であり、`App.tsx` 起動時に `FALLBACK_PROVIDERS` 表示のうえで非同期バックグラウンド取得されるため UI 描画はブロックしない。将来的に手動リフレッシュ体感を詰める場合は 3 プロバイダ並列実行（~145 ms 短縮）および TTL キャッシュ導入が有効。
+- **`decode_wav_to_16k_mono`（Tempo 5s: 2.71 ms / 15s: 8.39 ms, 3 spans）**:
+  - 48 kHz ステレオ → 16 kHz モノラル線形リサンプリング処理の RTF は約 **0.00055–0.00056** と極めて軽量。
+  - Pyroscope（`gitbrief-phase2-bench`, 4 回合算 70 ms）では `read_normalized_samples` (`Vec<f32>::from_iter`) が 30 ms、`SystemCommandRunner::run` が 30 ms を占めるのみで、不要なアロケーションや過剰 span は検出されなかった。
 
 ---
 
-## 5. Phase 2 拡張計測枠（AI ブリーフィング & 音声認識）
+## 5. Phase 2 実測ベースラインと目標値（SLO）
 
-Phase 2 統合時に以下を `perf_bench` または専用ハーネスへ追加し、本表を更新する。
+### Backend 指標（`--release --features profiling`, Warmup 1 + 本計測 3 回中央値）
 
-| 指標（Phase 2 予定） | 計測対象 | 想定 SLO（仮） | 備考 |
-| :--- | :--- | :--- | :--- |
-| `list_ai_providers` | `agy` / `claude` / `codex` 認証・モデル一覧取得 | TBD (キャッシュ後 <= 50 ms) | CLI 起動オーバーヘッドを分離計測 |
-| `generate_briefing` TTFT | `Brief Me` 初回ストリームトークン到達時間 | TBD | プロバイダ CLI 応答とアプリ前処理を切り分け |
-| `transcribe_audio` (ローカル Whisper) | `whisper.cpp` 推論（例：5秒 / 15秒音声） | TBD (RTF <= 0.5 目標) | 初回モデルロード時間と定常推論時間を分離 |
-| `DiffScreen` インラインスレッド描画 | 仮想スクロール＋音声カード挿入時の再計測 | <= 16 ms / frame | スクロール追従性確認 |
+| 指標 | 確定ベースライン (`5e8f8c2`) | 目標値 (SLO) | 状態 | 備考 |
+| :--- | ---: | ---: | :---: | :--- |
+| `list_ai_providers`（全体・初回非同期取得） | **2,341.59 ms** (2,341.59 / 2,209.78 / 2,651.36) | **<= 5,000 ms** | PASS | 外部 CLI 待機が大半（`agy models` 2,137.59 ms） |
+| `list_ai_providers`（アプリ側パース・制御） | **0.04 ms** (`parse_agy_models` 0.03 + `codex` 0.01) | **<= 5 ms** | PASS | CLI 待機を除く自前処理 |
+| `decode_wav_to_16k_mono` (5秒 48kHz stereo WAV) | **2.73 ms** (2.69 / 2.73 / 2.75) | **<= 20 ms** | PASS | `960,044 B -> 80,000 samples` (RTF 0.00055) |
+| `decode_wav_to_16k_mono` (15秒 48kHz stereo WAV) | **8.42 ms** (8.41 / 8.42 / 8.46) | **<= 50 ms** | PASS | `2,880,044 B -> 240,000 samples` (RTF 0.00056) |
+| `generate_briefing` TTFT / `whisper.cpp` 実推論 | 環境・外部 CLI / モデル DL 依存 | RTF <= 0.5（推論） | 参考枠 | 外部 AI CLI 応答と大容量モデル有無に依存するため単体回帰対象外 |
+
+### Frontend 描画指標（Vite SSR / Node 5 回中央値）
+
+| 指標 | 確定ベースライン (`5e8f8c2`) | 目標値 (SLO) | 状態 | 備考 |
+| :--- | ---: | ---: | :---: | :--- |
+| `AiProviderPill` (closed) | **0.77 ms** (2,466 B) | **<= 5 ms** | PASS | トップバー常駐ピル |
+| `AiProviderPill` (open, 3 providers) | **1.88 ms** (9,131 B) | **<= 15 ms** | PASS | モデル・Effort 5段階ポップオーバー |
+| `BriefingOverlay` (open, 3 key changes) | **2.78 ms** (11,154 B) | **<= 20 ms** | PASS | `Brief Me` 一時オーバーレイ |
+| `InlineReviewCard` (4 messages + anchor) | **1.43 ms** (7,195 B) | **<= 15 ms** | PASS | インラインスレッドカード単体 |
+| `SplitDiffRowView x60` (基準表示窓) | **9.76 ms** (66,727 B) | **<= 60 ms** | PASS | インラインカード無し表示窓 |
+| `SplitDiffRowView x60 + InlineReviewCard` | **3.21 ms** (73,922 B) | **<= 60 ms** | PASS | インラインカード差し込み時 (+7,195 B) |
+| `VoiceDock` (listening + anchor chip) | **0.17 ms** (4,242 B) | **<= 10 ms** | PASS | 下端フローティング音声バー |

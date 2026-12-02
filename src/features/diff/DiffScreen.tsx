@@ -61,6 +61,9 @@ export interface DiffScreenProps {
   onChangeBlockStatus?: (status: { current: number; total: number }) => void;
   selectedAnchor?: CodeAnchor | null;
   onSelectAnchor?: (anchor: CodeAnchor | null) => void;
+  scrollToAnchorSignal?: { anchor: CodeAnchor; nonce: number };
+  onStreamFilesChange?: (files: FullFileDiff[]) => void;
+  onActiveFileChange?: (filePath: string | null) => void;
   renderInlineSlot?: (filePath: string, row: SplitDiffRow) => ReactNode;
   refreshKey?: number;
 }
@@ -94,6 +97,9 @@ export function DiffScreen({
   onChangeBlockStatus,
   selectedAnchor,
   onSelectAnchor,
+  scrollToAnchorSignal,
+  onStreamFilesChange,
+  onActiveFileChange,
   renderInlineSlot,
   refreshKey = 0,
 }: DiffScreenProps) {
@@ -119,10 +125,13 @@ export function DiffScreen({
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const requestSeqRef = useRef(0);
   const lastJumpNonceRef = useRef<number | null>(null);
+  const lastAnchorJumpNonceRef = useRef<number | null>(null);
   const programmaticJumpBlockRef = useRef<number | null>(null);
   const prevRepoTargetRef = useRef<string>("");
   const onChangeBlockStatusRef = useRef(onChangeBlockStatus);
   onChangeBlockStatusRef.current = onChangeBlockStatus;
+  const onActiveFileChangeRef = useRef(onActiveFileChange);
+  onActiveFileChangeRef.current = onActiveFileChange;
   const lastReportedStatusRef = useRef<{ current: number; total: number }>({
     current: -1,
     total: -1,
@@ -197,8 +206,15 @@ export function DiffScreen({
         }
         if (selection.kind === "all") {
           setCatalogFiles(result.files);
+          onStreamFilesChange?.(result.files);
         } else {
-          setCatalogFiles((prev) => (prev.length === 0 ? result.files : prev));
+          setCatalogFiles((prev) => {
+            const next = prev.length === 0 ? result.files : prev;
+            if (prev.length === 0) {
+              onStreamFilesChange?.(result.files);
+            }
+            return next;
+          });
         }
         setLoading(false);
       })
@@ -275,6 +291,7 @@ export function DiffScreen({
     const stickyFile = findActiveFileAtVirtualIndex(topItemIdx, flattened.items);
     const nextFilePath = stickyFile?.path ?? null;
     setActiveFilePath((prev) => (prev === nextFilePath ? prev : nextFilePath));
+    onActiveFileChangeRef.current?.(nextFilePath);
 
     const startIdx = Math.max(firstVisibleIdx, 0);
     const endIdx = lastVisibleIdx >= 0 ? lastVisibleIdx : startIdx;
@@ -342,6 +359,48 @@ export function DiffScreen({
     lastJumpNonceRef.current = jumpSignal.nonce;
     jumpToChangeBlock(jumpSignal.direction);
   }, [jumpSignal, jumpToChangeBlock]);
+
+  // Jump to a specific CodeAnchor requested from BriefingOverlay Key Changes chips.
+  useEffect(() => {
+    if (!scrollToAnchorSignal) return;
+    const { anchor, nonce } = scrollToAnchorSignal;
+    if (lastAnchorJumpNonceRef.current === nonce) return;
+
+    const inCurrent = flattened.items.findIndex((item) => {
+      if (item.kind === "split-row") {
+        if (item.file.path !== anchor.file_path) return false;
+        const line = resolveRowLineNumber(item.row);
+        return line !== null && line >= anchor.start_line;
+      }
+      if (item.kind === "unified-row") {
+        if (item.file.path !== anchor.file_path) return false;
+        const line = resolveRowLineNumber(item.row, item.side);
+        return line !== null && line >= anchor.start_line;
+      }
+      return false;
+    });
+
+    if (inCurrent >= 0) {
+      lastAnchorJumpNonceRef.current = nonce;
+      programmaticJumpBlockRef.current = null;
+      scrollToVirtualIndex(inCurrent);
+      return;
+    }
+
+    const fileHeaderIdx = flattened.items.findIndex(
+      (item) => item.kind === "file-header" && item.file.path === anchor.file_path,
+    );
+    if (fileHeaderIdx >= 0) {
+      lastAnchorJumpNonceRef.current = nonce;
+      programmaticJumpBlockRef.current = null;
+      scrollToVirtualIndex(fileHeaderIdx);
+      return;
+    }
+
+    if (selection.kind !== "all") {
+      setSelection({ kind: "all" });
+    }
+  }, [scrollToAnchorSignal, flattened.items, scrollToVirtualIndex, selection.kind]);
 
   const handleMinimapJumpRatio = useCallback(
     (ratio: number) => {
