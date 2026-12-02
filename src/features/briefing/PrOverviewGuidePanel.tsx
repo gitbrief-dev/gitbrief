@@ -1,30 +1,130 @@
-import { AlertCircle, ArrowRight, Check, Compass, Loader2, RefreshCw, Target } from "lucide-react";
-import type { PrOverviewBriefing } from "../../generated/bindings";
+import {
+  AlertCircle,
+  ArrowRight,
+  Check,
+  Compass,
+  GitCommitHorizontal,
+  Loader2,
+  RefreshCw,
+  Target,
+} from "lucide-react";
+import type { PrOverviewBriefing, RecommendedFileStep } from "../../generated/bindings";
 import { FILE_STEP_PRIORITY_META } from "./briefingModel";
+
+export interface RecommendedFileOrderListProps {
+  steps: readonly RecommendedFileStep[];
+  skippedByPath?: Record<string, boolean>;
+  onToggleSkipFile: (filePath: string) => void;
+  onSelectFile?: (filePath: string) => void;
+  testIdPrefix: "pr-overview-file" | "commit-overview-file";
+  emptyMessage?: string;
+}
+
+/**
+ * Shared checkable/skippable file order list used by both PR overview and commit overview panels.
+ */
+export function RecommendedFileOrderList({
+  steps,
+  skippedByPath = {},
+  onToggleSkipFile,
+  onSelectFile,
+  testIdPrefix,
+  emptyMessage = "対象ファイルの一覧はありません。",
+}: RecommendedFileOrderListProps) {
+  if (steps.length === 0) {
+    return (
+      <p className="rounded-md border border-[var(--gb-border)] bg-[var(--gb-bg)]/50 px-3 py-2 text-[var(--gb-muted)]">
+        {emptyMessage}
+      </p>
+    );
+  }
+
+  return (
+    <ul data-testid={`${testIdPrefix}-order`} className="space-y-1.5">
+      {steps.map((step) => {
+        const isSkipped = skippedByPath[step.file_path] ?? step.default_skip;
+        const priorityMeta = FILE_STEP_PRIORITY_META[step.priority];
+        return (
+          <li
+            key={step.file_path}
+            data-testid={`${testIdPrefix}-row-${step.step_index}`}
+            className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 transition-colors ${
+              isSkipped
+                ? "border-[var(--gb-border)]/50 bg-[var(--gb-bg)]/35 opacity-60"
+                : "border-[var(--gb-border)] bg-[var(--gb-bg)]/70"
+            }`}
+          >
+            <div className="flex min-w-0 flex-1 items-start gap-2.5 sm:items-center">
+              <input
+                type="checkbox"
+                checked={!isSkipped}
+                onChange={() => onToggleSkipFile(step.file_path)}
+                aria-label={`${step.file_path} を確認対象に含める`}
+                data-testid={`${testIdPrefix}-checkbox-${step.step_index}`}
+                className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-[var(--gb-primary)] sm:mt-0"
+              />
+              <button
+                type="button"
+                onClick={() => onSelectFile?.(step.file_path)}
+                className="shrink-0 text-left font-mono font-semibold text-xs text-[var(--gb-fg)] hover:text-[var(--gb-primary)]"
+              >
+                {step.step_index}. {step.file_path}
+              </button>
+              <span
+                className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-medium ${priorityMeta.badgeClass}`}
+              >
+                {priorityMeta.label}
+              </span>
+              <span className="shrink-0 font-mono text-[10px] text-[var(--gb-muted)]">
+                +{step.additions} -{step.deletions}
+              </span>
+              <span className="min-w-0 flex-1 text-xs text-[var(--gb-muted)]">{step.reason}</span>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => onToggleSkipFile(step.file_path)}
+              data-testid={`${testIdPrefix}-skip-${step.step_index}`}
+              className="shrink-0 rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2.5 py-0.5 text-[11px] text-[var(--gb-muted)] hover:border-[var(--gb-primary)] hover:text-[var(--gb-fg)]"
+            >
+              {isSkipped ? "対象に戻す" : "スキップ"}
+            </button>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
 
 export interface PrOverviewGuidePanelProps {
   overview: PrOverviewBriefing | null;
   skippedByPath?: Record<string, boolean>;
+  skippedByCommitOid?: Record<string, boolean>;
   loading?: boolean;
   error?: string | null;
   onRetry?: () => void;
   onToggleSkipFile: (filePath: string) => void;
   onSelectFile?: (filePath: string) => void;
+  onToggleSkipCommit?: (oid: string) => void;
+  onSelectCommit?: (oid: string) => void;
   onConfirmOverviewAndStart: () => void;
 }
 
 /**
  * Wide non-modal PR overview guide panel rendered above the Diff area for Step 1 (`PR全体`).
- * Presents user problem, overall approach, scope badge, and recommended checkable/skippable file order.
+ * Presents user problem, overall approach, scope badge, and recommended checkable/skippable file or commit order.
  */
 export function PrOverviewGuidePanel({
   overview,
   skippedByPath = {},
+  skippedByCommitOid = {},
   loading = false,
   error = null,
   onRetry,
   onToggleSkipFile,
   onSelectFile,
+  onToggleSkipCommit,
+  onSelectCommit,
   onConfirmOverviewAndStart,
 }: PrOverviewGuidePanelProps) {
   if (loading && !overview) {
@@ -67,8 +167,13 @@ export function PrOverviewGuidePanel({
     return null;
   }
 
+  const isByCommit = overview.granularity === "by_commit";
   const hasActiveFile = overview.file_order.some((step) => {
     const isSkipped = skippedByPath[step.file_path] ?? step.default_skip;
+    return !isSkipped;
+  });
+  const hasActiveCommit = overview.commit_order.some((step) => {
+    const isSkipped = skippedByCommitOid[step.oid] ?? step.default_skip;
     return !isSkipped;
   });
 
@@ -116,89 +221,128 @@ export function PrOverviewGuidePanel({
         </div>
       </div>
 
-      {/* Recommended File Order */}
-      <div className="space-y-2">
-        <h3 className="font-semibold text-xs text-[var(--gb-fg)]">
-          AIが提案する追うべきファイル順序（チェックを外してスキップ可能）
-        </h3>
+      {isByCommit ? (
+        <>
+          {/* Recommended Commit Order */}
+          <div className="space-y-2">
+            <h3 className="font-semibold text-xs text-[var(--gb-fg)]">
+              AIが提案する追うべきコミット順序（チェックを外してスキップ可能）
+            </h3>
 
-        {overview.file_order.length === 0 ? (
-          <p className="rounded-md border border-[var(--gb-border)] bg-[var(--gb-bg)]/50 px-3 py-2 text-[var(--gb-muted)]">
-            対象ファイルの一覧はありません。
-          </p>
-        ) : (
-          <ul data-testid="pr-overview-file-order" className="space-y-1.5">
-            {overview.file_order.map((step) => {
-              const isSkipped = skippedByPath[step.file_path] ?? step.default_skip;
-              const priorityMeta = FILE_STEP_PRIORITY_META[step.priority];
-              return (
-                <li
-                  key={step.file_path}
-                  data-testid={`pr-overview-file-row-${step.step_index}`}
-                  className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 transition-colors ${
-                    isSkipped
-                      ? "border-[var(--gb-border)]/50 bg-[var(--gb-bg)]/35 opacity-60"
-                      : "border-[var(--gb-border)] bg-[var(--gb-bg)]/70"
-                  }`}
-                >
-                  <div className="flex min-w-0 flex-1 items-start gap-2.5 sm:items-center">
-                    <input
-                      type="checkbox"
-                      checked={!isSkipped}
-                      onChange={() => onToggleSkipFile(step.file_path)}
-                      aria-label={`${step.file_path} を確認対象に含める`}
-                      data-testid={`pr-overview-file-checkbox-${step.step_index}`}
-                      className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-[var(--gb-primary)] sm:mt-0"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => onSelectFile?.(step.file_path)}
-                      className="shrink-0 text-left font-mono font-semibold text-xs text-[var(--gb-fg)] hover:text-[var(--gb-primary)]"
+            {overview.commit_order.length === 0 ? (
+              <p className="rounded-md border border-[var(--gb-border)] bg-[var(--gb-bg)]/50 px-3 py-2 text-[var(--gb-muted)]">
+                対象コミットの一覧はありません。
+              </p>
+            ) : (
+              <ul data-testid="pr-overview-commit-order" className="space-y-1.5">
+                {overview.commit_order.map((step) => {
+                  const isSkipped = skippedByCommitOid[step.oid] ?? step.default_skip;
+                  const priorityMeta = FILE_STEP_PRIORITY_META[step.priority];
+                  return (
+                    <li
+                      key={step.oid}
+                      data-testid={`pr-overview-commit-row-${step.step_index}`}
+                      className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 transition-colors ${
+                        isSkipped
+                          ? "border-[var(--gb-border)]/50 bg-[var(--gb-bg)]/35 opacity-60"
+                          : "border-[var(--gb-border)] bg-[var(--gb-bg)]/70"
+                      }`}
                     >
-                      {step.step_index}. {step.file_path}
-                    </button>
-                    <span
-                      className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-medium ${priorityMeta.badgeClass}`}
-                    >
-                      {priorityMeta.label}
-                    </span>
-                    <span className="shrink-0 font-mono text-[10px] text-[var(--gb-muted)]">
-                      +{step.additions} -{step.deletions}
-                    </span>
-                    <span className="min-w-0 flex-1 text-xs text-[var(--gb-muted)]">
-                      {step.reason}
-                    </span>
-                  </div>
+                      <div className="flex min-w-0 flex-1 items-start gap-2.5 sm:items-center">
+                        <input
+                          type="checkbox"
+                          checked={!isSkipped}
+                          onChange={() => onToggleSkipCommit?.(step.oid)}
+                          aria-label={`${step.short_oid} ${step.message_subject} を確認対象に含める`}
+                          data-testid={`pr-overview-commit-checkbox-${step.step_index}`}
+                          className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-[var(--gb-primary)] sm:mt-0"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => onSelectCommit?.(step.oid)}
+                          className="inline-flex max-w-full min-w-0 shrink-0 items-center gap-1.5 text-left font-mono font-semibold text-xs text-[var(--gb-fg)] hover:text-[var(--gb-primary)]"
+                        >
+                          <GitCommitHorizontal className="h-3.5 w-3.5 shrink-0 text-[var(--gb-teal)]" />
+                          <span className="truncate">
+                            {step.step_index}. {step.short_oid} {step.message_subject}
+                          </span>
+                        </button>
+                        <span
+                          className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-medium ${priorityMeta.badgeClass}`}
+                        >
+                          {priorityMeta.label}
+                        </span>
+                        <span className="shrink-0 font-mono text-[10px] text-[var(--gb-muted)]">
+                          {step.changed_files_count} files +{step.additions} -{step.deletions}
+                        </span>
+                        <span className="min-w-0 flex-1 text-xs text-[var(--gb-muted)]">
+                          {step.reason}
+                        </span>
+                      </div>
 
-                  <button
-                    type="button"
-                    onClick={() => onToggleSkipFile(step.file_path)}
-                    data-testid={`pr-overview-file-skip-${step.step_index}`}
-                    className="shrink-0 rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2.5 py-0.5 text-[11px] text-[var(--gb-muted)] hover:border-[var(--gb-primary)] hover:text-[var(--gb-fg)]"
-                  >
-                    {isSkipped ? "対象に戻す" : "スキップ"}
-                  </button>
-                </li>
-              );
-            })}
-          </ul>
-        )}
-      </div>
+                      <button
+                        type="button"
+                        onClick={() => onToggleSkipCommit?.(step.oid)}
+                        data-testid={`pr-overview-commit-skip-${step.step_index}`}
+                        className="shrink-0 rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2.5 py-0.5 text-[11px] text-[var(--gb-muted)] hover:border-[var(--gb-primary)] hover:text-[var(--gb-fg)]"
+                      >
+                        {isSkipped ? "対象に戻す" : "スキップ"}
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
 
-      {/* Primary CTA */}
-      <div className="flex justify-end pt-1">
-        <button
-          type="button"
-          disabled={!hasActiveFile && overview.file_order.length > 0}
-          onClick={onConfirmOverviewAndStart}
-          data-testid="pr-overview-start-files-btn"
-          className="inline-flex items-center gap-1.5 rounded-md bg-[var(--gb-primary)] px-4 py-1.5 font-medium text-xs text-white transition-opacity hover:opacity-90 disabled:opacity-45"
-        >
-          <Check className="h-3.5 w-3.5" />
-          <span>PR全体を確認して 1つ目のファイルへ</span>
-          <ArrowRight className="h-3.5 w-3.5" />
-        </button>
-      </div>
+          {/* Primary CTA for Commit Order */}
+          <div className="flex justify-end pt-1">
+            <button
+              type="button"
+              disabled={!hasActiveCommit && overview.commit_order.length > 0}
+              onClick={onConfirmOverviewAndStart}
+              data-testid="pr-overview-start-commits-btn"
+              className="inline-flex items-center gap-1.5 rounded-md bg-[var(--gb-primary)] px-4 py-1.5 font-medium text-xs text-white transition-opacity hover:opacity-90 disabled:opacity-45"
+            >
+              <Check className="h-3.5 w-3.5" />
+              <span>PR全体を確認して 1つ目のコミットへ</span>
+              <ArrowRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </>
+      ) : (
+        <>
+          {/* Recommended File Order */}
+          <div className="space-y-2">
+            <h3 className="font-semibold text-xs text-[var(--gb-fg)]">
+              AIが提案する追うべきファイル順序（チェックを外してスキップ可能）
+            </h3>
+
+            <RecommendedFileOrderList
+              steps={overview.file_order}
+              skippedByPath={skippedByPath}
+              onToggleSkipFile={onToggleSkipFile}
+              onSelectFile={onSelectFile}
+              testIdPrefix="pr-overview-file"
+            />
+          </div>
+
+          {/* Primary CTA */}
+          <div className="flex justify-end pt-1">
+            <button
+              type="button"
+              disabled={!hasActiveFile && overview.file_order.length > 0}
+              onClick={onConfirmOverviewAndStart}
+              data-testid="pr-overview-start-files-btn"
+              className="inline-flex items-center gap-1.5 rounded-md bg-[var(--gb-primary)] px-4 py-1.5 font-medium text-xs text-white transition-opacity hover:opacity-90 disabled:opacity-45"
+            >
+              <Check className="h-3.5 w-3.5" />
+              <span>PR全体を確認して 1つ目のファイルへ</span>
+              <ArrowRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </>
+      )}
     </section>
   );
 }

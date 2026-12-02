@@ -3,6 +3,7 @@ import {
   ArrowRight,
   Check,
   CheckSquare,
+  GitCommitHorizontal,
   GitPullRequest,
   SkipForward,
   Sparkles,
@@ -17,6 +18,7 @@ export interface GuidedTourBarProps {
   onSelectStep: (step: TourTrailStep) => void;
   onMarkReviewed?: () => void;
   onSkipCurrentFile?: () => void;
+  onSkipCurrentCommit?: () => void;
   onPrev?: () => void;
   onNext?: () => void;
   onOpenPrCompletion?: () => void;
@@ -81,6 +83,7 @@ export function GuidedTourBar({
   onSelectStep,
   onMarkReviewed,
   onSkipCurrentFile,
+  onSkipCurrentCommit,
   onPrev,
   onNext,
   onOpenPrCompletion,
@@ -99,9 +102,11 @@ export function GuidedTourBar({
   const visibleItems = useMemo(() => getVisibleTrailItems(steps, currentIdx), [steps, currentIdx]);
 
   const isFileStep = activeStep.kind === "file";
-  const showSkipAction = Boolean(
+  const isCommitStep = activeStep.kind === "commit_overview";
+  const showFileSkipAction = Boolean(
     onSkipCurrentFile && isFileStep && currentStep && !currentStep.generated,
   );
+  const showCommitSkipAction = Boolean(onSkipCurrentCommit && isCommitStep);
   const resolvedCanPrev = canPrev ?? currentIdx > 0;
   const resolvedCanNext = canNext ?? steps.slice(currentIdx + 1).some((s) => !s.skipped);
 
@@ -159,7 +164,9 @@ export function GuidedTourBar({
             const hunkSuffix =
               step.isCurrent && step.totalHunks && step.totalHunks > 0 && step.activeHunkIndex
                 ? ` · 変更箇所 ${step.activeHunkIndex}/${step.totalHunks}`
-                : step.kind === "file" && !step.generated && !step.skipped
+                : (step.kind === "file" || step.kind === "commit_overview") &&
+                    !step.generated &&
+                    !step.skipped
                   ? " (未生成)"
                   : "";
 
@@ -170,6 +177,7 @@ export function GuidedTourBar({
                   type="button"
                   onClick={() => onSelectStep(step)}
                   data-testid={`guided-tour-step-${step.stepNumber}`}
+                  data-step-kind={step.kind}
                   aria-current={step.isCurrent ? "step" : undefined}
                   className={`inline-flex max-w-60 items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] transition-colors ${
                     step.isCurrent
@@ -184,6 +192,12 @@ export function GuidedTourBar({
                   {step.reviewed && !step.isCurrent && (
                     <Check className="h-3 w-3 shrink-0 text-emerald-400" />
                   )}
+                  {step.kind === "commit_overview" && (
+                    <GitCommitHorizontal
+                      className={`h-3 w-3 shrink-0 ${step.isCurrent ? "text-white" : "text-[var(--gb-teal)]"}`}
+                      aria-hidden="true"
+                    />
+                  )}
                   <span className="truncate">
                     {step.stepNumber}. {step.title}
                     {hunkSuffix}
@@ -197,7 +211,19 @@ export function GuidedTourBar({
 
       {/* Right: Reviewed / Skip + Prev / Next + Close */}
       <div className="flex shrink-0 items-center gap-1.5">
-        {showSkipAction ? (
+        {showCommitSkipAction && (
+          <button
+            type="button"
+            onClick={onSkipCurrentCommit}
+            data-testid="guided-tour-skip-commit-btn"
+            className="inline-flex items-center gap-1 rounded-md border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2.5 py-1 text-[11px] text-[var(--gb-fg)] hover:border-[var(--gb-primary)]"
+          >
+            <SkipForward className="h-3 w-3 text-[var(--gb-muted)]" />
+            <span>このコミットをスキップ</span>
+          </button>
+        )}
+
+        {showFileSkipAction ? (
           <button
             type="button"
             onClick={onSkipCurrentFile}
@@ -220,7 +246,13 @@ export function GuidedTourBar({
               }`}
             >
               <CheckSquare className="h-3 w-3" />
-              <span>{currentStep?.reviewed ? "確認済み" : "確認済みにする"}</span>
+              <span>
+                {currentStep?.reviewed
+                  ? "確認済み"
+                  : isCommitStep
+                    ? "このコミットを確認済みにする"
+                    : "確認済みにする"}
+              </span>
             </button>
           )
         )}

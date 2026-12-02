@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   type CodeAnchor,
+  type CommitWalkthroughBriefing_Serialize,
   commands,
   type FileWalkthroughBriefing_Serialize,
   type GhContextItem,
@@ -17,21 +18,26 @@ import { AiProviderPill } from "./AiProviderPill";
 import { BriefingOverlay } from "./BriefingOverlay";
 import { BriefMePopover } from "./BriefMePopover";
 import {
+  applyCommitWalkthroughResult,
   applyFileWalkthroughResult,
   buildFixInstruction,
   buildGhInlineCommentBody,
   buildLgtmReviewRequest,
   buildPreviewBriefing,
   buildPreviewPostPrInlineCommentResult,
+  buildReviewedCommitsContext,
   buildReviewedContexts,
   buildTourStepsByPath,
   buildTourTrailSteps,
   canDiscardEmptyInlineDraft,
+  canUseByCommitGranularity,
   confirmCurrentHunkAndAdvance,
   createInitialTourState,
+  DEFAULT_BRIEFING_GRANULARITY,
   DEFAULT_BRIEFING_MODE,
   DEFAULT_BRIEFING_SCOPE,
   filterOpenPullRequests,
+  findFirstActiveCommitOid,
   findFirstActiveFilePath,
   formatCodeAnchorChip,
   formatCodeAnchorLines,
@@ -39,6 +45,7 @@ import {
   formatGhBranchSummary,
   formatGhItemOptionLabel,
   formatGhSuggestionBlock,
+  formatReviewedCommitsForRequest,
   formatReviewThreadQuote,
   getAlternativeProviders,
   getAuthStatusMeta,
@@ -46,6 +53,7 @@ import {
   invokeAskReviewQuestion,
   invokeClosePullRequest,
   invokeGenerateBriefing,
+  invokeGenerateCommitWalkthrough,
   invokeGenerateFileWalkthrough,
   invokeGeneratePrOverview,
   invokeMergePullRequest,
@@ -56,6 +64,7 @@ import {
   isPrClosedOrMergedResult,
   isSafeExternalUrl,
   isSuggestionSupportedOnSide,
+  markCurrentTourStepReviewed,
   NO_REPO_BRIEFING_NOTICE,
   navigateTourStep,
   resolveInlineDraftTextForParent,
@@ -63,10 +72,16 @@ import {
   resolveModelLabel,
   resolveProviderSelection,
   resolveProviderStatus,
+  selectTourStep,
+  setCommitWalkthroughLoading,
+  setFileWalkthroughLoading,
+  skipCurrentTourCommitAndAdvance,
   skipCurrentTourFileAndAdvance,
   sortProviders,
+  toggleTourCommitSkip,
   toggleTourFileSkip,
 } from "./briefingModel";
+import { CommitOverviewGuidePanel } from "./CommitOverviewGuidePanel";
 import { FileWalkthroughHeader } from "./FileWalkthroughHeader";
 import { GuidedTourBar } from "./GuidedTourBar";
 import { InlineReviewCard, type InlineReviewMessage } from "./InlineReviewCard";
@@ -1201,5 +1216,632 @@ describe("4-Stage Walkthrough UI Components (Plans 1–4) & PR Completion Modal"
     expect(modalHtml).toContain("作業用ワークツリーを掃除しますか？");
     expect(modalHtml).toContain("ワークツリーを整理する");
     assertCleanReviewUi(modalHtml);
+  });
+});
+
+const SAMPLE_BY_COMMIT_OVERVIEW: PrOverviewBriefing_Serialize = {
+  title: "PR #42 コミット単位ガイド・段階的レビュー導線の構築",
+  source_label: "PR #42",
+  scope_badge: "PR全体（3コミット構成）",
+  who_and_problem:
+    "大きなPRをいきなりファイル単位で見ると背景が追いづらいため、作業の積み上げ順に沿って変更意図を説明できるようにします。",
+  overall_approach:
+    "土台となる型定義の追加からUI実装、最後に定型更新の順でコミットごとに案内します。",
+  granularity: "by_commit",
+  file_order: [],
+  commit_order: [
+    {
+      step_index: 1,
+      oid: "1111111111111111111111111111111111111111",
+      short_oid: "1111111",
+      message_subject: "feat(briefing): コミット単位案内用の型と基本状態を追加",
+      priority: "must_review",
+      reason: "後続UIすべての土台となる状態モデルとコマンド契約を定義しています。",
+      default_skip: false,
+      changed_files_count: 2,
+      additions: 65,
+      deletions: 12,
+    },
+    {
+      step_index: 2,
+      oid: "2222222222222222222222222222222222222222",
+      short_oid: "2222222",
+      message_subject: "chore: ロックファイルの自動更新",
+      priority: "skip_recommended",
+      reason: "自動生成されたロックファイル更新のみのため既定スキップ推奨です。",
+      default_skip: true,
+      changed_files_count: 1,
+      additions: 120,
+      deletions: 4,
+    },
+    {
+      step_index: 3,
+      oid: "3333333333333333333333333333333333333333",
+      short_oid: "3333333",
+      message_subject: "feat(ui): コミット案内パネルと進捗バーを接続",
+      priority: "related",
+      reason: "利用者が画面上でコミットごとの説明とファイル順序を確認できるようにします。",
+      default_skip: false,
+      changed_files_count: 1,
+      additions: 48,
+      deletions: 6,
+    },
+  ],
+  provider: "agy",
+  model_id: "gemini-2.5-pro",
+  effort: "high",
+  session_id: "sess-commit-overview-1",
+};
+
+const SAMPLE_COMMIT_WALKTHROUGH_1: CommitWalkthroughBriefing_Serialize = {
+  commit_oid: "1111111111111111111111111111111111111111",
+  short_oid: "1111111",
+  message_subject: "feat(briefing): コミット単位案内用の型と基本状態を追加",
+  why_this_commit:
+    "PR全体の方針を受け、まず各コミットと配下ファイルを管理する状態モデルが必要です。",
+  what_changed: "ブリーフィング用の状態管理と契約呼び出しヘルパを追加しました。",
+  file_order: [
+    {
+      step_index: 1,
+      file_path: "src/features/briefing/briefingModel.ts",
+      priority: "must_review",
+      reason: "コミット単位の状態遷移ロジックがまとまっています。",
+      default_skip: false,
+      additions: 55,
+      deletions: 10,
+    },
+    {
+      step_index: 2,
+      file_path: "src/features/briefing/briefing.test.tsx",
+      priority: "related",
+      reason: "状態遷移を検証するテストを追加しています。",
+      default_skip: false,
+      additions: 10,
+      deletions: 2,
+    },
+  ],
+  context_takeaway: "コミット配下のファイル順序と引き継ぎ文脈を管理する状態基盤が整いました。",
+  provider: "agy",
+  model_id: "gemini-2.5-pro",
+  effort: "high",
+  session_id: "sess-commit-1",
+};
+
+const SAMPLE_COMMIT_1_FILE_1_WALKTHROUGH: FileWalkthroughBriefing_Serialize = {
+  file_path: "src/features/briefing/briefingModel.ts",
+  file_role: "ガイド付きレビューの状態遷移と引き継ぎコンテキスト集計を担います。",
+  call_path: [
+    { label: "利用者がコミットを確認", kind: "entry", is_current: false },
+    { label: "このファイル: 状態遷移モデル", kind: "model", is_current: true },
+  ],
+  hunks: [
+    {
+      index: 1,
+      title: "コミット単位の初期状態構築",
+      anchor: {
+        file_path: "src/features/briefing/briefingModel.ts",
+        start_line: 10,
+        end_line: 20,
+      },
+      role: "PR全体の提案からコミット順序とスキップ初期値を構築します。",
+      before_behavior: "ファイル一覧のみをフラットに保持していました。",
+      business_reason: "大きいPRでもコミットの脈絡に沿って順番に確認できるようにするためです。",
+    },
+    {
+      index: 2,
+      title: "確認済みコミットの文脈引き継ぎ",
+      anchor: {
+        file_path: "src/features/briefing/briefingModel.ts",
+        start_line: 40,
+        end_line: 52,
+      },
+      role: "完了したコミットの要点を次のコミット説明生成へ渡します。",
+      before_behavior: "ファイル単位の要点のみを引き継いでいました。",
+      business_reason: "前段コミットの意図を踏まえた連続した説明を作るためです。",
+    },
+  ],
+  context_takeaway: "状態遷移モデルでコミット配下のファイル完了時にコミット確認済みへ進みます。",
+  session_id: "sess-commit1-file1",
+  provider: "agy",
+  model_id: "gemini-2.5-pro",
+  effort: "high",
+};
+
+describe("Commit-by-commit Review Mode (Frontend Briefing)", () => {
+  it("invokes generateCommitWalkthrough and validates granularity eligibility helper", async () => {
+    expect(DEFAULT_BRIEFING_GRANULARITY).toBe("by_file");
+    expect(canUseByCommitGranularity({ kind: "working_tree" }, null)).toBe(false);
+    expect(canUseByCommitGranularity({ kind: "working_tree" }, SAMPLE_GH_ITEMS[1])).toBe(false);
+    expect(canUseByCommitGranularity({ kind: "working_tree" }, SAMPLE_GH_ITEMS[0])).toBe(true);
+    expect(
+      canUseByCommitGranularity({ kind: "range", base_oid: "main", head_oid: "HEAD" }, null),
+    ).toBe(true);
+    expect(canUseByCommitGranularity({ kind: "commit", oid: "1111111" }, null)).toBe(true);
+
+    const spy = vi
+      .spyOn(commands, "generateCommitWalkthrough")
+      .mockResolvedValue(SAMPLE_COMMIT_WALKTHROUGH_1);
+
+    const res = await invokeGenerateCommitWalkthrough({
+      repo_path: "/repo/gitbrief",
+      target: { kind: "range", base_oid: "main", head_oid: "HEAD" },
+      commit_oid: SAMPLE_COMMIT_WALKTHROUGH_1.commit_oid,
+      pr_number: 42,
+      issue_number: null,
+      include_file_guide: true,
+      include_hunk_walkthrough: true,
+      pr_goal_context: "PR #42",
+      reviewed_commits: [],
+      session_id: "sess-commit-overview-1",
+      provider: "agy",
+      model_id: "gemini-2.5-pro",
+      effort: "high",
+    });
+
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(res.short_oid).toBe("1111111");
+    expect(res.file_order).toHaveLength(2);
+  });
+
+  it("manages by_commit tour state transitions, commit/file walkthroughs, skips, trail expansion, and context carryover", () => {
+    const c1Oid = SAMPLE_BY_COMMIT_OVERVIEW.commit_order[0].oid;
+    const c2Oid = SAMPLE_BY_COMMIT_OVERVIEW.commit_order[1].oid;
+    const c3Oid = SAMPLE_BY_COMMIT_OVERVIEW.commit_order[2].oid;
+
+    let state = createInitialTourState({
+      overview: SAMPLE_BY_COMMIT_OVERVIEW,
+      scope: DEFAULT_BRIEFING_SCOPE,
+      mode: DEFAULT_BRIEFING_MODE,
+      selectedGhItem: SAMPLE_GH_ITEMS[0],
+    });
+
+    expect(state.granularity).toBe("by_commit");
+    expect(state.activeStep).toEqual({ kind: "overview" });
+    expect(state.commitOrderOids).toEqual([c1Oid, c2Oid, c3Oid]);
+    expect(state.commitsByOid[c2Oid].skipped).toBe(true);
+    expect(findFirstActiveCommitOid(state)).toBe(c1Oid);
+    expect(buildTourStepsByPath(state)).toEqual({});
+
+    // When include_pr_overview is false, start directly at first active commit
+    const noOverviewState = createInitialTourState({
+      overview: SAMPLE_BY_COMMIT_OVERVIEW,
+      scope: { ...DEFAULT_BRIEFING_SCOPE, include_pr_overview: false },
+    });
+    expect(noOverviewState.activeStep).toEqual({
+      kind: "commit_overview",
+      commitOid: c1Oid,
+    });
+
+    // Advance from overview -> commit 1 overview
+    state = confirmCurrentHunkAndAdvance(state);
+    expect(state.overviewReviewed).toBe(true);
+    expect(state.activeStep).toEqual({ kind: "commit_overview", commitOid: c1Oid });
+
+    // If commit 1 is still ungenerated, navigate next skips to commit 3 (since commit 2 is default_skip)
+    const skippedAhead = navigateTourStep(state, "next");
+    expect(skippedAhead.activeStep).toEqual({ kind: "commit_overview", commitOid: c3Oid });
+    expect(skippedAhead.commitsByOid[c1Oid].reviewed).toBe(false);
+
+    // Loading & applying commit 1 walkthrough initializes its filesByPath
+    state = setCommitWalkthroughLoading(state, c1Oid, true, null);
+    expect(state.commitsByOid[c1Oid].loading).toBe(true);
+    state = applyCommitWalkthroughResult(state, c1Oid, SAMPLE_COMMIT_WALKTHROUGH_1);
+    expect(state.commitsByOid[c1Oid].loading).toBe(false);
+    expect(state.commitsByOid[c1Oid].fileOrderPaths).toEqual([
+      "src/features/briefing/briefingModel.ts",
+      "src/features/briefing/briefing.test.tsx",
+    ]);
+    expect(findFirstActiveFilePath(state)).toBe("src/features/briefing/briefingModel.ts");
+
+    // Sidebar step meta uses active commit's filesByPath
+    const commitSidebarMeta = buildTourStepsByPath(state);
+    expect(commitSidebarMeta["src/features/briefing/briefingModel.ts"]).toEqual({
+      stepIndex: 1,
+      skipped: false,
+      reviewed: false,
+      priority: "must_review",
+    });
+
+    // Trail expands overview + commits + generated files under commit 1
+    const trailBeforeFile = buildTourTrailSteps(state);
+    expect(
+      trailBeforeFile.map((s) => ({ kind: s.kind, title: s.title, skipped: s.skipped })),
+    ).toEqual([
+      { kind: "overview", title: "PR全体", skipped: false },
+      { kind: "commit_overview", title: "1111111", skipped: false },
+      { kind: "file", title: "briefing/briefingModel.ts", skipped: false },
+      { kind: "file", title: "briefing/briefing.test.tsx", skipped: false },
+      { kind: "commit_overview", title: "2222222", skipped: true },
+      { kind: "commit_overview", title: "3333333", skipped: false },
+    ]);
+
+    // Advancing from commit_overview enters 1st active file without prematurely marking commit reviewed
+    state = confirmCurrentHunkAndAdvance(state);
+    expect(state.commitsByOid[c1Oid].reviewed).toBe(false);
+    expect(state.activeStep).toEqual({
+      kind: "file",
+      filePath: "src/features/briefing/briefingModel.ts",
+      commitOid: c1Oid,
+      activeHunkIndex: 1,
+    });
+
+    // File loading & walkthrough result inside commit
+    state = setFileWalkthroughLoading(
+      state,
+      "src/features/briefing/briefingModel.ts",
+      true,
+      null,
+      c1Oid,
+    );
+    expect(
+      state.commitsByOid[c1Oid].filesByPath["src/features/briefing/briefingModel.ts"].loading,
+    ).toBe(true);
+    state = applyFileWalkthroughResult(
+      state,
+      "src/features/briefing/briefingModel.ts",
+      SAMPLE_COMMIT_1_FILE_1_WALKTHROUGH,
+      c1Oid,
+    );
+    expect(buildReviewedContexts(state, "src/features/briefing/briefing.test.tsx", c1Oid)).toEqual([
+      {
+        file_path: "src/features/briefing/briefingModel.ts",
+        summary: SAMPLE_COMMIT_1_FILE_1_WALKTHROUGH.context_takeaway,
+      },
+    ]);
+
+    // Step through hunk 1 -> hunk 2 -> next file in commit 1
+    state = confirmCurrentHunkAndAdvance(state);
+    expect(state.activeStep).toEqual({
+      kind: "file",
+      filePath: "src/features/briefing/briefingModel.ts",
+      commitOid: c1Oid,
+      activeHunkIndex: 2,
+    });
+    state = confirmCurrentHunkAndAdvance(state);
+    expect(
+      state.commitsByOid[c1Oid].filesByPath["src/features/briefing/briefingModel.ts"].reviewed,
+    ).toBe(true);
+    expect(state.activeStep).toEqual({
+      kind: "file",
+      filePath: "src/features/briefing/briefing.test.tsx",
+      commitOid: c1Oid,
+      activeHunkIndex: 1,
+    });
+
+    // Navigating prev from commit 1's 1st file vs 2nd file
+    const prevFromSecondFile = navigateTourStep(state, "prev");
+    expect(prevFromSecondFile.activeStep).toEqual({
+      kind: "file",
+      filePath: "src/features/briefing/briefingModel.ts",
+      commitOid: c1Oid,
+      activeHunkIndex: 1,
+    });
+    expect(navigateTourStep(prevFromSecondFile, "prev").activeStep).toEqual({
+      kind: "commit_overview",
+      commitOid: c1Oid,
+    });
+
+    // Skipping the last active file in commit 1 marks commit 1 reviewed and advances to commit 3
+    const afterSkipLastFile = skipCurrentTourFileAndAdvance(state);
+    expect(
+      afterSkipLastFile.commitsByOid[c1Oid].filesByPath["src/features/briefing/briefing.test.tsx"]
+        .skipped,
+    ).toBe(true);
+    expect(afterSkipLastFile.commitsByOid[c1Oid].reviewed).toBe(true);
+    expect(afterSkipLastFile.activeStep).toEqual({
+      kind: "commit_overview",
+      commitOid: c3Oid,
+    });
+
+    // Confirming the last active file in commit 1 also marks commit 1 reviewed and advances to commit 3
+    state = confirmCurrentHunkAndAdvance(state);
+    expect(
+      state.commitsByOid[c1Oid].filesByPath["src/features/briefing/briefing.test.tsx"].reviewed,
+    ).toBe(true);
+    expect(state.commitsByOid[c1Oid].reviewed).toBe(true);
+    expect(state.activeStep).toEqual({ kind: "commit_overview", commitOid: c3Oid });
+
+    // Prev from commit 3 returns to commit 1's last active file
+    expect(navigateTourStep(state, "prev").activeStep).toEqual({
+      kind: "file",
+      filePath: "src/features/briefing/briefing.test.tsx",
+      commitOid: c1Oid,
+      activeHunkIndex: 1,
+    });
+
+    // Reviewed commits context includes commit 1
+    expect(buildReviewedCommitsContext(state, c3Oid)).toEqual([
+      {
+        short_oid: "1111111",
+        message_subject: "feat(briefing): コミット単位案内用の型と基本状態を追加",
+        context_takeaway: SAMPLE_COMMIT_WALKTHROUGH_1.context_takeaway,
+      },
+    ]);
+    expect(formatReviewedCommitsForRequest(state, c3Oid)).toEqual([
+      `1111111 (feat(briefing): コミット単位案内用の型と基本状態を追加): ${SAMPLE_COMMIT_WALKTHROUGH_1.context_takeaway}`,
+    ]);
+
+    // Toggle commit 2 back in, then skip commit 3 and advance -> enters commit 2? Wait: commit 2 precedes commit 3,
+    // so skipping commit 2 advances to commit 3, and toggling file skip in commit 1 works independently.
+    state = toggleTourCommitSkip(state, c2Oid);
+    expect(state.commitsByOid[c2Oid].skipped).toBe(false);
+    state = selectTourStep(state, { kind: "commit_overview", commitOid: c2Oid });
+    state = skipCurrentTourCommitAndAdvance(state);
+    expect(state.commitsByOid[c2Oid].skipped).toBe(true);
+    expect(state.activeStep).toEqual({ kind: "commit_overview", commitOid: c3Oid });
+
+    // Confirming ungenerated commit 3 marks it reviewed
+    state = markCurrentTourStepReviewed(state);
+    expect(state.commitsByOid[c3Oid].reviewed).toBe(true);
+    expect(buildReviewedCommitsContext(state)).toHaveLength(2);
+
+    // Confirming commit_overview when all files inside commit are skipped advances to next commit
+    let allSkippedCommitState = createInitialTourState({
+      overview: SAMPLE_BY_COMMIT_OVERVIEW,
+      scope: { ...DEFAULT_BRIEFING_SCOPE, include_pr_overview: false },
+    });
+    allSkippedCommitState = applyCommitWalkthroughResult(
+      allSkippedCommitState,
+      c1Oid,
+      SAMPLE_COMMIT_WALKTHROUGH_1,
+    );
+    allSkippedCommitState = toggleTourFileSkip(
+      allSkippedCommitState,
+      "src/features/briefing/briefingModel.ts",
+      c1Oid,
+    );
+    allSkippedCommitState = toggleTourFileSkip(
+      allSkippedCommitState,
+      "src/features/briefing/briefing.test.tsx",
+      c1Oid,
+    );
+    allSkippedCommitState = confirmCurrentHunkAndAdvance(allSkippedCommitState);
+    expect(allSkippedCommitState.commitsByOid[c1Oid].reviewed).toBe(true);
+    expect(allSkippedCommitState.activeStep).toEqual({
+      kind: "commit_overview",
+      commitOid: c3Oid,
+    });
+  });
+
+  it("renders BriefMePopover granularity options and disables by_commit for working_tree without PR", () => {
+    const workingTreeHtml = renderToStaticMarkup(
+      createElement(BriefMePopover, {
+        isOpen: true,
+        onClose: vi.fn(),
+        repoPath: "/repo/gitbrief",
+        target: { kind: "working_tree" },
+        provider: "agy",
+        modelId: "gemini-2.5-pro",
+        effort: "high",
+        ghItems: SAMPLE_GH_ITEMS,
+        selectedGhItem: SAMPLE_GH_ITEMS[1], // Issue, not PR
+        onStartWalkthrough: vi.fn(),
+      }),
+    );
+
+    expect(workingTreeHtml).toContain("進め方の粒度");
+    expect(workingTreeHtml).toContain('data-testid="brief-me-granularity-by_file"');
+    expect(workingTreeHtml).toContain('data-testid="brief-me-granularity-by_commit"');
+    expect(workingTreeHtml).toContain(
+      "ファイル単位で追う（PR全体のあと、全変更ファイルを順番に確認）",
+    );
+    expect(workingTreeHtml).toContain(
+      "コミット単位で順番を決めて細かく追う（PR全体のあと、各コミットごとに説明とファイル順番を作成）",
+    );
+    expect(workingTreeHtml).toContain('data-testid="brief-me-by-commit-note"');
+    expect(workingTreeHtml).toContain("PR またはブランチ範囲／コミット選択時に利用できます");
+    expect(workingTreeHtml).toMatch(
+      /<button[^>]*disabled=""[^>]*data-testid="brief-me-granularity-by_commit"/,
+    );
+    assertCleanReviewUi(workingTreeHtml);
+
+    const prSelectedHtml = renderToStaticMarkup(
+      createElement(BriefMePopover, {
+        isOpen: true,
+        onClose: vi.fn(),
+        repoPath: "/repo/gitbrief",
+        target: { kind: "working_tree" },
+        provider: "agy",
+        modelId: "gemini-2.5-pro",
+        effort: "high",
+        ghItems: SAMPLE_GH_ITEMS,
+        selectedGhItem: SAMPLE_GH_ITEMS[0], // Pull Request
+        granularity: "by_commit",
+        onStartWalkthrough: vi.fn(),
+      }),
+    );
+
+    expect(prSelectedHtml).not.toContain('data-testid="brief-me-by-commit-note"');
+    expect(prSelectedHtml).not.toMatch(
+      /<button[^>]*disabled=""[^>]*data-testid="brief-me-granularity-by_commit"/,
+    );
+    expect(prSelectedHtml).toMatch(
+      /<button[^>]*aria-pressed="true"[^>]*data-testid="brief-me-granularity-by_commit"/,
+    );
+    assertCleanReviewUi(prSelectedHtml);
+
+    const rangeTargetHtml = renderToStaticMarkup(
+      createElement(BriefMePopover, {
+        isOpen: true,
+        onClose: vi.fn(),
+        repoPath: "/repo/gitbrief",
+        target: { kind: "range", base_oid: "main", head_oid: "HEAD" },
+        provider: "agy",
+        modelId: "gemini-2.5-pro",
+        effort: "high",
+        ghItems: SAMPLE_GH_ITEMS,
+        selectedGhItem: null,
+        granularity: "by_commit",
+        onStartWalkthrough: vi.fn(),
+      }),
+    );
+
+    expect(rangeTargetHtml).not.toContain('data-testid="brief-me-by-commit-note"');
+    expect(rangeTargetHtml).not.toMatch(
+      /<button[^>]*disabled=""[^>]*data-testid="brief-me-granularity-by_commit"/,
+    );
+    assertCleanReviewUi(rangeTargetHtml);
+  });
+
+  it("renders PrOverviewGuidePanel commit_order and GuidedTourBar commit pills", () => {
+    const tourState = createInitialTourState({
+      overview: SAMPLE_BY_COMMIT_OVERVIEW,
+      selectedGhItem: SAMPLE_GH_ITEMS[0],
+    });
+    const overviewHtml = renderToStaticMarkup(
+      createElement(PrOverviewGuidePanel, {
+        overview: SAMPLE_BY_COMMIT_OVERVIEW,
+        onToggleSkipFile: vi.fn(),
+        onToggleSkipCommit: vi.fn(),
+        onSelectCommit: vi.fn(),
+        onConfirmOverviewAndStart: vi.fn(),
+      }),
+    );
+
+    expect(overviewHtml).toContain(
+      "AIが提案する追うべきコミット順序（チェックを外してスキップ可能）",
+    );
+    expect(overviewHtml).toContain('data-testid="pr-overview-commit-order"');
+    expect(overviewHtml).toContain('data-testid="pr-overview-commit-row-1"');
+    expect(overviewHtml).toContain('data-testid="pr-overview-commit-checkbox-1"');
+    expect(overviewHtml).toContain(
+      "1. 1111111 feat(briefing): コミット単位案内用の型と基本状態を追加",
+    );
+    expect(overviewHtml).toContain("2 files +65 -12");
+    expect(overviewHtml).toContain('data-testid="pr-overview-commit-skip-1"');
+    expect(overviewHtml).toContain('data-testid="pr-overview-start-commits-btn"');
+    expect(overviewHtml).toContain("PR全体を確認して 1つ目のコミットへ");
+    expect(overviewHtml).not.toContain('data-testid="pr-overview-start-files-btn"');
+    assertCleanReviewUi(overviewHtml);
+
+    // Advance to commit 1 in GuidedTourBar
+    const atCommitState = confirmCurrentHunkAndAdvance(tourState);
+    const commitSteps = buildTourTrailSteps(atCommitState);
+    const barWithCommitSkip = renderToStaticMarkup(
+      createElement(GuidedTourBar, {
+        steps: commitSteps,
+        activeStep: atCommitState.activeStep,
+        onSelectStep: vi.fn(),
+        onMarkReviewed: vi.fn(),
+        onSkipCurrentCommit: vi.fn(),
+        onPrev: vi.fn(),
+        onNext: vi.fn(),
+        onClose: vi.fn(),
+      }),
+    );
+
+    expect(barWithCommitSkip).toContain("Step 2 / 4 · 1111111");
+    expect(barWithCommitSkip).toContain('data-step-kind="commit_overview"');
+    expect(barWithCommitSkip).toContain("2. 1111111");
+    expect(barWithCommitSkip).toContain('data-testid="guided-tour-skip-commit-btn"');
+    expect(barWithCommitSkip).toContain("このコミットをスキップ");
+    expect(barWithCommitSkip).toContain('data-testid="guided-tour-mark-reviewed-btn"');
+    expect(barWithCommitSkip).toContain("このコミットを確認済みにする");
+    assertCleanReviewUi(barWithCommitSkip);
+
+    const barWithoutCommitSkip = renderToStaticMarkup(
+      createElement(GuidedTourBar, {
+        steps: commitSteps,
+        activeStep: atCommitState.activeStep,
+        onSelectStep: vi.fn(),
+        onMarkReviewed: vi.fn(),
+        onPrev: vi.fn(),
+        onNext: vi.fn(),
+        onClose: vi.fn(),
+      }),
+    );
+    expect(barWithoutCommitSkip).not.toContain('data-testid="guided-tour-skip-commit-btn"');
+    expect(barWithoutCommitSkip).toContain("このコミットを確認済みにする");
+  });
+
+  it("renders CommitOverviewGuidePanel in loading, error, ungenerated prompt, and generated states", () => {
+    const commitStep = SAMPLE_BY_COMMIT_OVERVIEW.commit_order[0];
+
+    const loadingHtml = renderToStaticMarkup(
+      createElement(CommitOverviewGuidePanel, {
+        commitStep,
+        walkthrough: null,
+        loading: true,
+        onGenerate: vi.fn(),
+        onSkipCommit: vi.fn(),
+        onToggleSkipFile: vi.fn(),
+        onConfirmCommitAndStart: vi.fn(),
+      }),
+    );
+    expect(loadingHtml).toContain('data-testid="commit-overview-loading"');
+    expect(loadingHtml).toContain("1111111");
+    assertCleanReviewUi(loadingHtml);
+
+    const errorHtml = renderToStaticMarkup(
+      createElement(CommitOverviewGuidePanel, {
+        commitStep,
+        walkthrough: null,
+        error: "provider_unavailable: AIプロバイダに接続できませんでした",
+        onGenerate: vi.fn(),
+        onRetry: vi.fn(),
+        onSkipCommit: vi.fn(),
+        onToggleSkipFile: vi.fn(),
+        onConfirmCommitAndStart: vi.fn(),
+      }),
+    );
+    expect(errorHtml).toContain('data-testid="commit-overview-error"');
+    expect(errorHtml).toContain("AIプロバイダに接続できませんでした");
+    expect(errorHtml).toContain("再試行");
+    assertCleanReviewUi(errorHtml);
+
+    const promptHtml = renderToStaticMarkup(
+      createElement(CommitOverviewGuidePanel, {
+        commitStep,
+        walkthrough: null,
+        reviewedCommitsCount: 1,
+        onGenerate: vi.fn(),
+        onSkipCommit: vi.fn(),
+        onToggleSkipFile: vi.fn(),
+        onConfirmCommitAndStart: vi.fn(),
+      }),
+    );
+    expect(promptHtml).toContain('data-testid="commit-overview-prompt"');
+    expect(promptHtml).toContain("省トークン・都度生成モード");
+    expect(promptHtml).toContain("1111111");
+    expect(promptHtml).toContain(commitStep.message_subject);
+    expect(promptHtml).toContain("要確認");
+    expect(promptHtml).toContain("2 files +65 -12");
+    expect(promptHtml).toContain("確認済みコミット（1件）");
+    expect(promptHtml).toContain('data-testid="commit-generate-btn"');
+    expect(promptHtml).toContain("このコミットの説明と追う順番を生成する");
+    expect(promptHtml).toContain('data-testid="commit-skip-btn"');
+    expect(promptHtml).toContain("説明なしでこのコミットをスキップ");
+    assertCleanReviewUi(promptHtml);
+
+    const generatedHtml = renderToStaticMarkup(
+      createElement(CommitOverviewGuidePanel, {
+        commitStep,
+        walkthrough: SAMPLE_COMMIT_WALKTHROUGH_1,
+        onGenerate: vi.fn(),
+        onSkipCommit: vi.fn(),
+        onToggleSkipFile: vi.fn(),
+        onSelectFile: vi.fn(),
+        onConfirmCommitAndStart: vi.fn(),
+      }),
+    );
+    expect(generatedHtml).toContain('data-testid="commit-overview-guide-panel"');
+    expect(generatedHtml).toContain("なぜこのコミットが必要か");
+    expect(generatedHtml).toContain(SAMPLE_COMMIT_WALKTHROUGH_1.why_this_commit);
+    expect(generatedHtml).toContain("このコミットで変えたこと");
+    expect(generatedHtml).toContain(SAMPLE_COMMIT_WALKTHROUGH_1.what_changed);
+    expect(generatedHtml).toContain("次工程への引き継ぎ要点");
+    expect(generatedHtml).toContain(SAMPLE_COMMIT_WALKTHROUGH_1.context_takeaway);
+    expect(generatedHtml).toContain(
+      "このコミット内で追うファイル順序（チェックを外してスキップ可能）",
+    );
+    expect(generatedHtml).toContain('data-testid="commit-overview-file-order"');
+    expect(generatedHtml).toContain('data-testid="commit-overview-file-row-1"');
+    expect(generatedHtml).toContain('data-testid="commit-overview-file-checkbox-1"');
+    expect(generatedHtml).toContain('data-testid="commit-overview-file-skip-1"');
+    expect(generatedHtml).toContain('data-testid="commit-skip-after-btn"');
+    expect(generatedHtml).toContain("このコミットをスキップ");
+    expect(generatedHtml).toContain('data-testid="commit-start-files-btn"');
+    expect(generatedHtml).toContain("このコミットの概要を確認して 1つ目のファイルへ");
+    assertCleanReviewUi(generatedHtml);
   });
 });
