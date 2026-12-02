@@ -67,9 +67,73 @@ export const commands = {
 	startVoiceRecording: (options?: InvokeOptions) => __TAURI_INVOKE<VoiceRecordingStartResult_Serialize>("start_voice_recording", undefined, options),
 	stopAndTranscribeVoice: (recordingId: string, initialPrompt: string | null, options?: InvokeOptions) => __TAURI_INVOKE<TranscriptionResult_Serialize>("stop_and_transcribe_voice", { recordingId, initialPrompt }, options),
 	cancelVoiceRecording: (recordingId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("cancel_voice_recording", { recordingId }, options),
+	getAgentBotStatus: (options?: InvokeOptions) => __TAURI_INVOKE<AgentBotStatus_Serialize>("get_agent_bot_status", undefined, options),
+	refreshAgentBotStatus: (options?: InvokeOptions) => __TAURI_INVOKE<AgentBotStatus_Serialize>("refresh_agent_bot_status", undefined, options),
+	startGithubAppManifestSetup: (request: StartManifestSetupRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<AgentBotStatus_Serialize>("start_github_app_manifest_setup", { request }, options),
+	cancelGithubAppManifestSetup: (options?: InvokeOptions) => __TAURI_INVOKE<null>("cancel_github_app_manifest_setup", undefined, options),
+	registerGithubAppManual: (request: RegisterManualAppRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<AgentBotStatus_Serialize>("register_github_app_manual", { request }, options),
+	disconnectAgentBot: (options?: InvokeOptions) => __TAURI_INVOKE<AgentBotStatus_Serialize>("disconnect_agent_bot", undefined, options),
+	testAgentBotToken: (request: TestAgentBotTokenRequest, options?: InvokeOptions) => __TAURI_INVOKE<TestAgentBotTokenResult_Serialize>("test_agent_bot_token", { request }, options),
+	installAgentCliHooks: (request: InstallCliHooksRequest, options?: InvokeOptions) => __TAURI_INVOKE<AgentBotStatus_Serialize>("install_agent_cli_hooks", { request }, options),
+	uninstallAgentCliHooks: (request: UninstallCliHooksRequest, options?: InvokeOptions) => __TAURI_INVOKE<AgentBotStatus_Serialize>("uninstall_agent_cli_hooks", { request }, options),
+	setAgentHookPolicy: (request: SetAgentHookPolicyRequest, options?: InvokeOptions) => __TAURI_INVOKE<AgentBotStatus_Serialize>("set_agent_hook_policy", { request }, options),
+	pushBranchAsBot: (repoPath: string, options?: InvokeOptions) => __TAURI_INVOKE<GitSyncResult>("push_branch_as_bot", { repoPath }, options),
+	createPullRequestAsBot: (request: CreateBotPullRequestRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<CreateBotPullRequestResult>("create_pull_request_as_bot", { request }, options),
 };
 
 /* Types */
+export type AgentBotInstallation = AgentBotInstallation_Serialize | AgentBotInstallation_Deserialize;
+
+export type AgentBotInstallation_Deserialize = {
+	installation_id: string,
+	account_login: string,
+	account_type: string,
+	scope: BotInstallationScope,
+	html_url?: string | null,
+};
+
+export type AgentBotInstallation_Serialize = {
+	installation_id: string,
+	account_login: string,
+	account_type: string,
+	scope: BotInstallationScope,
+	html_url: string | null,
+};
+
+export type AgentBotStatus = AgentBotStatus_Serialize | AgentBotStatus_Deserialize;
+
+export type AgentBotStatus_Deserialize = {
+	configured: boolean,
+	app_id?: string | null,
+	app_slug?: string | null,
+	bot_actor_login?: string | null,
+	app_html_url?: string | null,
+	install_app_url?: string | null,
+	key_storage?: KeyStorageBackend | null,
+	viewer_login?: string | null,
+	policy: HookExecutionPolicy,
+	installations: AgentBotInstallation_Deserialize[],
+	cli_hooks: CliHookStatus_Deserialize[],
+	executable_path: string,
+};
+
+export type AgentBotStatus_Serialize = {
+	configured: boolean,
+	app_id: string | null,
+	app_slug: string | null,
+	bot_actor_login: string | null,
+	app_html_url: string | null,
+	install_app_url: string | null,
+	key_storage: KeyStorageBackend | null,
+	viewer_login: string | null,
+	policy: HookExecutionPolicy,
+	installations: AgentBotInstallation_Serialize[],
+	cli_hooks: CliHookStatus_Serialize[],
+	executable_path: string,
+};
+
+export type AgentCliClient = "agy" | "claude" | "codex";
+
 export type AiProviderKind = 
 /**  Antigravity CLI (`agy`) — default Gemini provider */
 "agy" | 
@@ -79,6 +143,8 @@ export type AiProviderKind =
 "codex";
 
 export type AppError = { code: "repo_not_found"; message: string } | { code: "git_error"; message: string } | { code: "invalid_revision"; message: string } | { code: "provider_unavailable"; message: string } | { code: "not_implemented"; message: string } | { code: "io_error"; message: string };
+
+export type BotInstallationScope = "unknown" | "all_repositories" | "selected_repositories";
 
 export type BriefingGenerationMode = "on_demand" | "eager_all";
 
@@ -186,6 +252,26 @@ export type CleanupWorktreesResult = {
 	deleted_branches: string[],
 	skipped: string[],
 	summary: string,
+};
+
+export type CliHookStatus = CliHookStatus_Serialize | CliHookStatus_Deserialize;
+
+export type CliHookStatus_Deserialize = {
+	client: AgentCliClient,
+	label: string,
+	config_path: string,
+	config_exists: boolean,
+	hook_installed: boolean,
+	managed_command?: string | null,
+};
+
+export type CliHookStatus_Serialize = {
+	client: AgentCliClient,
+	label: string,
+	config_path: string,
+	config_exists: boolean,
+	hook_installed: boolean,
+	managed_command: string | null,
 };
 
 export type CloneRequest = CloneRequest_Serialize | CloneRequest_Deserialize;
@@ -340,6 +426,38 @@ export type CommitWalkthroughRequest_Serialize = {
 	effort: EffortLevel,
 };
 
+export type CreateBotPullRequestRequest = CreateBotPullRequestRequest_Serialize | CreateBotPullRequestRequest_Deserialize;
+
+export type CreateBotPullRequestRequest_Deserialize = {
+	repo_path: string,
+	head_branch?: string | null,
+	base_branch: string,
+	title: string,
+	body: string,
+	draft: boolean,
+	push_first: boolean,
+};
+
+export type CreateBotPullRequestRequest_Serialize = {
+	repo_path: string,
+	head_branch: string | null,
+	base_branch: string,
+	title: string,
+	body: string,
+	draft: boolean,
+	push_first: boolean,
+};
+
+export type CreateBotPullRequestResult = {
+	pr_number: number,
+	title: string,
+	head_branch: string,
+	base_branch: string,
+	author_login: string,
+	url: string,
+	summary: string,
+};
+
 export type DiffRequest = DiffRequest_Serialize | DiffRequest_Deserialize;
 
 export type DiffRequest_Deserialize = {
@@ -475,6 +593,8 @@ export type GhContextItem_Deserialize = {
 	base_ref?: string | null,
 	url?: string | null,
 	state: string,
+	author_login?: string | null,
+	is_bot_author: boolean,
 };
 
 export type GhContextItem_Serialize = {
@@ -485,6 +605,8 @@ export type GhContextItem_Serialize = {
 	base_ref: string | null,
 	url: string | null,
 	state: string,
+	author_login: string | null,
+	is_bot_author: boolean,
 };
 
 export type GhDiffSide = "left" | "right";
@@ -514,6 +636,8 @@ export type GraphSnapshot_Serialize = {
 	has_more: boolean,
 };
 
+export type HookExecutionPolicy = "auto_rewrite" | "block_ai_push";
+
 export type HunkWalkthroughGuide = {
 	index: number,
 	title: string,
@@ -521,6 +645,18 @@ export type HunkWalkthroughGuide = {
 	role: string,
 	before_behavior: string,
 	business_reason: string,
+};
+
+export type InstallCliHooksRequest = {
+	clients: AgentCliClient[],
+	policy: HookExecutionPolicy,
+};
+
+export type KeyStorageBackend = "mac_os_keychain" | "linux_secret_service" | "protected_local_file";
+
+export type ManifestSetupReadyPayload = {
+	start_url: string,
+	account_target: string,
 };
 
 export type MergePrMethod = "merge" | "squash" | "rebase";
@@ -835,6 +971,20 @@ export type RefineVoiceDraftResult = {
 	used_effort: EffortLevel,
 };
 
+export type RegisterManualAppRequest = RegisterManualAppRequest_Serialize | RegisterManualAppRequest_Deserialize;
+
+export type RegisterManualAppRequest_Deserialize = {
+	app_id: string,
+	app_slug?: string | null,
+	private_key_pem: string,
+};
+
+export type RegisterManualAppRequest_Serialize = {
+	app_id: string,
+	app_slug: string | null,
+	private_key_pem: string,
+};
+
 export type RepoSummary = RepoSummary_Serialize | RepoSummary_Deserialize;
 
 export type RepoSummary_Deserialize = {
@@ -915,6 +1065,10 @@ export type SendFixResult_Serialize = {
 	applied: boolean,
 };
 
+export type SetAgentHookPolicyRequest = {
+	policy: HookExecutionPolicy,
+};
+
 export type SplitDiffRow = SplitDiffRow_Serialize | SplitDiffRow_Deserialize;
 
 export type SplitDiffRow_Deserialize = {
@@ -939,11 +1093,49 @@ export type SplitDiffRow_Serialize = {
 	right_tokens: TokenSpan[],
 };
 
+export type StartManifestSetupRequest = StartManifestSetupRequest_Serialize | StartManifestSetupRequest_Deserialize;
+
+export type StartManifestSetupRequest_Deserialize = {
+	app_name?: string | null,
+	organization_login?: string | null,
+};
+
+export type StartManifestSetupRequest_Serialize = {
+	app_name: string | null,
+	organization_login: string | null,
+};
+
 export type SubmitPrReviewRequest = {
 	repo_path: string,
 	pr_number: number,
 	verdict: PrReviewVerdict,
 	body: string,
+};
+
+export type TestAgentBotTokenRequest = {
+	repo_path: string,
+};
+
+export type TestAgentBotTokenResult = TestAgentBotTokenResult_Serialize | TestAgentBotTokenResult_Deserialize;
+
+export type TestAgentBotTokenResult_Deserialize = {
+	ok: boolean,
+	repo_slug: string,
+	bot_actor_login: string,
+	installation_id: string,
+	expires_at?: string | null,
+	permissions: string[],
+	message: string,
+};
+
+export type TestAgentBotTokenResult_Serialize = {
+	ok: boolean,
+	repo_slug: string,
+	bot_actor_login: string,
+	installation_id: string,
+	expires_at: string | null,
+	permissions: string[],
+	message: string,
 };
 
 export type TokenSpan = {
@@ -965,7 +1157,11 @@ export type TranscriptionResult_Serialize = {
 	duration_ms: number,
 };
 
-export type VoiceDraftKind = "code_comment" | "pr_reply" | "ai_question" | "commit_message";
+export type UninstallCliHooksRequest = {
+	clients: AgentCliClient[],
+};
+
+export type VoiceDraftKind = "code_comment" | "pr_reply" | "ai_question" | "commit_message" | "pr_description";
 
 export type VoiceModelState = "ready" | "downloading" | "not_downloaded" | "error";
 

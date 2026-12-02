@@ -159,6 +159,8 @@ const SAMPLE_GH_ITEMS: GhContextItem[] = [
     base_ref: "main",
     url: "https://github.com/gitbrief-dev/gitbrief/pull/42",
     state: "OPEN",
+    author_login: "gitbrief-agent[bot]",
+    is_bot_author: true,
   },
   {
     number: 18,
@@ -168,6 +170,8 @@ const SAMPLE_GH_ITEMS: GhContextItem[] = [
     base_ref: null,
     url: "https://github.com/gitbrief-dev/gitbrief/issues/18",
     state: "OPEN",
+    author_login: null,
+    is_bot_author: false,
   },
 ];
 
@@ -804,6 +808,8 @@ describe("InlineReviewCard rendering & close controls", () => {
         base_ref: "main",
         url: "https://github.com/gitbrief-dev/gitbrief/pull/99",
         state: "MERGED",
+        author_login: null,
+        is_bot_author: false,
       },
     ];
     const openPrs = filterOpenPullRequests(mixedGhItems);

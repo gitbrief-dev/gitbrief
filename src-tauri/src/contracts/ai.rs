@@ -128,6 +128,8 @@ pub struct GhContextItem {
     pub base_ref: Option<String>,
     pub url: Option<String>,
     pub state: String,
+    pub author_login: Option<String>,
+    pub is_bot_author: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -437,6 +439,7 @@ pub enum VoiceDraftKind {
     PrReply,
     AiQuestion,
     CommitMessage,
+    PrDescription,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]

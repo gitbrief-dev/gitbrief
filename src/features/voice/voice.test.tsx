@@ -758,6 +758,8 @@ describe("VoiceDictateButton: state transitions, refineVoiceDraft, fallback & in
       head_ref: "issue-8",
       base_ref: "main",
       url: "https://github.com/gitbrief-dev/gitbrief/pull/8",
+      author_login: "gitbrief-agent[bot]",
+      is_bot_author: true,
     };
 
     const prModalHtml = renderToStaticMarkup(

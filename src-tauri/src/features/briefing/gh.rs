@@ -356,6 +356,8 @@ pub(crate) fn parse_gh_pr_list(json: &str) -> Result<Vec<GhContextItem>, AppErro
             base_ref: normalize_non_empty(item.base_ref_name),
             url: normalize_non_empty(item.url),
             state: item.state,
+            author_login: None,
+            is_bot_author: false,
         })
         .collect())
 }
@@ -373,6 +375,8 @@ pub(crate) fn parse_gh_issue_list(json: &str) -> Result<Vec<GhContextItem>, AppE
             base_ref: None,
             url: normalize_non_empty(item.url),
             state: item.state,
+            author_login: None,
+            is_bot_author: false,
         })
         .collect())
 }

@@ -5,8 +5,14 @@ pub mod observability;
 use tauri::Manager;
 use tauri_specta::{collect_commands, Builder};
 
-use crate::contracts::{AppError, VoiceWaveformPayload};
+use crate::contracts::{AppError, ManifestSetupReadyPayload, VoiceWaveformPayload};
 use crate::features::{
+    agent_auth::{
+        cancel_github_app_manifest_setup, create_pull_request_as_bot, disconnect_agent_bot,
+        get_agent_bot_status, install_agent_cli_hooks, push_branch_as_bot,
+        refresh_agent_bot_status, register_github_app_manual, set_agent_hook_policy,
+        start_github_app_manifest_setup, test_agent_bot_token, uninstall_agent_cli_hooks,
+    },
     ai_providers::list_ai_providers,
     briefing::{
         ask_review_question, close_pull_request, generate_briefing, generate_commit_walkthrough,
@@ -45,6 +51,7 @@ where
 pub fn build_specta_builder() -> Builder<tauri::Wry> {
     Builder::<tauri::Wry>::new()
         .typ::<VoiceWaveformPayload>()
+        .typ::<ManifestSetupReadyPayload>()
         .commands(collect_commands![
             open_repository,
             clone_repository,
@@ -93,6 +100,18 @@ pub fn build_specta_builder() -> Builder<tauri::Wry> {
             start_voice_recording,
             stop_and_transcribe_voice,
             cancel_voice_recording,
+            get_agent_bot_status,
+            refresh_agent_bot_status,
+            start_github_app_manifest_setup,
+            cancel_github_app_manifest_setup,
+            register_github_app_manual,
+            disconnect_agent_bot,
+            test_agent_bot_token,
+            install_agent_cli_hooks,
+            uninstall_agent_cli_hooks,
+            set_agent_hook_policy,
+            push_branch_as_bot,
+            create_pull_request_as_bot,
         ])
 }
 
