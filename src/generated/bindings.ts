@@ -53,9 +53,9 @@ export const commands = {
 	submitPrReview: (request: SubmitPrReviewRequest, options?: InvokeOptions) => __TAURI_INVOKE<PrActionResult_Serialize>("submit_pr_review", { request }, options),
 	mergePullRequest: (request: MergePrRequest, options?: InvokeOptions) => __TAURI_INVOKE<PrActionResult_Serialize>("merge_pull_request", { request }, options),
 	closePullRequest: (request: ClosePrRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<PrActionResult_Serialize>("close_pull_request", { request }, options),
-	/**  Phase 2 (Worker F): inspect local Whisper model availability in app data directory. */
+	/**  Inspect local voice recognition model availability in app data directory. */
 	getVoiceModelStatus: (options?: InvokeOptions) => __TAURI_INVOKE<VoiceModelStatus_Serialize>("get_voice_model_status", undefined, options),
-	/**  Phase 2 (Worker F): download the quantized Whisper model on demand with progress events. */
+	/**  Download the quantized voice recognition model on demand with progress events. */
 	prepareVoiceModel: (options?: InvokeOptions) => __TAURI_INVOKE<VoiceModelStatus_Serialize>("prepare_voice_model", undefined, options),
 	/**  Phase 2 (Worker F): transcribe recorded PCM/WAV audio file locally with optional code-symbol hint prompt. */
 	transcribeAudio: (audioPath: string, initialPrompt: string | null, options?: InvokeOptions) => __TAURI_INVOKE<TranscriptionResult_Serialize>("transcribe_audio", { audioPath, initialPrompt }, options),
