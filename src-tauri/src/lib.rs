@@ -7,10 +7,12 @@ use tauri_specta::{collect_commands, Builder};
 
 use crate::features::{
     ai_providers::list_ai_providers,
-    briefing::{ask_review_question, generate_briefing},
+    briefing::{ask_review_question, generate_briefing, list_pr_issues, send_fix_to_agent},
     diff_engine::get_module_diff,
     repo_graph::{get_commit_detail, get_graph_snapshot, get_range_detail, open_repository},
-    voice::transcribe_audio,
+    voice::{
+        get_voice_model_status, prepare_voice_model, transcribe_audio, transcribe_audio_base64,
+    },
 };
 
 pub fn build_specta_builder() -> Builder<tauri::Wry> {
@@ -21,9 +23,14 @@ pub fn build_specta_builder() -> Builder<tauri::Wry> {
         get_range_detail,
         get_module_diff,
         list_ai_providers,
+        list_pr_issues,
         generate_briefing,
         ask_review_question,
+        send_fix_to_agent,
+        get_voice_model_status,
+        prepare_voice_model,
         transcribe_audio,
+        transcribe_audio_base64,
     ])
 }
 
