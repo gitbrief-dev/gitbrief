@@ -1,9 +1,16 @@
+mod branch_sync;
+mod clone;
 mod dag;
+mod git_cmd;
 mod refs;
+mod stash;
 mod stats;
+mod working_tree;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_git_ops;
 
 use std::path::{Path, PathBuf};
 
@@ -164,7 +171,7 @@ pub fn get_range_detail(
 }
 
 #[tracing::instrument(skip_all)]
-fn discover_repository(repo_path: &str) -> Result<(Repository, PathBuf), AppError> {
+pub(crate) fn discover_repository(repo_path: &str) -> Result<(Repository, PathBuf), AppError> {
     if repo_path.trim().is_empty() {
         return Err(AppError::RepoNotFound("repository path is empty".into()));
     }
@@ -176,7 +183,10 @@ fn discover_repository(repo_path: &str) -> Result<(Repository, PathBuf), AppErro
 }
 
 #[tracing::instrument(skip_all)]
-fn build_repo_summary(repo: &Repository, canonical_root: &Path) -> Result<RepoSummary, AppError> {
+pub(crate) fn build_repo_summary(
+    repo: &Repository,
+    canonical_root: &Path,
+) -> Result<RepoSummary, AppError> {
     let name = extract_repo_name(canonical_root);
     let head_branch = resolve_head_branch(repo);
     let is_dirty = check_is_dirty(repo)?;
@@ -196,7 +206,7 @@ fn extract_repo_name(path: &Path) -> String {
         .unwrap_or_else(|| path.to_string_lossy().into_owned())
 }
 
-fn resolve_head_branch(repo: &Repository) -> Option<String> {
+pub(crate) fn resolve_head_branch(repo: &Repository) -> Option<String> {
     match repo.head() {
         Ok(head) => {
             if head.is_branch() {
@@ -224,179 +234,379 @@ fn check_is_dirty(repo: &Repository) -> Result<bool, AppError> {
     Ok(!statuses.is_empty())
 }
 
-fn unimplemented_git_op<T>(name: &str) -> Result<T, AppError> {
-    Err(AppError::GitError(format!("{name} not implemented yet")))
-}
-
 #[tauri::command]
 #[specta::specta]
-#[tracing::instrument(skip_all)]
+#[tracing::instrument(
+    skip_all,
+    fields(action = "clone_repository", success = tracing::field::Empty)
+)]
 pub fn clone_repository(request: CloneRequest) -> Result<RepoSummary, AppError> {
-    let _ = request;
-    unimplemented_git_op("clone_repository")
+    let res = clone::clone_repository_impl(request);
+    tracing::Span::current().record("success", res.is_ok());
+    res
 }
 
 #[tauri::command]
 #[specta::specta]
-#[tracing::instrument(skip_all)]
+#[tracing::instrument(
+    skip_all,
+    fields(
+        action = "get_working_tree_status",
+        files_count = tracing::field::Empty,
+        staged_count = tracing::field::Empty,
+        unstaged_count = tracing::field::Empty,
+        success = tracing::field::Empty
+    )
+)]
 pub fn get_working_tree_status(repo_path: String) -> Result<WorkingTreeStatus, AppError> {
-    let _ = repo_path;
-    unimplemented_git_op("get_working_tree_status")
+    let res = working_tree::get_working_tree_status_impl(&repo_path);
+    let span = tracing::Span::current();
+    if let Ok(ref status) = res {
+        span.record("files_count", status.files.len());
+        span.record("staged_count", status.staged_count);
+        span.record("unstaged_count", status.unstaged_count);
+    }
+    span.record("success", res.is_ok());
+    res
 }
 
 #[tauri::command]
 #[specta::specta]
-#[tracing::instrument(skip_all)]
+#[tracing::instrument(
+    skip_all,
+    fields(
+        action = "stage_file",
+        staged_count = tracing::field::Empty,
+        unstaged_count = tracing::field::Empty,
+        success = tracing::field::Empty
+    )
+)]
 pub fn stage_file(repo_path: String, path: String) -> Result<WorkingTreeStatus, AppError> {
-    let _ = (repo_path, path);
-    unimplemented_git_op("stage_file")
+    let res = working_tree::stage_file_impl(&repo_path, &path);
+    let span = tracing::Span::current();
+    if let Ok(ref status) = res {
+        span.record("staged_count", status.staged_count);
+        span.record("unstaged_count", status.unstaged_count);
+    }
+    span.record("success", res.is_ok());
+    res
 }
 
 #[tauri::command]
 #[specta::specta]
-#[tracing::instrument(skip_all)]
+#[tracing::instrument(
+    skip_all,
+    fields(
+        action = "unstage_file",
+        staged_count = tracing::field::Empty,
+        unstaged_count = tracing::field::Empty,
+        success = tracing::field::Empty
+    )
+)]
 pub fn unstage_file(repo_path: String, path: String) -> Result<WorkingTreeStatus, AppError> {
-    let _ = (repo_path, path);
-    unimplemented_git_op("unstage_file")
+    let res = working_tree::unstage_file_impl(&repo_path, &path);
+    let span = tracing::Span::current();
+    if let Ok(ref status) = res {
+        span.record("staged_count", status.staged_count);
+        span.record("unstaged_count", status.unstaged_count);
+    }
+    span.record("success", res.is_ok());
+    res
 }
 
 #[tauri::command]
 #[specta::specta]
-#[tracing::instrument(skip_all)]
+#[tracing::instrument(
+    skip_all,
+    fields(
+        action = "stage_all",
+        staged_count = tracing::field::Empty,
+        unstaged_count = tracing::field::Empty,
+        success = tracing::field::Empty
+    )
+)]
 pub fn stage_all(repo_path: String) -> Result<WorkingTreeStatus, AppError> {
-    let _ = repo_path;
-    unimplemented_git_op("stage_all")
+    let res = working_tree::stage_all_impl(&repo_path);
+    let span = tracing::Span::current();
+    if let Ok(ref status) = res {
+        span.record("staged_count", status.staged_count);
+        span.record("unstaged_count", status.unstaged_count);
+    }
+    span.record("success", res.is_ok());
+    res
 }
 
 #[tauri::command]
 #[specta::specta]
-#[tracing::instrument(skip_all)]
+#[tracing::instrument(
+    skip_all,
+    fields(
+        action = "unstage_all",
+        staged_count = tracing::field::Empty,
+        unstaged_count = tracing::field::Empty,
+        success = tracing::field::Empty
+    )
+)]
 pub fn unstage_all(repo_path: String) -> Result<WorkingTreeStatus, AppError> {
-    let _ = repo_path;
-    unimplemented_git_op("unstage_all")
+    let res = working_tree::unstage_all_impl(&repo_path);
+    let span = tracing::Span::current();
+    if let Ok(ref status) = res {
+        span.record("staged_count", status.staged_count);
+        span.record("unstaged_count", status.unstaged_count);
+    }
+    span.record("success", res.is_ok());
+    res
 }
 
 #[tauri::command]
 #[specta::specta]
-#[tracing::instrument(skip_all)]
+#[tracing::instrument(
+    skip_all,
+    fields(
+        action = "discard_file_changes",
+        staged_count = tracing::field::Empty,
+        unstaged_count = tracing::field::Empty,
+        success = tracing::field::Empty
+    )
+)]
 pub fn discard_file_changes(
     repo_path: String,
     path: String,
 ) -> Result<WorkingTreeStatus, AppError> {
-    let _ = (repo_path, path);
-    unimplemented_git_op("discard_file_changes")
+    let res = working_tree::discard_file_changes_impl(&repo_path, &path);
+    let span = tracing::Span::current();
+    if let Ok(ref status) = res {
+        span.record("staged_count", status.staged_count);
+        span.record("unstaged_count", status.unstaged_count);
+    }
+    span.record("success", res.is_ok());
+    res
 }
 
 #[tauri::command]
 #[specta::specta]
-#[tracing::instrument(skip_all)]
+#[tracing::instrument(
+    skip_all,
+    fields(
+        action = "create_commit",
+        amend = amend,
+        changed_files_count = tracing::field::Empty,
+        success = tracing::field::Empty
+    )
+)]
 pub fn create_commit(
     repo_path: String,
     message: String,
     amend: bool,
 ) -> Result<CommitNode, AppError> {
-    let _ = (repo_path, message, amend);
-    unimplemented_git_op("create_commit")
+    let res = working_tree::create_commit_impl(&repo_path, &message, amend);
+    let span = tracing::Span::current();
+    if let Ok(ref node) = res {
+        span.record("changed_files_count", node.changed_files_count);
+    }
+    span.record("success", res.is_ok());
+    res
 }
 
 #[tauri::command]
 #[specta::specta]
-#[tracing::instrument(skip_all)]
+#[tracing::instrument(
+    skip_all,
+    fields(action = "checkout_ref", success = tracing::field::Empty)
+)]
 pub fn checkout_ref(repo_path: String, ref_name: String) -> Result<RepoSummary, AppError> {
-    let _ = (repo_path, ref_name);
-    unimplemented_git_op("checkout_ref")
+    let res = branch_sync::checkout_ref_impl(&repo_path, &ref_name);
+    tracing::Span::current().record("success", res.is_ok());
+    res
 }
 
 #[tauri::command]
 #[specta::specta]
-#[tracing::instrument(skip_all)]
+#[tracing::instrument(
+    skip_all,
+    fields(
+        action = "create_branch",
+        checkout = checkout,
+        success = tracing::field::Empty
+    )
+)]
 pub fn create_branch(
     repo_path: String,
     branch_name: String,
     start_point: Option<String>,
     checkout: bool,
 ) -> Result<RepoSummary, AppError> {
-    let _ = (repo_path, branch_name, start_point, checkout);
-    unimplemented_git_op("create_branch")
+    let res =
+        branch_sync::create_branch_impl(&repo_path, &branch_name, start_point.as_deref(), checkout);
+    tracing::Span::current().record("success", res.is_ok());
+    res
 }
 
 #[tauri::command]
 #[specta::specta]
-#[tracing::instrument(skip_all)]
+#[tracing::instrument(
+    skip_all,
+    fields(
+        action = "delete_branch",
+        force = force,
+        success = tracing::field::Empty
+    )
+)]
 pub fn delete_branch(
     repo_path: String,
     branch_name: String,
     force: bool,
 ) -> Result<RepoSummary, AppError> {
-    let _ = (repo_path, branch_name, force);
-    unimplemented_git_op("delete_branch")
+    let res = branch_sync::delete_branch_impl(&repo_path, &branch_name, force);
+    tracing::Span::current().record("success", res.is_ok());
+    res
 }
 
 #[tauri::command]
 #[specta::specta]
-#[tracing::instrument(skip_all)]
+#[tracing::instrument(
+    skip_all,
+    fields(
+        action = "create_tag",
+        annotated = message.as_deref().is_some_and(|s| !s.trim().is_empty()),
+        success = tracing::field::Empty
+    )
+)]
 pub fn create_tag(
     repo_path: String,
     tag_name: String,
     target_oid: Option<String>,
     message: Option<String>,
 ) -> Result<RepoSummary, AppError> {
-    let _ = (repo_path, tag_name, target_oid, message);
-    unimplemented_git_op("create_tag")
+    let res = branch_sync::create_tag_impl(
+        &repo_path,
+        &tag_name,
+        target_oid.as_deref(),
+        message.as_deref(),
+    );
+    tracing::Span::current().record("success", res.is_ok());
+    res
 }
 
 #[tauri::command]
 #[specta::specta]
-#[tracing::instrument(skip_all)]
+#[tracing::instrument(
+    skip_all,
+    fields(
+        action = "git_fetch",
+        ahead = tracing::field::Empty,
+        behind = tracing::field::Empty,
+        success = tracing::field::Empty
+    )
+)]
 pub fn git_fetch(repo_path: String) -> Result<GitSyncResult, AppError> {
-    let _ = repo_path;
-    unimplemented_git_op("git_fetch")
+    let res = branch_sync::git_fetch_impl(&repo_path);
+    let span = tracing::Span::current();
+    if let Ok(ref sync) = res {
+        span.record("ahead", sync.ahead);
+        span.record("behind", sync.behind);
+    }
+    span.record("success", res.is_ok());
+    res
 }
 
 #[tauri::command]
 #[specta::specta]
-#[tracing::instrument(skip_all)]
+#[tracing::instrument(
+    skip_all,
+    fields(
+        action = "git_pull",
+        ahead = tracing::field::Empty,
+        behind = tracing::field::Empty,
+        success = tracing::field::Empty
+    )
+)]
 pub fn git_pull(repo_path: String) -> Result<GitSyncResult, AppError> {
-    let _ = repo_path;
-    unimplemented_git_op("git_pull")
+    let res = branch_sync::git_pull_impl(&repo_path);
+    let span = tracing::Span::current();
+    if let Ok(ref sync) = res {
+        span.record("ahead", sync.ahead);
+        span.record("behind", sync.behind);
+    }
+    span.record("success", res.is_ok());
+    res
 }
 
 #[tauri::command]
 #[specta::specta]
-#[tracing::instrument(skip_all)]
+#[tracing::instrument(
+    skip_all,
+    fields(
+        action = "git_push",
+        ahead = tracing::field::Empty,
+        behind = tracing::field::Empty,
+        success = tracing::field::Empty
+    )
+)]
 pub fn git_push(repo_path: String) -> Result<GitSyncResult, AppError> {
-    let _ = repo_path;
-    unimplemented_git_op("git_push")
+    let res = branch_sync::git_push_impl(&repo_path);
+    let span = tracing::Span::current();
+    if let Ok(ref sync) = res {
+        span.record("ahead", sync.ahead);
+        span.record("behind", sync.behind);
+    }
+    span.record("success", res.is_ok());
+    res
 }
 
 #[tauri::command]
 #[specta::specta]
-#[tracing::instrument(skip_all)]
+#[tracing::instrument(
+    skip_all,
+    fields(
+        action = "stash_save",
+        include_untracked = include_untracked,
+        success = tracing::field::Empty
+    )
+)]
 pub fn stash_save(
     repo_path: String,
     message: Option<String>,
     include_untracked: bool,
 ) -> Result<WorkingTreeStatus, AppError> {
-    let _ = (repo_path, message, include_untracked);
-    unimplemented_git_op("stash_save")
+    let res = stash::stash_save_impl(&repo_path, message.as_deref(), include_untracked);
+    tracing::Span::current().record("success", res.is_ok());
+    res
 }
 
 #[tauri::command]
 #[specta::specta]
-#[tracing::instrument(skip_all)]
+#[tracing::instrument(
+    skip_all,
+    fields(
+        action = "stash_apply",
+        stash_index = stash_index,
+        pop = pop,
+        success = tracing::field::Empty
+    )
+)]
 pub fn stash_apply(
     repo_path: String,
     stash_index: u32,
     pop: bool,
 ) -> Result<WorkingTreeStatus, AppError> {
-    let _ = (repo_path, stash_index, pop);
-    unimplemented_git_op("stash_apply")
+    let res = stash::stash_apply_impl(&repo_path, stash_index, pop);
+    tracing::Span::current().record("success", res.is_ok());
+    res
 }
 
 #[tauri::command]
 #[specta::specta]
-#[tracing::instrument(skip_all)]
+#[tracing::instrument(
+    skip_all,
+    fields(
+        action = "stash_drop",
+        stash_index = stash_index,
+        success = tracing::field::Empty
+    )
+)]
 pub fn stash_drop(repo_path: String, stash_index: u32) -> Result<RepoSummary, AppError> {
-    let _ = (repo_path, stash_index);
-    unimplemented_git_op("stash_drop")
+    let res = stash::stash_drop_impl(&repo_path, stash_index);
+    tracing::Span::current().record("success", res.is_ok());
+    res
 }
