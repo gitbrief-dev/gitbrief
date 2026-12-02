@@ -25,6 +25,7 @@ pub(crate) struct LineDiffResult {
         new_lines = tracing::field::Empty,
         row_count = tracing::field::Empty,
         modify_rows = tracing::field::Empty,
+        token_spans = tracing::field::Empty,
     )
 )]
 pub(crate) fn diff_file_lines(
@@ -50,6 +51,7 @@ pub(crate) fn diff_file_lines(
     let mut additions = 0u32;
     let mut deletions = 0u32;
     let mut modify_rows_total = 0usize;
+    let mut token_spans_total = 0usize;
 
     for op in diff.ops() {
         match *op {
@@ -122,7 +124,9 @@ pub(crate) fn diff_file_lines(
                 }
 
                 if paired > 0 {
-                    apply_word_diff_to_modify_rows(&mut rows[modify_start..modify_start + paired]);
+                    token_spans_total += apply_word_diff_to_modify_rows(
+                        &mut rows[modify_start..modify_start + paired],
+                    );
                     modify_rows_total += paired;
                 }
 
@@ -153,6 +157,7 @@ pub(crate) fn diff_file_lines(
     span.record("new_lines", new_line_count);
     span.record("row_count", rows.len());
     span.record("modify_rows", modify_rows_total);
+    span.record("token_spans", token_spans_total);
 
     LineDiffResult {
         old_line_count,
@@ -164,8 +169,8 @@ pub(crate) fn diff_file_lines(
 }
 
 /// Populate intra-line word-level `TokenSpan`s for paired `DiffRowKind::Modify` rows.
-#[tracing::instrument(skip_all, fields(modify_rows = rows.len(), token_spans = tracing::field::Empty))]
-fn apply_word_diff_to_modify_rows(rows: &mut [SplitDiffRow]) {
+/// Aggregated under `diff_file_lines`'s span to avoid per-hunk micro-span OTel overhead.
+fn apply_word_diff_to_modify_rows(rows: &mut [SplitDiffRow]) -> usize {
     let mut total_spans = 0usize;
     for row in rows.iter_mut() {
         let (left_tokens, right_tokens) = compute_word_tokens(&row.left_text, &row.right_text);
@@ -173,7 +178,7 @@ fn apply_word_diff_to_modify_rows(rows: &mut [SplitDiffRow]) {
         row.left_tokens = left_tokens;
         row.right_tokens = right_tokens;
     }
-    tracing::Span::current().record("token_spans", total_spans);
+    total_spans
 }
 
 pub(crate) fn compute_word_tokens(left: &str, right: &str) -> (Vec<TokenSpan>, Vec<TokenSpan>) {
