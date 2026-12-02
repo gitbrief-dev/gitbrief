@@ -253,22 +253,28 @@ fn download_coordinator_streams_part_file_renames_and_deduplicates() {
     });
 
     let url = format!("http://{addr}/model.bin");
-    let events: Arc<Mutex<Vec<VoiceModelStatus>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_a: Arc<Mutex<Vec<VoiceModelStatus>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_b: Arc<Mutex<Vec<VoiceModelStatus>>> = Arc::new(Mutex::new(Vec::new()));
 
     let coord_a = Arc::clone(&coordinator);
     let path_a = model_path.clone();
     let url_a = url.clone();
-    let events_a = Arc::clone(&events);
+    let rec_a = Arc::clone(&events_a);
     let handle_a = thread::spawn(move || {
         coord_a.prepare_model_from_url(&path_a, &url_a, |status| {
-            events_a.lock().expect("lock").push(status.clone());
+            rec_a.lock().expect("lock").push(status.clone());
         })
     });
 
     let coord_b = Arc::clone(&coordinator);
     let path_b = model_path.clone();
     let url_b = url.clone();
-    let handle_b = thread::spawn(move || coord_b.prepare_model_from_url(&path_b, &url_b, |_| {}));
+    let rec_b = Arc::clone(&events_b);
+    let handle_b = thread::spawn(move || {
+        coord_b.prepare_model_from_url(&path_b, &url_b, |status| {
+            rec_b.lock().expect("lock").push(status.clone());
+        })
+    });
 
     let res_a = handle_a.join().expect("join a").expect("prepare a");
     let res_b = handle_b.join().expect("join b").expect("prepare b");
@@ -285,12 +291,18 @@ fn download_coordinator_streams_part_file_renames_and_deduplicates() {
         payload.len()
     );
 
-    let recorded_events = events.lock().expect("lock");
-    assert!(recorded_events
+    let recorded_a = events_a.lock().expect("lock");
+    let recorded_b = events_b.lock().expect("lock");
+    assert!(recorded_a
         .iter()
+        .chain(recorded_b.iter())
         .any(|ev| ev.state == VoiceModelState::Downloading));
     assert_eq!(
-        recorded_events.last().expect("last event").state,
+        recorded_a.last().expect("last event a").state,
+        VoiceModelState::Ready
+    );
+    assert_eq!(
+        recorded_b.last().expect("last event b").state,
         VoiceModelState::Ready
     );
     assert_eq!(
