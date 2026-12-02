@@ -1,5 +1,5 @@
 import { AlertCircle, Loader2, RefreshCw } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   CloneRequest_Deserialize,
   CommitDetail,
@@ -9,6 +9,7 @@ import type {
   RefItem,
   RepoSummary,
   WorkingTreeStatus,
+  WorktreeStatusEntry,
 } from "../../generated/bindings";
 import {
   checkoutRef,
@@ -26,7 +27,9 @@ import {
   gitPull,
   gitPush,
   isTauriRuntime,
+  listWorktrees,
   openRepository,
+  removeWorktree,
   resolvePrDiffTarget,
   stashApply,
   stashDrop,
@@ -52,10 +55,32 @@ import type {
 } from "./types";
 import { VerticalGraphView } from "./VerticalGraphView";
 import { WelcomeRepoHub } from "./WelcomeRepoHub";
+import { WorktreeCleanupModal } from "./WorktreeCleanupModal";
+import { getWorktreeDeleteGuardReason, isWorktreeProtected } from "./worktreeModel";
 
 export type { GraphScreenProps, TreeOrientation } from "./types";
 
 const DEFAULT_SNAPSHOT_LIMIT = 500;
+
+/**
+ * Runs post-mutation graph/worktree reload immediately without awaiting slow
+ * background hooks (such as `gh` PR/Issue fetches).
+ */
+export function dispatchGraphMutationRefresh(params: {
+  summary?: RepoSummary;
+  bumpReloadNonce: () => void;
+  clearCaches: () => void;
+  onRepoMutated?: ((summary?: RepoSummary) => Promise<void>) | ((summary?: RepoSummary) => void);
+  onBackgroundError?: (err: unknown) => void;
+}): void {
+  params.clearCaches();
+  params.bumpReloadNonce();
+  if (params.onRepoMutated) {
+    void Promise.resolve(params.onRepoMutated(params.summary)).catch((err) => {
+      params.onBackgroundError?.(err);
+    });
+  }
+}
 
 const INITIAL_COLLAPSED_SECTIONS: Record<SidebarSectionKey, boolean> = {
   local: false,
@@ -86,6 +111,11 @@ export function GraphScreen({
   prIssuesLoading: prIssuesLoadingProp,
   prIssuesError: prIssuesErrorProp,
   ghAvailable: ghAvailableProp,
+  onRefreshPrIssues,
+  worktreesOverride,
+  worktreeCleanupRequest,
+  onOpenWorktreeCleanup,
+  onWorktreesMutated,
   recentReposOverride,
   snapshotOverride,
   detailOverride,
@@ -102,6 +132,7 @@ export function GraphScreen({
   const [snapshotLoading, setSnapshotLoading] = useState<boolean>(false);
   const [snapshotError, setSnapshotError] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState<number>(0);
+  const [prIssuesNonce, setPrIssuesNonce] = useState<number>(0);
 
   const [localOrientation, setLocalOrientation] = useState<TreeOrientation>(orientation);
   useEffect(() => {
@@ -171,6 +202,12 @@ export function GraphScreen({
   const [internalPrIssuesLoading, setInternalPrIssuesLoading] = useState<boolean>(false);
   const [internalPrIssuesError, setInternalPrIssuesError] = useState<string | null>(null);
 
+  const [internalWorktrees, setInternalWorktrees] = useState<WorktreeStatusEntry[] | null>(null);
+  const [worktreesLoading, setWorktreesLoading] = useState<boolean>(false);
+  const [cleanupModalOpen, setCleanupModalOpen] = useState<boolean>(false);
+  const [cleanupBranchFilter, setCleanupBranchFilter] = useState<string | null>(null);
+  const lastCleanupNonceRef = useRef<number | null>(null);
+
   const [syncBusyAction, setSyncBusyAction] = useState<"fetch" | "pull" | "push" | null>(null);
   const [mutationBusy, setMutationBusy] = useState<boolean>(false);
   const [syncStatusMessage, setSyncStatusMessage] = useState<string | null>(null);
@@ -193,7 +230,19 @@ export function GraphScreen({
     setSyncStatusMessage(null);
     setSyncErrorMessage(null);
     setInternalWtStatus(null);
+    setInternalWorktrees(null);
+    setCleanupModalOpen(false);
+    setCleanupBranchFilter(null);
   }, [activeRepoPath]);
+
+  // Open WorktreeCleanupModal when triggered externally (e.g. after PR merge/close)
+  useEffect(() => {
+    if (!worktreeCleanupRequest) return;
+    if (lastCleanupNonceRef.current === worktreeCleanupRequest.nonce) return;
+    lastCleanupNonceRef.current = worktreeCleanupRequest.nonce;
+    setCleanupBranchFilter(worktreeCleanupRequest.headRef ?? null);
+    setCleanupModalOpen(true);
+  }, [worktreeCleanupRequest]);
 
   // Sync snapshot from override or live Tauri command (never inject dummy commits!)
   useEffect(() => {
@@ -278,9 +327,9 @@ export function GraphScreen({
     };
   }, [workingTreeStatusProp, isLiveRepo, activeRepo, reloadNonce]);
 
-  // Fetch PR / Issues when live and prIssuesOverride is not supplied
+  // Fetch PR / Issues independently from Git sync reloadNonce so Pull/Fetch/Push never wait on gh.
   useEffect(() => {
-    void reloadNonce;
+    void prIssuesNonce;
     if (prIssuesOverride !== undefined) return;
     if (!isLiveRepo || !activeRepo) {
       setInternalPrIssues([]);
@@ -319,7 +368,36 @@ export function GraphScreen({
     return () => {
       cancelled = true;
     };
-  }, [prIssuesOverride, isLiveRepo, activeRepo, reloadNonce]);
+  }, [prIssuesOverride, isLiveRepo, activeRepo, prIssuesNonce]);
+
+  // Fetch Worktree statuses when live and not overridden by parent
+  useEffect(() => {
+    void reloadNonce;
+    if (worktreesOverride !== undefined || !isLiveRepo || !activeRepo) {
+      return;
+    }
+    let cancelled = false;
+    setWorktreesLoading(true);
+    void listWorktrees(activeRepo.path)
+      .then((entries) => {
+        if (!cancelled) {
+          setInternalWorktrees(entries);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setInternalWorktrees(null);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setWorktreesLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [worktreesOverride, isLiveRepo, activeRepo, reloadNonce]);
 
   const filteredCommits = useMemo(() => {
     if (!snapshot) return [];
@@ -540,18 +618,25 @@ export function GraphScreen({
     setRecentRepos(removeRecentRepo(path));
   }, []);
 
+  // Prioritize graph + working-tree reload; never block the Git sync critical path on gh PR fetches.
   const refreshAfterMutation = useCallback(
     async (summary?: RepoSummary) => {
-      setDetailCache({});
-      setRangeCache({});
-      setReloadNonce((n) => n + 1);
       if (summary && !repo) {
         setInternalRepo(summary);
       }
       if (summary) {
         setRecentRepos(recordRecentRepo(summary));
       }
-      await onRepoMutated?.(summary);
+      dispatchGraphMutationRefresh({
+        summary,
+        clearCaches: () => {
+          setDetailCache({});
+          setRangeCache({});
+        },
+        bumpReloadNonce: () => setReloadNonce((n) => n + 1),
+        onRepoMutated,
+        onBackgroundError: (err) => setSyncErrorMessage(formatGraphError(err)),
+      });
     },
     [repo, onRepoMutated],
   );
@@ -768,6 +853,59 @@ export function GraphScreen({
     [onSwitchWorktree, handleOpenRepo],
   );
 
+  const effectiveWorktrees = worktreesOverride ?? internalWorktrees ?? undefined;
+
+  const handleRemoveWorktree = useCallback(
+    async (worktreePath: string, force: boolean, deleteBranch: boolean): Promise<boolean> => {
+      const targetEntry = effectiveWorktrees?.find((w) => w.path === worktreePath);
+      if (targetEntry && isWorktreeProtected(targetEntry)) {
+        setSyncErrorMessage(
+          getWorktreeDeleteGuardReason(targetEntry) ??
+            "メインまたは現在開いているワークツリーは削除できません。",
+        );
+        return false;
+      }
+      if (!activeRepo || !tauriActive) {
+        setSyncErrorMessage("Worktree 削除は Tauri デスクトップ起動時に動作します。");
+        return false;
+      }
+      setMutationBusy(true);
+      setSyncStatusMessage(null);
+      setSyncErrorMessage(null);
+      try {
+        const res = await removeWorktree(activeRepo.path, worktreePath, force, deleteBranch);
+        setSyncStatusMessage(res.summary || "Worktree を削除しました");
+        await refreshAfterMutation();
+        return true;
+      } catch (err) {
+        setSyncErrorMessage(formatGraphError(err));
+        return false;
+      } finally {
+        setMutationBusy(false);
+      }
+    },
+    [effectiveWorktrees, activeRepo, tauriActive, refreshAfterMutation],
+  );
+
+  const handleOpenWorktreeCleanup = useCallback(
+    (headRef?: string | null) => {
+      setCleanupBranchFilter(headRef ?? null);
+      setCleanupModalOpen(true);
+      onOpenWorktreeCleanup?.(headRef);
+    },
+    [onOpenWorktreeCleanup],
+  );
+
+  const handleManualRefreshPrIssues = useCallback(() => {
+    if (onRefreshPrIssues) {
+      void Promise.resolve(onRefreshPrIssues()).catch((err) => {
+        setSyncErrorMessage(formatGraphError(err));
+      });
+      return;
+    }
+    setPrIssuesNonce((n) => n + 1);
+  }, [onRefreshPrIssues]);
+
   const handleSelectPrIssue = useCallback(
     async (item: PrIssueItem) => {
       if (onSelectPrIssue) {
@@ -865,6 +1003,7 @@ export function GraphScreen({
       : effectiveWtStatus
         ? hasGithubRemote(effectiveWtStatus.remote_url)
         : true);
+  const canRefreshPrIssues = Boolean(onRefreshPrIssues) || prIssuesOverride === undefined;
 
   return (
     <div className="flex h-full min-h-0 flex-1 overflow-hidden">
@@ -880,6 +1019,7 @@ export function GraphScreen({
         prIssuesLoading={prIssuesLoading}
         prIssuesError={prIssuesError}
         ghAvailable={resolvedGhAvailable}
+        onRefreshPrIssues={canRefreshPrIssues ? handleManualRefreshPrIssues : undefined}
         collapsedSections={collapsedSections}
         onToggleSection={handleToggleSection}
         onSelectRef={handleSelectRef}
@@ -893,6 +1033,10 @@ export function GraphScreen({
         onStashApply={handleStashApply}
         onStashDrop={handleStashDrop}
         onSwitchWorktree={handleSwitchWorktree}
+        worktrees={effectiveWorktrees}
+        worktreesLoading={worktreesLoading}
+        onRemoveWorktree={handleRemoveWorktree}
+        onOpenWorktreeCleanup={() => handleOpenWorktreeCleanup(null)}
         mutationBusy={mutationBusy || syncBusyAction !== null}
       />
 
@@ -1013,6 +1157,21 @@ export function GraphScreen({
           />
         )}
       </div>
+
+      <WorktreeCleanupModal
+        isOpen={cleanupModalOpen}
+        onClose={() => setCleanupModalOpen(false)}
+        repoPath={activeRepo?.path ?? null}
+        worktrees={effectiveWorktrees}
+        initialBranchFilter={cleanupBranchFilter}
+        loading={worktreesLoading}
+        onRefreshWorktrees={() => setReloadNonce((n) => n + 1)}
+        onCleanupCompleted={async (result) => {
+          setSyncStatusMessage(result.summary || "Worktree を整理しました");
+          await refreshAfterMutation();
+          await onWorktreesMutated?.(result);
+        }}
+      />
     </div>
   );
 }

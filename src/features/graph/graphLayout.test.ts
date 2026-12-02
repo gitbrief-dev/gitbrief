@@ -11,11 +11,17 @@ import {
   getCommitDisplayRefs,
   getLaneColor,
   groupRefsByKind,
+  HORIZONTAL_INLINE_BADGE_MIN_GAP_X,
+  HORIZONTAL_MIN_DATE_TICK_GAP_X,
+  HORIZONTAL_REF_BADGE_MIN_GAP_X,
   hasStackedRefPills,
   LANE_COLORS,
   orderCommitsChronologically,
   parseStashIndex,
   resolveCompareBaseTarget,
+  selectVisibleHorizontalInlineBadgeOids,
+  selectVisibleHorizontalTopRefBadgeOids,
+  sliceVerticalRowRefs,
 } from "./graphLayout";
 import { PREVIEW_GRAPH_SNAPSHOT } from "./mockData";
 import {
@@ -25,6 +31,13 @@ import {
   recordRecentRepo,
   removeRecentRepo,
 } from "./recentRepos";
+import {
+  fallbackWorktreesFromRefs,
+  getInitialCleanupSelection,
+  getWorktreeDeleteGuardReason,
+  getWorktreeStatusBadges,
+  isWorktreeProtected,
+} from "./worktreeModel";
 
 function makeCommit(overrides: Partial<CommitNode> & { oid: string }): CommitNode {
   return {
@@ -354,5 +367,223 @@ describe("graphLayout pure geometry & helpers", () => {
     } finally {
       (globalThis as { window?: unknown }).window = prevWindow;
     }
+  });
+});
+
+describe("dense repo overlap guards & worktreeModel", () => {
+  it("slices vertical ref pills to row budget with overflow refs and preserves remote-only refs", () => {
+    const makeRef = (name: string, kind: RefItem["kind"] = "local_branch"): RefItem => ({
+      name: `refs/heads/${name}`,
+      short_name: name,
+      kind,
+      target_oid: "aaa1111",
+      is_head: false,
+      lane_hint: 0,
+    });
+
+    const fiveLocal = [
+      makeRef("main"),
+      makeRef("feat/one"),
+      makeRef("feat/two"),
+      makeRef("feat/three"),
+      makeRef("feat/four"),
+    ];
+    const stackedNonHead = sliceVerticalRowRefs(fiveLocal, false, true);
+    expect(stackedNonHead.visibleRefs.map((r) => r.short_name)).toEqual([
+      "main",
+      "feat/one",
+      "feat/two",
+    ]);
+    expect(stackedNonHead.overflowRefs.map((r) => r.short_name)).toEqual([
+      "feat/three",
+      "feat/four",
+    ]);
+
+    const stackedHead = sliceVerticalRowRefs(fiveLocal, true, true);
+    expect(stackedHead.visibleRefs).toHaveLength(2);
+    expect(stackedHead.overflowRefs).toHaveLength(3);
+
+    const remoteOnly = [
+      makeRef("origin/a", "remote_branch"),
+      makeRef("origin/b", "remote_branch"),
+      makeRef("origin/c", "remote_branch"),
+      makeRef("origin/d", "remote_branch"),
+    ];
+    const remoteSlice = sliceVerticalRowRefs(remoteOnly, false, true);
+    expect(remoteSlice.visibleRefs).toHaveLength(3);
+    expect(remoteSlice.overflowRefs).toHaveLength(1);
+  });
+
+  it("enforces horizontal dateTick minimum spacing and culls overlapping inline/top badges while keeping priority nodes", () => {
+    const commits: CommitNode[] = Array.from({ length: 8 }, (_, idx) => {
+      const rev = 7 - idx;
+      const oid = `dense_${String(rev).padStart(4, "0")}`;
+      const parentOid = rev > 0 ? `dense_${String(rev - 1).padStart(4, "0")}` : null;
+      const day = 10 + rev;
+      return makeCommit({
+        oid,
+        short_oid: oid.slice(0, 7),
+        committed_at: `2026-11-${String(day).padStart(2, "0")}T12:00:00Z`,
+        parent_oids: parentOid ? [parentOid] : [],
+        lane: 1,
+        refs: [
+          {
+            name: `refs/heads/branch-${rev}`,
+            short_name: `branch-${rev}-${"x".repeat(40)}`,
+            kind: "local_branch",
+            target_oid: oid,
+            is_head: rev === 7,
+            lane_hint: 1,
+          },
+          ...(rev % 2 === 0
+            ? [
+                {
+                  name: `refs/tags/v0.${rev}.0`,
+                  short_name: `v0.${rev}.0`,
+                  kind: "tag" as const,
+                  target_oid: oid,
+                  is_head: false,
+                  lane_hint: 1,
+                },
+              ]
+            : []),
+        ],
+      });
+    });
+
+    const layout = buildHorizontalGraphLayout(commits, []);
+    for (let i = 1; i < layout.dateTicks.length; i += 1) {
+      expect(layout.dateTicks[i].x - layout.dateTicks[i - 1].x).toBeGreaterThanOrEqual(
+        HORIZONTAL_MIN_DATE_TICK_GAP_X,
+      );
+    }
+
+    const selectedOid = "dense_0005"; // adjacent to HEAD (dense_0007) and dense_0006
+    const hoveredOid = "dense_0004";
+    const visibleInline = selectVisibleHorizontalInlineBadgeOids(
+      layout.nodes,
+      selectedOid,
+      hoveredOid,
+    );
+    expect(visibleInline.has(selectedOid)).toBe(true);
+    expect(visibleInline.has(hoveredOid)).toBe(true);
+
+    // Secondary (non-selected, non-hovered) badges on the same lane maintain >= 165px spacing
+    const secondaryNodes = layout.nodes.filter(
+      (n) =>
+        visibleInline.has(n.commit.oid) &&
+        n.commit.oid !== selectedOid &&
+        n.commit.oid !== hoveredOid,
+    );
+    for (let i = 1; i < secondaryNodes.length; i += 1) {
+      expect(Math.abs(secondaryNodes[i].x - secondaryNodes[i - 1].x)).toBeGreaterThanOrEqual(
+        HORIZONTAL_INLINE_BADGE_MIN_GAP_X,
+      );
+    }
+
+    const visibleTopRefs = selectVisibleHorizontalTopRefBadgeOids(
+      layout.nodes,
+      selectedOid,
+      hoveredOid,
+    );
+    expect(visibleTopRefs.has("dense_0007")).toBe(true); // HEAD always preserved
+    expect(visibleTopRefs.has(hoveredOid)).toBe(true);
+    const secondaryTopNodes = layout.nodes.filter(
+      (n) =>
+        visibleTopRefs.has(n.commit.oid) &&
+        !n.isHead &&
+        n.commit.oid !== selectedOid &&
+        n.commit.oid !== hoveredOid,
+    );
+    for (let i = 1; i < secondaryTopNodes.length; i += 1) {
+      expect(Math.abs(secondaryTopNodes[i].x - secondaryTopNodes[i - 1].x)).toBeGreaterThanOrEqual(
+        HORIZONTAL_REF_BADGE_MIN_GAP_X,
+      );
+    }
+  });
+
+  it("enforces Main/Current worktree guards, monochrome status badges, and initial cleanup selection", () => {
+    const entries = [
+      {
+        path: "/repos/gitbrief",
+        name: "gitbrief",
+        branch: "main",
+        head_oid: "aaa1111",
+        is_main: true,
+        is_current: true,
+        is_dirty: false,
+        is_prunable: false,
+        is_merged: false,
+        can_delete: false,
+      },
+      {
+        path: "/repos/worktrees/feat-merged",
+        name: "feat-merged",
+        branch: "feat/merged",
+        head_oid: "bbb2222",
+        is_main: false,
+        is_current: false,
+        is_dirty: false,
+        is_prunable: false,
+        is_merged: true,
+        can_delete: true,
+      },
+      {
+        path: "/repos/worktrees/feat-dirty",
+        name: "feat-dirty",
+        branch: "feat/dirty",
+        head_oid: "ccc3333",
+        is_main: false,
+        is_current: false,
+        is_dirty: true,
+        is_prunable: false,
+        is_merged: false,
+        can_delete: true,
+      },
+      {
+        path: "/repos/worktrees/stale-wt",
+        name: "stale-wt",
+        branch: "feat/stale",
+        head_oid: "ddd4444",
+        is_main: false,
+        is_current: false,
+        is_dirty: false,
+        is_prunable: true,
+        is_merged: false,
+        can_delete: true,
+      },
+    ];
+
+    expect(isWorktreeProtected(entries[0])).toBe(true);
+    expect(getWorktreeDeleteGuardReason(entries[0])).toContain("削除できません");
+    expect(isWorktreeProtected(entries[1])).toBe(false);
+    expect(getWorktreeDeleteGuardReason(entries[1])).toBeNull();
+
+    expect(getWorktreeStatusBadges(entries[0]).map((b) => b.label)).toEqual(["Main", "現在"]);
+    expect(getWorktreeStatusBadges(entries[1]).map((b) => b.label)).toEqual(["Merged"]);
+    expect(getWorktreeStatusBadges(entries[2]).map((b) => b.label)).toEqual(["Dirty"]);
+    expect(getWorktreeStatusBadges(entries[3]).map((b) => b.label)).toEqual(["Prunable"]);
+
+    // Default initial cleanup selection chooses merged/prunable, never protected or dirty
+    expect(getInitialCleanupSelection(entries)).toEqual([
+      "/repos/worktrees/feat-merged",
+      "/repos/worktrees/stale-wt",
+    ]);
+
+    // When invoked from PR completion prompt with headRef, prefers matching branch
+    expect(getInitialCleanupSelection(entries, "refs/heads/feat/dirty")).toEqual([
+      "/repos/worktrees/feat-dirty",
+    ]);
+    // Never selects protected main branch even if passed as headRef
+    expect(getInitialCleanupSelection(entries, "main")).toEqual([
+      "/repos/worktrees/feat-merged",
+      "/repos/worktrees/stale-wt",
+    ]);
+
+    const fallback = fallbackWorktreesFromRefs(PREVIEW_GRAPH_SNAPSHOT.refs);
+    expect(fallback).toHaveLength(2);
+    expect(fallback[0].is_main).toBe(true);
+    expect(fallback[0].can_delete).toBe(false);
+    expect(fallback[1].can_delete).toBe(true);
   });
 });

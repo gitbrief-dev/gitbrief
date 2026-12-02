@@ -1,4 +1,4 @@
-import { MessageSquarePlus } from "lucide-react";
+import { Crosshair, MessageSquarePlus } from "lucide-react";
 import { type CSSProperties, type MouseEvent, memo } from "react";
 import type { SplitDiffRow, TokenSpan } from "../../generated/bindings";
 import { getSplitRowCells } from "./diffModel";
@@ -63,6 +63,8 @@ export const TokenizedLine = memo(function TokenizedLine({
 interface SplitDiffRowViewProps {
   row: SplitDiffRow;
   isSelected: boolean;
+  isHighlighted?: boolean;
+  showHighlightedBadge?: boolean;
   onSelectLine: (e: MouseEvent, lineNo: number | null) => void;
   onStartInlineThread?: (lineNo: number) => void;
   wrapLines?: boolean;
@@ -76,6 +78,8 @@ interface SplitDiffRowViewProps {
 export const SplitDiffRowView = memo(function SplitDiffRowView({
   row,
   isSelected,
+  isHighlighted = false,
+  showHighlightedBadge = false,
   onSelectLine,
   onStartInlineThread,
   wrapLines = false,
@@ -94,7 +98,11 @@ export const SplitDiffRowView = memo(function SplitDiffRowView({
       ? "bg-emerald-500/14"
       : "bg-transparent";
 
-  const selectionRing = isSelected ? "ring-1 ring-inset ring-[var(--gb-primary)]/70" : "";
+  const selectionRing = isHighlighted
+    ? "bg-cyan-500/10 ring-1 ring-inset ring-cyan-400/80"
+    : isSelected
+      ? "ring-1 ring-inset ring-[var(--gb-primary)]/70"
+      : "";
   const heightClass = wrapLines ? "min-h-[22px]" : "h-[22px]";
   const codeBoxClass = wrapLines
     ? "min-w-0 flex-1 break-words pr-2"
@@ -105,14 +113,28 @@ export const SplitDiffRowView = memo(function SplitDiffRowView({
 
   return (
     <div
-      className={`grid ${heightClass} grid-cols-2 font-mono text-[12px] leading-[22px] ${selectionRing}`}
+      className={`relative grid ${heightClass} grid-cols-2 font-mono text-[12px] leading-[22px] ${selectionRing}`}
       data-row-kind={row.kind}
+      data-highlighted={isHighlighted ? "true" : undefined}
     >
+      {showHighlightedBadge && (
+        <span
+          data-testid="highlighted-anchor-badge"
+          className="pointer-events-none absolute top-0.5 right-2 z-20 inline-flex items-center gap-1 rounded-full border border-cyan-400/60 bg-cyan-950/95 px-2 py-0.5 font-sans text-[10px] font-semibold leading-none text-cyan-300 shadow-sm"
+        >
+          <Crosshair className="h-2.5 w-2.5" />
+          <span>指差し確認中</span>
+        </span>
+      )}
       {/* Left Pane (Old / Deleted) */}
       <div
         style={cells.isLeftHatched ? HATCH_PATTERN_STYLE : undefined}
         className={`group/pane relative flex min-w-0 items-stretch border-r border-[var(--gb-border)]/70 hover:bg-white/[0.03] ${leftRowBg} ${
-          isSelected ? "border-l-2 border-l-[var(--gb-primary)]" : ""
+          isHighlighted
+            ? "border-l-2 border-l-cyan-400"
+            : isSelected
+              ? "border-l-2 border-l-[var(--gb-primary)]"
+              : ""
         }`}
       >
         {!cells.isLeftHatched && leftAnchorLine !== null && (
@@ -237,6 +259,8 @@ interface UnifiedDiffRowViewProps {
   text: string;
   tokens: readonly TokenSpan[];
   isSelected: boolean;
+  isHighlighted?: boolean;
+  showHighlightedBadge?: boolean;
   onSelectLine: (e: MouseEvent, lineNo: number | null) => void;
   onStartInlineThread?: (lineNo: number) => void;
   wrapLines?: boolean;
@@ -254,6 +278,8 @@ export const UnifiedDiffRowView = memo(function UnifiedDiffRowView({
   text,
   tokens,
   isSelected,
+  isHighlighted = false,
+  showHighlightedBadge = false,
   onSelectLine,
   onStartInlineThread,
   wrapLines = false,
@@ -288,12 +314,24 @@ export const UnifiedDiffRowView = memo(function UnifiedDiffRowView({
   return (
     <div
       data-unified-side={side}
+      data-highlighted={isHighlighted ? "true" : undefined}
       className={`group/pane relative flex ${heightClass} w-full min-w-0 items-stretch font-mono text-[12px] leading-[22px] hover:bg-white/[0.03] ${rowBg} ${
-        isSelected
-          ? "border-l-2 border-l-[var(--gb-primary)] ring-1 ring-inset ring-[var(--gb-primary)]/70"
-          : ""
+        isHighlighted
+          ? "border-l-2 border-l-cyan-400 bg-cyan-500/10 ring-1 ring-inset ring-cyan-400/80"
+          : isSelected
+            ? "border-l-2 border-l-[var(--gb-primary)] ring-1 ring-inset ring-[var(--gb-primary)]/70"
+            : ""
       }`}
     >
+      {showHighlightedBadge && (
+        <span
+          data-testid="highlighted-anchor-badge"
+          className="pointer-events-none absolute top-0.5 right-2 z-20 inline-flex items-center gap-1 rounded-full border border-cyan-400/60 bg-cyan-950/95 px-2 py-0.5 font-sans text-[10px] font-semibold leading-none text-cyan-300 shadow-sm"
+        >
+          <Crosshair className="h-2.5 w-2.5" />
+          <span>指差し確認中</span>
+        </span>
+      )}
       {targetLine !== null && (
         <button
           type="button"

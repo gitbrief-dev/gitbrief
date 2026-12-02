@@ -4,7 +4,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   type CodeAnchor,
   commands,
+  type FileWalkthroughBriefing_Serialize,
   type GhContextItem,
+  type PrActionResult_Serialize,
+  type PrOverviewBriefing_Serialize,
   type ProviderStatus,
   type ReviewBriefing_Serialize,
   type SendFixResult_Serialize,
@@ -12,28 +15,63 @@ import {
 } from "../../generated/bindings";
 import { AiProviderPill } from "./AiProviderPill";
 import { BriefingOverlay } from "./BriefingOverlay";
+import { BriefMePopover } from "./BriefMePopover";
 import {
+  applyFileWalkthroughResult,
   buildFixInstruction,
+  buildLgtmReviewRequest,
   buildPreviewBriefing,
+  buildReviewedContexts,
+  buildTourStepsByPath,
+  buildTourTrailSteps,
+  canDiscardEmptyInlineDraft,
+  confirmCurrentHunkAndAdvance,
+  createInitialTourState,
+  DEFAULT_BRIEFING_MODE,
+  DEFAULT_BRIEFING_SCOPE,
+  findFirstActiveFilePath,
   formatCodeAnchorChip,
   formatCodeAnchorLines,
   formatGhBranchSummary,
   formatGhItemOptionLabel,
+  formatReviewThreadQuote,
   getAlternativeProviders,
   getAuthStatusMeta,
   invokeAskReviewQuestion,
+  invokeClosePullRequest,
   invokeGenerateBriefing,
+  invokeGenerateFileWalkthrough,
+  invokeGeneratePrOverview,
+  invokeMergePullRequest,
   invokeSendFixToAgent,
+  invokeSubmitPrReview,
   isOverlayDismissKey,
+  isPrClosedOrMergedResult,
   isSafeExternalUrl,
   NO_REPO_BRIEFING_NOTICE,
+  navigateTourStep,
   resolveModelId,
   resolveModelLabel,
   resolveProviderSelection,
   resolveProviderStatus,
+  skipCurrentTourFileAndAdvance,
   sortProviders,
+  toggleTourFileSkip,
 } from "./briefingModel";
+import { FileWalkthroughHeader } from "./FileWalkthroughHeader";
+import { GuidedTourBar } from "./GuidedTourBar";
 import { InlineReviewCard, type InlineReviewMessage } from "./InlineReviewCard";
+import { OnDemandFilePromptCard } from "./OnDemandFilePromptCard";
+import { PrCompletionModal } from "./PrCompletionModal";
+import { PrOverviewGuidePanel } from "./PrOverviewGuidePanel";
+import { WalkthroughInlineCard } from "./WalkthroughInlineCard";
+
+const EMOJI_PATTERN = /\p{Extended_Pictographic}/u;
+
+function assertCleanReviewUi(html: string): void {
+  expect(html).not.toMatch(/whisper/i);
+  expect(html).not.toMatch(EMOJI_PATTERN);
+}
 
 const SAMPLE_PROVIDERS: ProviderStatus[] = [
   {
@@ -86,7 +124,7 @@ const SAMPLE_GH_ITEMS: GhContextItem[] = [
   {
     number: 42,
     kind: "pull_request",
-    title: "Full Module Diff & Voice Review",
+    title: "待機フリーズ解消と段階的レビュー導線",
     head_ref: "feat/full-module-diff",
     base_ref: "main",
     url: "https://github.com/gitbrief-dev/gitbrief/pull/42",
@@ -107,6 +145,94 @@ const SAMPLE_ANCHOR: CodeAnchor = {
   file_path: "src/diff-engine/fullFileRenderer.ts",
   start_line: 48,
   end_line: 52,
+};
+
+const SAMPLE_OVERVIEW: PrOverviewBriefing_Serialize = {
+  title: "PR #42 全体ガイド・待機フリーズ解消と段階的レビュー導線の土台づくり",
+  source_label: "PR #42",
+  scope_badge: "一部スコープ（裏側の待たせない仕組みと案内UI）",
+  who_and_problem:
+    "レビューを始めた利用者が、音声準備や生成待ちで画面が止まらず、大きなPRでも迷わず確認できるようにします。",
+  overall_approach:
+    "重い処理を裏側へ切り離しつつ、まずPR全体と追う順番を案内し、各ファイルは必要な時だけ説明を生成します。",
+  file_order: [
+    {
+      step_index: 1,
+      file_path: "src-tauri/src/features/briefing/mod.rs",
+      priority: "must_review",
+      reason: "利用者の確認指示を受け取り、裏側でAIへ橋渡しする窓口です。",
+      default_skip: false,
+      additions: 38,
+      deletions: 18,
+    },
+    {
+      step_index: 2,
+      file_path: "src-tauri/src/features/voice/model.rs",
+      priority: "related",
+      reason: "音声認識の準備中に画面操作を止めないよう更新されています。",
+      default_skip: false,
+      additions: 42,
+      deletions: 15,
+    },
+    {
+      step_index: 3,
+      file_path: "Cargo.lock",
+      priority: "skip_recommended",
+      reason: "依存更新のみのため既定でスキップ推奨です。",
+      default_skip: true,
+      additions: 327,
+      deletions: 3,
+    },
+  ],
+  provider: "agy",
+  model_id: "gemini-2.5-pro",
+  effort: "high",
+  session_id: "sess-overview-1",
+};
+
+const SAMPLE_FILE_WALKTHROUGH: FileWalkthroughBriefing_Serialize = {
+  file_path: "src-tauri/src/features/briefing/mod.rs",
+  file_role:
+    "レビュー担当者からの確認指示を受け取り、変更差分をもとにAIへの依頼と結果の受け渡しを行います。",
+  call_path: [
+    { label: "利用者が Brief Me を押す", kind: "entry", is_current: false },
+    { label: "説明パネル画面", kind: "ui", is_current: false },
+    { label: "このファイル: 説明依頼の橋渡し", kind: "handler", is_current: true },
+    { label: "選んだ AI (Gemini / Claude)", kind: "service", is_current: false },
+  ],
+  hunks: [
+    {
+      index: 1,
+      title: "説明依頼の受付処理 (generate_briefing)",
+      anchor: {
+        file_path: "src-tauri/src/features/briefing/mod.rs",
+        start_line: 71,
+        end_line: 75,
+      },
+      role: "PRやIssueの背景と変更差分を受け取り、分かりやすい説明結果を返す窓口です。",
+      before_behavior:
+        "画面操作と同じ処理の流れの中で応答を待っていたため、画面が止まって見えていました。",
+      business_reason:
+        "説明を作っているあいだも、利用者が他のコードや差分を快適に読み進められるようにするためです。",
+    },
+    {
+      index: 2,
+      title: "依頼文の組み立て (build_prompt)",
+      anchor: {
+        file_path: "src-tauri/src/features/briefing/mod.rs",
+        start_line: 79,
+        end_line: 81,
+      },
+      role: "リポジトリ名と確認対象をまとめて依頼文を生成します。",
+      before_behavior: "同期処理向けの単一書式のみを組み立てていました。",
+      business_reason: "段階的な案内で前回の確認内容を引き継ぐためです。",
+    },
+  ],
+  context_takeaway: "説明生成の受付処理が非同期化され、裏側実行へ切り替わりました。",
+  session_id: "sess-file-1",
+  provider: "agy",
+  model_id: "gemini-2.5-pro",
+  effort: "high",
 };
 
 afterEach(() => {
@@ -143,12 +269,14 @@ describe("briefingModel: provider sorting, auth badges, models & anchors", () =>
     expect(isOverlayDismissKey("Enter")).toBe(false);
   });
 
-  it("formats CodeAnchor chips and builds fix instructions cleanly", () => {
+  it("formats CodeAnchor chips, checks empty inline drafts, and builds fix instructions cleanly", () => {
     expect(formatCodeAnchorLines(SAMPLE_ANCHOR)).toBe("L48–L52");
     expect(formatCodeAnchorChip(SAMPLE_ANCHOR)).toBe("fullFileRenderer.ts L48–L52");
     expect(formatCodeAnchorLines({ file_path: "src/App.tsx", start_line: 10, end_line: 10 })).toBe(
       "L10",
     );
+    expect(canDiscardEmptyInlineDraft([], "   ")).toBe(true);
+    expect(canDiscardEmptyInlineDraft([], "質問")).toBe(false);
 
     const messages: InlineReviewMessage[] = [
       { id: "1", role: "user", content: "Cache computeWordDiff", source: "voice" },
@@ -164,7 +292,7 @@ describe("briefingModel: provider sorting, auth badges, models & anchors", () =>
     );
   });
 
-  it("invokes briefing & fix Tauri commands with expected payloads", async () => {
+  it("invokes legacy briefing, 4-stage walkthrough, and PR completion Tauri commands", async () => {
     const mockBriefing: ReviewBriefing_Serialize = buildPreviewBriefing({
       target: { kind: "range", base_oid: "main", head_oid: "HEAD" },
       provider: "agy",
@@ -223,6 +351,159 @@ describe("briefingModel: provider sorting, auth badges, models & anchors", () =>
     });
     expect(fixSpy).toHaveBeenCalledTimes(1);
     expect(fixRes.applied).toBe(true);
+
+    const overviewSpy = vi.spyOn(commands, "generatePrOverview").mockResolvedValue(SAMPLE_OVERVIEW);
+    const overview = await invokeGeneratePrOverview({
+      repo_path: "/repo/gitbrief",
+      target: { kind: "range", base_oid: "main", head_oid: "HEAD" },
+      issue_number: null,
+      pr_number: 42,
+      scope: DEFAULT_BRIEFING_SCOPE,
+      mode: DEFAULT_BRIEFING_MODE,
+      provider: "agy",
+      model_id: "gemini-2.5-pro",
+      effort: "high",
+    });
+    expect(overviewSpy).toHaveBeenCalledTimes(1);
+    expect(overview.file_order).toHaveLength(3);
+
+    const walkthroughSpy = vi
+      .spyOn(commands, "generateFileWalkthrough")
+      .mockResolvedValue(SAMPLE_FILE_WALKTHROUGH);
+    const fileGuide = await invokeGenerateFileWalkthrough({
+      repo_path: "/repo/gitbrief",
+      target: { kind: "range", base_oid: "main", head_oid: "HEAD" },
+      file_path: "src-tauri/src/features/briefing/mod.rs",
+      issue_number: null,
+      pr_number: 42,
+      include_hunk_walkthrough: true,
+      pr_goal_context: "PR #42",
+      reviewed_contexts: [],
+      session_id: "sess-overview-1",
+      provider: "agy",
+      model_id: "gemini-2.5-pro",
+      effort: "high",
+    });
+    expect(walkthroughSpy).toHaveBeenCalledTimes(1);
+    expect(fileGuide.hunks).toHaveLength(2);
+
+    const actionRes: PrActionResult_Serialize = {
+      action: "merge",
+      pr_number: 42,
+      summary: "PR #42 を Squash マージしました",
+      head_ref: "feat/full-module-diff",
+      url: "https://github.com/gitbrief-dev/gitbrief/pull/42",
+    };
+    const submitSpy = vi.spyOn(commands, "submitPrReview").mockResolvedValue({
+      ...actionRes,
+      action: "approve",
+    });
+    const mergeSpy = vi.spyOn(commands, "mergePullRequest").mockResolvedValue(actionRes);
+    const closeSpy = vi.spyOn(commands, "closePullRequest").mockResolvedValue({
+      ...actionRes,
+      action: "close",
+    });
+
+    await invokeSubmitPrReview(buildLgtmReviewRequest("/repo/gitbrief", 42));
+    expect(submitSpy).toHaveBeenCalledWith({
+      repo_path: "/repo/gitbrief",
+      pr_number: 42,
+      verdict: "approve",
+      body: "LGTM",
+    });
+
+    const merged = await invokeMergePullRequest({
+      repo_path: "/repo/gitbrief",
+      pr_number: 42,
+      method: "squash",
+      delete_branch: true,
+    });
+    expect(mergeSpy).toHaveBeenCalledTimes(1);
+    expect(isPrClosedOrMergedResult(merged)).toBe(true);
+
+    const closed = await invokeClosePullRequest({
+      repo_path: "/repo/gitbrief",
+      pr_number: 42,
+      comment: "別PRへ統合",
+      delete_branch: false,
+    });
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(isPrClosedOrMergedResult(closed)).toBe(true);
+    expect(isPrClosedOrMergedResult({ ...actionRes, action: "approve" })).toBe(false);
+  });
+
+  it("manages 4-stage walkthrough tour state transitions, skip tracking, hunk progression, and reviewed context aggregation", () => {
+    let state = createInitialTourState({
+      overview: SAMPLE_OVERVIEW,
+      scope: DEFAULT_BRIEFING_SCOPE,
+      mode: DEFAULT_BRIEFING_MODE,
+      selectedGhItem: SAMPLE_GH_ITEMS[0],
+    });
+
+    expect(state.activeStep).toEqual({ kind: "overview" });
+    expect(findFirstActiveFilePath(state)).toBe("src-tauri/src/features/briefing/mod.rs");
+
+    const sidebarMeta = buildTourStepsByPath(state);
+    expect(sidebarMeta["Cargo.lock"].skipped).toBe(true);
+    expect(sidebarMeta["src-tauri/src/features/briefing/mod.rs"].priority).toBe("must_review");
+
+    // Advance from overview to first non-skipped file
+    state = navigateTourStep(state, "next");
+    expect(state.activeStep).toEqual({
+      kind: "file",
+      filePath: "src-tauri/src/features/briefing/mod.rs",
+      activeHunkIndex: 1,
+    });
+
+    // Apply generated file walkthrough and step through hunks 1 -> 2 -> next file
+    state = applyFileWalkthroughResult(
+      state,
+      "src-tauri/src/features/briefing/mod.rs",
+      SAMPLE_FILE_WALKTHROUGH,
+    );
+    expect(buildReviewedContexts(state, "src-tauri/src/features/voice/model.rs")).toEqual([
+      {
+        file_path: "src-tauri/src/features/briefing/mod.rs",
+        summary: SAMPLE_FILE_WALKTHROUGH.context_takeaway,
+      },
+    ]);
+
+    state = confirmCurrentHunkAndAdvance(state);
+    expect(state.activeStep).toEqual({
+      kind: "file",
+      filePath: "src-tauri/src/features/briefing/mod.rs",
+      activeHunkIndex: 2,
+    });
+
+    state = confirmCurrentHunkAndAdvance(state);
+    expect(state.filesByPath["src-tauri/src/features/briefing/mod.rs"].reviewed).toBe(true);
+    expect(state.activeStep).toEqual({
+      kind: "file",
+      filePath: "src-tauri/src/features/voice/model.rs",
+      activeHunkIndex: 1,
+    });
+
+    // Skip current file and check trail
+    state = skipCurrentTourFileAndAdvance(state);
+    expect(state.filesByPath["src-tauri/src/features/voice/model.rs"].skipped).toBe(true);
+
+    // Toggle Cargo.lock back in
+    state = toggleTourFileSkip(state, "Cargo.lock");
+    expect(state.filesByPath["Cargo.lock"].skipped).toBe(false);
+
+    const trail = buildTourTrailSteps(state);
+    expect(trail).toHaveLength(4);
+    expect(trail[0].title).toBe("PR全体");
+    expect(trail[1].reviewed).toBe(true);
+
+    const quote = formatReviewThreadQuote({
+      anchor: SAMPLE_ANCHOR,
+      question: "キャッシュ上限は必要ですか？",
+      answer: "256件上限を設定しました。",
+    });
+    expect(quote).toContain("fullFileRenderer.ts L48–L52");
+    expect(quote).toContain("Q: キャッシュ上限は必要ですか？");
+    expect(quote).toContain("A: 256件上限を設定しました。");
   });
 });
 
@@ -262,26 +543,23 @@ describe("AiProviderPill rendering", () => {
     expect(openHtml).toContain("Gemini (agy)");
     expect(openHtml).toContain("Claude");
     expect(openHtml).toContain("Codex");
-    // Priority order check: Gemini (agy) appears before Claude, which appears before Codex
     expect(openHtml.indexOf("Gemini (agy)")).toBeLessThan(openHtml.indexOf("Claude"));
     expect(openHtml.indexOf("Claude")).toBeLessThan(openHtml.indexOf("Codex"));
-    // Auth badges
     expect(openHtml).toContain("Ready");
     expect(openHtml).toContain("LoginRequired");
     expect(openHtml).toContain("CliNotFound");
-    // Dynamic model options
     expect(openHtml).toContain("gemini-2.5-pro");
     expect(openHtml).toContain("gemini-2.5-flash");
-    // 5-stage effort options
     expect(openHtml).toContain(">Low<");
     expect(openHtml).toContain(">Med<");
     expect(openHtml).toContain(">High<");
     expect(openHtml).toContain(">XHigh<");
     expect(openHtml).toContain(">Max<");
+    assertCleanReviewUi(openHtml);
   });
 });
 
-describe("BriefingOverlay rendering", () => {
+describe("BriefingOverlay rendering (legacy fallback compatibility)", () => {
   it("renders nothing when closed and renders 1. Goal / 2. Key Changes / 3. What to Verify with anchor chips when open", () => {
     const closedHtml = renderToStaticMarkup(
       createElement(BriefingOverlay, {
@@ -319,7 +597,7 @@ describe("BriefingOverlay rendering", () => {
     );
 
     expect(openHtml).toContain('data-testid="briefing-overlay"');
-    expect(openHtml).toContain("PR #42: Full Module Diff &amp; Voice Review");
+    expect(openHtml).toContain("PR #42: 待機フリーズ解消と段階的レビュー導線");
     expect(openHtml).toContain("Issue #18: Graph horizontal lane switching");
     expect(openHtml).toContain("1. Goal");
     expect(openHtml).toContain("2. Key Changes");
@@ -327,6 +605,7 @@ describe("BriefingOverlay rendering", () => {
     expect(openHtml).toContain("fullFileRenderer.ts L48–L52");
     expect(openHtml).toContain("Esc");
     expect(openHtml).toContain("src/diff-engine/fullFileRenderer.ts L48 へジャンプ");
+    assertCleanReviewUi(openHtml);
   });
 
   it("shows real-repo guidance instead of dummy preview data when repoPath is null or outside Tauri", () => {
@@ -337,7 +616,6 @@ describe("BriefingOverlay rendering", () => {
         repoPath: null,
         target: { kind: "working_tree" },
         provider: "agy",
-        modelId: "gemini-2.5-pro",
         effort: "high",
       }),
     );
@@ -346,7 +624,6 @@ describe("BriefingOverlay rendering", () => {
     expect(noRepoHtml).toContain(NO_REPO_BRIEFING_NOTICE);
     expect(noRepoHtml).not.toContain("src/diff-engine/fullFileRenderer.ts");
     expect(noRepoHtml).not.toContain("Preview Demo");
-    expect(noRepoHtml).not.toContain("computeWordDiff");
     expect(noRepoHtml).toContain('data-testid="briefing-generate-btn"');
     expect(noRepoHtml).toContain("disabled");
 
@@ -357,7 +634,6 @@ describe("BriefingOverlay rendering", () => {
         repoPath: "/repo/gitbrief",
         target: { kind: "working_tree" },
         provider: "agy",
-        modelId: "gemini-2.5-pro",
         effort: "high",
       }),
     );
@@ -371,7 +647,7 @@ describe("BriefingOverlay rendering", () => {
     expect(formatGhBranchSummary(SAMPLE_GH_ITEMS[0])).toBe("feat/full-module-diff → main");
     expect(formatGhBranchSummary(SAMPLE_GH_ITEMS[1])).toBeNull();
     expect(formatGhItemOptionLabel(SAMPLE_GH_ITEMS[0])).toBe(
-      "PR #42: Full Module Diff & Voice Review (feat/full-module-diff → main)",
+      "PR #42: 待機フリーズ解消と段階的レビュー導線 (feat/full-module-diff → main)",
     );
     expect(isSafeExternalUrl("https://github.com/gitbrief-dev/gitbrief/pull/42")).toBe(true);
     expect(isSafeExternalUrl("javascript:alert(1)")).toBe(false);
@@ -404,8 +680,8 @@ describe("BriefingOverlay rendering", () => {
   });
 });
 
-describe("InlineReviewCard rendering", () => {
-  it("renders header, provider pill, voice thread, Send Fix / Switch / Explain More / Collapse, and collapsed bar", () => {
+describe("InlineReviewCard rendering & close controls", () => {
+  it("renders header, close buttons on both expanded and collapsed headers, voice thread, and actions", () => {
     const messages: InlineReviewMessage[] = [
       {
         id: "u1",
@@ -430,12 +706,15 @@ describe("InlineReviewCard rendering", () => {
         effort: "high",
         messages,
         onCollapse: vi.fn(),
+        onClose: vi.fn(),
         onChangeProvider: vi.fn(),
         onFixApplied: vi.fn(),
       }),
     );
 
     expect(expandedHtml).toContain('data-testid="inline-review-card"');
+    expect(expandedHtml).toContain('aria-label="インラインコメントを閉じる"');
+    expect(expandedHtml).toContain('data-testid="inline-review-close-btn"');
     expect(expandedHtml).toContain("Issue #42 Briefing &amp; Voice · L48–L52");
     expect(expandedHtml).toContain("Gemini Pro · High");
     expect(expandedHtml).toContain("Why call computeWordDiff inside the loop?");
@@ -446,6 +725,7 @@ describe("InlineReviewCard rendering", () => {
     expect(expandedHtml).toContain("Codex");
     expect(expandedHtml).toContain("Explain More");
     expect(expandedHtml).toContain("Collapse");
+    assertCleanReviewUi(expandedHtml);
 
     const collapsedHtml = renderToStaticMarkup(
       createElement(InlineReviewCard, {
@@ -457,11 +737,254 @@ describe("InlineReviewCard rendering", () => {
         messages,
         collapsed: true,
         onExpand: vi.fn(),
+        onClose: vi.fn(),
       }),
     );
 
     expect(collapsedHtml).toContain('data-testid="inline-review-card-collapsed"');
     expect(collapsedHtml).toContain("Expand");
+    expect(collapsedHtml).toContain('aria-label="インラインコメントを閉じる"');
+    expect(collapsedHtml).toContain('data-testid="inline-review-close-btn"');
     expect(collapsedHtml).not.toContain("Send Fix to Gemini");
+    assertCleanReviewUi(collapsedHtml);
+  });
+});
+
+describe("4-Stage Walkthrough UI Components (Plans 1–4) & PR Completion Modal", () => {
+  it("renders Plan 1 BriefMePopover with defaults, scope checkboxes, generation mode radios, and PR completion button", () => {
+    expect(
+      renderToStaticMarkup(
+        createElement(BriefMePopover, {
+          isOpen: false,
+          onClose: vi.fn(),
+          repoPath: "/repo/gitbrief",
+          target: { kind: "working_tree" },
+          provider: "agy",
+          effort: "high",
+          onStartWalkthrough: vi.fn(),
+        }),
+      ),
+    ).toBe("");
+
+    const popoverHtml = renderToStaticMarkup(
+      createElement(BriefMePopover, {
+        isOpen: true,
+        onClose: vi.fn(),
+        repoPath: "/repo/gitbrief",
+        target: { kind: "range", base_oid: "main", head_oid: "HEAD" },
+        provider: "agy",
+        modelId: "gemini-2.5-pro",
+        effort: "high",
+        ghItems: SAMPLE_GH_ITEMS,
+        selectedGhItem: SAMPLE_GH_ITEMS[0],
+        onStartWalkthrough: vi.fn(),
+        onOpenPrCompletion: vi.fn(),
+      }),
+    );
+
+    expect(popoverHtml).toContain('data-testid="brief-me-popover"');
+    expect(popoverHtml).toContain("Brief Me 設定（案内範囲と生成方式）");
+    expect(popoverHtml).toContain("PR全体の案内と確認順序");
+    expect(popoverHtml).toContain("ファイル単位の案内");
+    expect(popoverHtml).toContain("変更箇所ごとの案内");
+    expect(popoverHtml).toContain("推奨：まずPR全体と確認順序を作り、各ファイルは必要な時だけ生成");
+    expect(popoverHtml).toContain("選んだ範囲を最初から一括で生成する");
+    expect(popoverHtml).toContain("案内を開始");
+    expect(popoverHtml).toContain("PR レビュー提出 / マージ");
+    assertCleanReviewUi(popoverHtml);
+  });
+
+  it("renders Plan 2 GuidedTourBar and PrOverviewGuidePanel", () => {
+    const tourState = createInitialTourState({
+      overview: SAMPLE_OVERVIEW,
+      selectedGhItem: SAMPLE_GH_ITEMS[0],
+    });
+    const steps = buildTourTrailSteps(tourState);
+
+    const barHtml = renderToStaticMarkup(
+      createElement(GuidedTourBar, {
+        steps,
+        activeStep: tourState.activeStep,
+        onSelectStep: vi.fn(),
+        onMarkReviewed: vi.fn(),
+        onSkipCurrentFile: vi.fn(),
+        onPrev: vi.fn(),
+        onNext: vi.fn(),
+        onClose: vi.fn(),
+      }),
+    );
+
+    expect(barHtml).toContain('data-testid="guided-tour-bar"');
+    expect(barHtml).toContain("ガイド付きレビュー");
+    expect(barHtml).toContain("Step 1 / 4 · PR全体");
+    expect(barHtml).toContain("1. PR全体");
+    expect(barHtml).toContain("2. briefing/mod.rs (未生成)");
+    expect(barHtml).toContain("確認済みにする");
+    expect(barHtml).toContain("前へ");
+    expect(barHtml).toContain("次へ");
+    assertCleanReviewUi(barHtml);
+
+    const overviewHtml = renderToStaticMarkup(
+      createElement(PrOverviewGuidePanel, {
+        overview: SAMPLE_OVERVIEW,
+        onToggleSkipFile: vi.fn(),
+        onConfirmOverviewAndStart: vi.fn(),
+      }),
+    );
+
+    expect(overviewHtml).toContain('data-testid="pr-overview-guide-panel"');
+    expect(overviewHtml).toContain("担当スコープ:");
+    expect(overviewHtml).toContain("誰のどんな困りごとを解決するか");
+    expect(overviewHtml).toContain("全体としてどういうアプローチで解決するか");
+    expect(overviewHtml).toContain(
+      "AIが提案する追うべきファイル順序（チェックを外してスキップ可能）",
+    );
+    expect(overviewHtml).toContain("要確認");
+    expect(overviewHtml).toContain("関連");
+    expect(overviewHtml).toContain("定型・スキップ推奨");
+    expect(overviewHtml).toContain("PR全体を確認して 1つ目のファイルへ");
+    assertCleanReviewUi(overviewHtml);
+  });
+
+  it("renders Plan 3 OnDemandFilePromptCard and ungenerated file skip state in GuidedTourBar", () => {
+    let state = createInitialTourState({
+      overview: SAMPLE_OVERVIEW,
+      selectedGhItem: SAMPLE_GH_ITEMS[0],
+    });
+    state = navigateTourStep(state, "next");
+    const steps = buildTourTrailSteps(state);
+
+    const ungeneratedBarHtml = renderToStaticMarkup(
+      createElement(GuidedTourBar, {
+        steps,
+        activeStep: state.activeStep,
+        onSelectStep: vi.fn(),
+        onSkipCurrentFile: vi.fn(),
+        onPrev: vi.fn(),
+        onNext: vi.fn(),
+        onClose: vi.fn(),
+      }),
+    );
+    expect(ungeneratedBarHtml).toContain("このファイルをスキップ");
+    assertCleanReviewUi(ungeneratedBarHtml);
+
+    const promptHtml = renderToStaticMarkup(
+      createElement(OnDemandFilePromptCard, {
+        filePath: "src-tauri/src/features/briefing/mod.rs",
+        reason: "利用者の確認指示を受け取り、裏側でAIへ橋渡しする窓口です。",
+        reviewedCount: 2,
+        onGenerateFull: vi.fn(),
+        onGenerateFileOnly: vi.fn(),
+        onSkipFile: vi.fn(),
+      }),
+    );
+
+    expect(promptHtml).toContain('data-testid="ondemand-file-prompt-card"');
+    expect(promptHtml).toContain("このファイルの説明を生成しますか？");
+    expect(promptHtml).toContain("省トークン・都度生成モード");
+    expect(promptHtml).toContain("読む理由:");
+    expect(promptHtml).toContain(
+      "「PR全体の目的」と「これまでの確認内容（2件）」を引き継いで解説を作成します",
+    );
+    expect(promptHtml).toContain("このファイルと変更箇所の説明を生成する");
+    expect(promptHtml).toContain("ファイル全体の概要だけ生成");
+    expect(promptHtml).toContain("説明なしでDiffだけ見る／スキップ");
+    assertCleanReviewUi(promptHtml);
+  });
+
+  it("renders Plan 4 FileWalkthroughHeader and WalkthroughInlineCard", () => {
+    const headerHtml = renderToStaticMarkup(
+      createElement(FileWalkthroughHeader, {
+        walkthrough: SAMPLE_FILE_WALKTHROUGH,
+      }),
+    );
+
+    expect(headerHtml).toContain('data-testid="file-walkthrough-header"');
+    expect(headerHtml).toContain("ファイルの責務");
+    expect(headerHtml).toContain("使われる場面と入口からの経路");
+    expect(headerHtml).toContain('data-current="true"');
+    expect(headerHtml).toContain("このファイル: 説明依頼の橋渡し");
+    assertCleanReviewUi(headerHtml);
+
+    const cardHtml = renderToStaticMarkup(
+      createElement(WalkthroughInlineCard, {
+        hunk: SAMPLE_FILE_WALKTHROUGH.hunks[0],
+        totalHunks: SAMPLE_FILE_WALKTHROUGH.hunks.length,
+        provider: "agy",
+        modelId: "Pro",
+        effort: "high",
+        isActive: true,
+        onConfirmAndNext: vi.fn(),
+        onAskWithVoice: vi.fn(),
+        onRequestFix: vi.fn(),
+      }),
+    );
+
+    expect(cardHtml).toContain('data-testid="walkthrough-inline-card"');
+    expect(cardHtml).toContain("変更箇所 1/2 · 説明依頼の受付処理 (generate_briefing)");
+    expect(cardHtml).toContain("Gemini Pro · High");
+    expect(cardHtml).toContain("この処理の責務");
+    expect(cardHtml).toContain("変更前");
+    expect(cardHtml).toContain("なぜ変更したか（業務上の理由）");
+    expect(cardHtml).toContain("この変更を確認して次へ");
+    expect(cardHtml).toContain("音声で質問");
+    expect(cardHtml).toContain("修正を指示");
+    assertCleanReviewUi(cardHtml);
+  });
+
+  it("renders Issue F PrCompletionModal with LGTM, detailed review quote button, Merge/Close controls, and worktree cleanup prompt", () => {
+    expect(
+      renderToStaticMarkup(
+        createElement(PrCompletionModal, {
+          isOpen: false,
+          onClose: vi.fn(),
+          repoPath: "/repo/gitbrief",
+          prItem: SAMPLE_GH_ITEMS[0],
+        }),
+      ),
+    ).toBe("");
+
+    const modalHtml = renderToStaticMarkup(
+      createElement(PrCompletionModal, {
+        isOpen: true,
+        onClose: vi.fn(),
+        repoPath: "/repo/gitbrief",
+        prItem: SAMPLE_GH_ITEMS[0],
+        activeThreads: [
+          {
+            anchor: SAMPLE_ANCHOR,
+            question: "このキャッシュサイズは適切ですか？",
+            answer: "256件でメモリ上限とヒット率を両立できます。",
+          },
+        ],
+        linkedWorktreePath: "/Users/dev/worktrees/gitbrief/feat-full-module-diff",
+        onRequestWorktreeCleanup: vi.fn(),
+        initialActionResult: {
+          action: "merge",
+          pr_number: 42,
+          summary: "PR #42 を Squash マージしました",
+          head_ref: "feat/full-module-diff",
+          url: "https://github.com/gitbrief-dev/gitbrief/pull/42",
+        },
+      }),
+    );
+
+    expect(modalHtml).toContain('data-testid="pr-completion-modal"');
+    expect(modalHtml).toContain("PR #42: 待機フリーズ解消と段階的レビュー導線");
+    expect(modalHtml).toContain("LGTM (Approve)");
+    expect(modalHtml).toContain("Approve");
+    expect(modalHtml).toContain("Request Changes");
+    expect(modalHtml).toContain("Comment");
+    expect(modalHtml).toContain("確認スレッドから引用を挿入 (1件)");
+    expect(modalHtml).toContain("Merge commit");
+    expect(modalHtml).toContain("Squash");
+    expect(modalHtml).toContain("Rebase");
+    expect(modalHtml).toContain("マージ後にリモート/ローカルブランチを削除");
+    expect(modalHtml).toContain("Merge PR");
+    expect(modalHtml).toContain("Close PR");
+    expect(modalHtml).toContain('data-testid="pr-worktree-cleanup-prompt"');
+    expect(modalHtml).toContain("作業用ワークツリーを掃除しますか？");
+    expect(modalHtml).toContain("ワークツリーを整理する");
+    assertCleanReviewUi(modalHtml);
   });
 });

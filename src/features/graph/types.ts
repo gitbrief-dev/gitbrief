@@ -1,4 +1,5 @@
 import type {
+  CleanupWorktreesResult,
   CloneRequest_Deserialize,
   CommitDetail,
   CommitNode,
@@ -9,6 +10,7 @@ import type {
   RefItem,
   RepoSummary,
   WorkingTreeStatus,
+  WorktreeStatusEntry,
 } from "../../generated/bindings";
 
 export type TreeOrientation = "vertical" | "horizontal";
@@ -46,6 +48,11 @@ export interface GraphScreenProps {
   prIssuesLoading?: boolean;
   prIssuesError?: string | null;
   ghAvailable?: boolean;
+  onRefreshPrIssues?: () => void | Promise<void>;
+  worktreesOverride?: WorktreeStatusEntry[];
+  worktreeCleanupRequest?: { headRef?: string | null; nonce: number } | null;
+  onOpenWorktreeCleanup?: (headRef?: string | null) => void;
+  onWorktreesMutated?: (result: CleanupWorktreesResult) => void | Promise<void>;
   recentReposOverride?: RecentRepoEntry[];
   /** テストやストーリー用の任意スナップショット上書き */
   snapshotOverride?: GraphSnapshot;
