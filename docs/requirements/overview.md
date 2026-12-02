@@ -36,11 +36,12 @@
 ## 対象プラットフォームと配布
 
 - **ライセンス**: MIT（Public OSS）
-- **優先対象 OS**: Linux (Ubuntu) / macOS（Windows は後続で CI 確認から段階対応）
-- **ランタイム**: Tauri v2 デスクトップアプリケーション
+- **優先対象 OS**: Linux (Ubuntu 24.04 LTS / 26.04 LTS) / macOS（Windows は後続で CI 確認から段階対応）
+- **ランタイム / 配布**: Tauri v2 デスクトップアプリケーション（`.deb` / APT リポジトリ、macOS `.dmg`）
 
 ## 開発ロードマップ（フェーズ分割）
 
 - **Phase 0（完了）**: リポジトリ保護・テンプレート・要件/画面案/設計文書・`just`/`lefthook`/CI・Tauri v2 起動骨格・IPC 契約（`tauri-specta`）の確定
 - **Phase 1（完了）**: LGTMP 観測基盤＋コア Git クライアント完成（`git2` DAG・縦/横ツリー UI・`similar` 全行/単語 Diff・ミニマップ・フルスクリーン Diff UI・SLO 確定）
-- **Phase 2（現在・完了）**: AI ブリーフィング & 音声レビュー完成（`agy`/`claude`/`codex` CLI アダプター・Issue/PR 連携・ローカル Whisper・インライン音声スレッド・`Send Fix to Agent`）
+- **Phase 2（完了）**: AI ブリーフィング & 音声レビュー完成（`agy`/`claude`/`codex` CLI アダプター・Issue/PR 連携・ローカル Whisper・インライン音声スレッド・`Send Fix to Agent`）
+- **Phase 3 / v0.1.0（完了）**: Welcome/Clone/Recent ハブ、ステージング・アンステージ・破棄・コミット/Amend・Checkout/Branch/Tag/Stash・Fetch/Pull/Push（ahead/behind）、PR 差分解決、Diff 行インラインコメント起動・折り返し・パスコピー、アプリアイコン・macOS マイク権限、Ubuntu 24.04 / 26.04 両対応 APT パッケージ配信（ダミー出力全廃）
