@@ -893,6 +893,7 @@ fn run_gh_command_with_input(
 ) -> Result<String, GhCliFailure> {
     let span = tracing::Span::current();
     let mut cmd = Command::new("gh");
+    crate::git_env::strip_git_local_env(&mut cmd);
     cmd.args(args)
         .current_dir(repo_path)
         .env("GH_PROMPT_DISABLED", "1")

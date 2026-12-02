@@ -546,7 +546,7 @@ fn commit_graph_git_log_walker_matches_revwalk_on_multi_branch_dag() {
     write_and_stage_bytes(&repo, "side.rs", b"pub fn side() {}\n");
     commit_index(&repo, "merge: side into main", &[&main_c, &side], ts);
 
-    let status = std::process::Command::new("git")
+    let status = crate::git_env::git_command()
         .args(["commit-graph", "write", "--reachable"])
         .current_dir(&guard.path)
         .status()

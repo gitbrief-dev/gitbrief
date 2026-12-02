@@ -579,7 +579,7 @@ fn generates_briefing_asks_question_and_sends_fix_with_mock_provider() {
 }
 
 fn run_git(cwd: &Path, args: &[&str]) -> String {
-    let output = std::process::Command::new("git")
+    let output = crate::git_env::git_command()
         .arg("-C")
         .arg(cwd)
         .args(args)
@@ -626,7 +626,7 @@ fn setup_bare_and_clone_with_pr() -> (
     run_git(&seed_path, &["push", "-u", "origin", "main"]);
 
     // Clone locally BEFORE main advances or PR refs are pushed, so local clone lacks them.
-    let clone_status = std::process::Command::new("git")
+    let clone_status = crate::git_env::git_command()
         .args([
             "clone",
             bare_path.to_str().unwrap(),
