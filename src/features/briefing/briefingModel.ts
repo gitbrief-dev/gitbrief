@@ -14,9 +14,12 @@ import {
   type FileWalkthroughContextSummary,
   type FileWalkthroughRequest,
   type GhContextItem,
+  type GhDiffSide,
   type MergePrMethod,
   type MergePrRequest,
   type ModelOption,
+  type PostPrInlineCommentRequest,
+  type PostPrInlineCommentResult,
   type PrActionResult,
   type PrOverviewBriefing,
   type PrOverviewRequest,
@@ -906,4 +909,97 @@ export async function invokeMergePullRequest(request: MergePrRequest): Promise<P
 
 export async function invokeClosePullRequest(request: ClosePrRequest): Promise<PrActionResult> {
   return commands.closePullRequest(request);
+}
+
+export type InlineReviewCardMode = "ai" | "github";
+
+export function filterOpenPullRequests(
+  items: readonly GhContextItem[] | undefined,
+): GhContextItem[] {
+  if (!items || items.length === 0) return [];
+  return items.filter(
+    (item) => item.kind === "pull_request" && item.state.trim().toUpperCase() === "OPEN",
+  );
+}
+
+export function isSuggestionSupportedOnSide(side: GhDiffSide): boolean {
+  return side === "right";
+}
+
+export function formatDiffSideLabel(side: GhDiffSide): string {
+  return side === "right" ? "RIGHT（追加/現在側）" : "LEFT（削除側）";
+}
+
+export function formatGhSuggestionBlock(code: string): string {
+  const normalized = code.replace(/\r\n/g, "\n").replace(/\n$/, "");
+  const fence = normalized.includes("```") ? "````" : "```";
+  return normalized.length > 0
+    ? `${fence}suggestion\n${normalized}\n${fence}`
+    : `${fence}suggestion\n${fence}`;
+}
+
+export function buildGhInlineCommentBody(params: {
+  comment: string;
+  suggestionEnabled: boolean;
+  suggestionCode: string;
+  side: GhDiffSide;
+}): string {
+  const trimmedComment = params.comment.trim();
+  if (!params.suggestionEnabled || !isSuggestionSupportedOnSide(params.side)) {
+    return trimmedComment;
+  }
+  if (/```+suggestion\b/.test(trimmedComment)) {
+    return trimmedComment;
+  }
+  const suggestionBlock = formatGhSuggestionBlock(params.suggestionCode);
+  return trimmedComment ? `${trimmedComment}\n\n${suggestionBlock}` : suggestionBlock;
+}
+
+export function hasInlineCardDraftContent(params: {
+  aiDraft: string;
+  ghComment: string;
+  ghSuggestionEnabled: boolean;
+}): boolean {
+  return (
+    params.aiDraft.trim().length > 0 ||
+    params.ghComment.trim().length > 0 ||
+    params.ghSuggestionEnabled
+  );
+}
+
+export function resolveInlineDraftTextForParent(params: {
+  aiDraft: string;
+  ghComment: string;
+  ghSuggestionEnabled: boolean;
+  ghSuggestionCode: string;
+}): string {
+  if (params.aiDraft.trim().length > 0) return params.aiDraft;
+  if (params.ghComment.trim().length > 0) return params.ghComment;
+  if (params.ghSuggestionEnabled) {
+    return params.ghSuggestionCode.trim().length > 0 ? params.ghSuggestionCode : "suggestion";
+  }
+  return "";
+}
+
+export function buildPreviewPostPrInlineCommentResult(
+  request: PostPrInlineCommentRequest,
+  prUrl?: string | null,
+): PostPrInlineCommentResult {
+  const anchorLabel = formatCodeAnchorLines({
+    file_path: request.file_path,
+    start_line: request.start_line,
+    end_line: request.end_line,
+  });
+  return {
+    comment_id: null,
+    pr_number: request.pr_number,
+    url: isSafeExternalUrl(prUrl) ? prUrl : null,
+    summary: `[Preview] PR #${request.pr_number} (${request.file_path} ${anchorLabel} · ${request.side.toUpperCase()}) への GitHub インラインコメントをプレビュー送信しました。`,
+  };
+}
+
+export async function invokePostPrInlineComment(
+  request: PostPrInlineCommentRequest,
+): Promise<PostPrInlineCommentResult> {
+  return commands.postPrInlineComment(request);
 }

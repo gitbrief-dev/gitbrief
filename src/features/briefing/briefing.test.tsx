@@ -19,8 +19,10 @@ import { BriefMePopover } from "./BriefMePopover";
 import {
   applyFileWalkthroughResult,
   buildFixInstruction,
+  buildGhInlineCommentBody,
   buildLgtmReviewRequest,
   buildPreviewBriefing,
+  buildPreviewPostPrInlineCommentResult,
   buildReviewedContexts,
   buildTourStepsByPath,
   buildTourTrailSteps,
@@ -29,27 +31,34 @@ import {
   createInitialTourState,
   DEFAULT_BRIEFING_MODE,
   DEFAULT_BRIEFING_SCOPE,
+  filterOpenPullRequests,
   findFirstActiveFilePath,
   formatCodeAnchorChip,
   formatCodeAnchorLines,
+  formatDiffSideLabel,
   formatGhBranchSummary,
   formatGhItemOptionLabel,
+  formatGhSuggestionBlock,
   formatReviewThreadQuote,
   getAlternativeProviders,
   getAuthStatusMeta,
+  hasInlineCardDraftContent,
   invokeAskReviewQuestion,
   invokeClosePullRequest,
   invokeGenerateBriefing,
   invokeGenerateFileWalkthrough,
   invokeGeneratePrOverview,
   invokeMergePullRequest,
+  invokePostPrInlineComment,
   invokeSendFixToAgent,
   invokeSubmitPrReview,
   isOverlayDismissKey,
   isPrClosedOrMergedResult,
   isSafeExternalUrl,
+  isSuggestionSupportedOnSide,
   NO_REPO_BRIEFING_NOTICE,
   navigateTourStep,
+  resolveInlineDraftTextForParent,
   resolveModelId,
   resolveModelLabel,
   resolveProviderSelection,
@@ -715,6 +724,10 @@ describe("InlineReviewCard rendering & close controls", () => {
     expect(expandedHtml).toContain('data-testid="inline-review-card"');
     expect(expandedHtml).toContain('aria-label="インラインコメントを閉じる"');
     expect(expandedHtml).toContain('data-testid="inline-review-close-btn"');
+    expect(expandedHtml).toContain('data-testid="inline-mode-ai-btn"');
+    expect(expandedHtml).toContain('data-testid="inline-mode-gh-btn"');
+    expect(expandedHtml).toContain("AI 質問・修正");
+    expect(expandedHtml).toContain("GitHub コメント / 修正提案");
     expect(expandedHtml).toContain("Issue #42 Briefing &amp; Voice · L48–L52");
     expect(expandedHtml).toContain("Gemini Pro · High");
     expect(expandedHtml).toContain("Why call computeWordDiff inside the loop?");
@@ -747,6 +760,200 @@ describe("InlineReviewCard rendering & close controls", () => {
     expect(collapsedHtml).toContain('data-testid="inline-review-close-btn"');
     expect(collapsedHtml).not.toContain("Send Fix to Gemini");
     assertCleanReviewUi(collapsedHtml);
+  });
+
+  it("supports GitHub inline comment & Suggestion composition helpers, draft retention, and postPrInlineComment invocation", async () => {
+    const mixedGhItems: GhContextItem[] = [
+      ...SAMPLE_GH_ITEMS,
+      {
+        number: 99,
+        kind: "pull_request",
+        title: "Merged PR",
+        head_ref: "old",
+        base_ref: "main",
+        url: "https://github.com/gitbrief-dev/gitbrief/pull/99",
+        state: "MERGED",
+      },
+    ];
+    const openPrs = filterOpenPullRequests(mixedGhItems);
+    expect(openPrs.map((p) => p.number)).toEqual([42]);
+
+    expect(isSuggestionSupportedOnSide("right")).toBe(true);
+    expect(isSuggestionSupportedOnSide("left")).toBe(false);
+    expect(formatDiffSideLabel("right")).toBe("RIGHT（追加/現在側）");
+    expect(formatDiffSideLabel("left")).toBe("LEFT（削除側）");
+
+    expect(formatGhSuggestionBlock("const x = 1;\n")).toBe("```suggestion\nconst x = 1;\n```");
+    expect(formatGhSuggestionBlock("const fence = '```';")).toBe(
+      "````suggestion\nconst fence = '```';\n````",
+    );
+
+    expect(
+      buildGhInlineCommentBody({
+        comment: "null チェックを追加してください",
+        suggestionEnabled: true,
+        suggestionCode: "if (!value) return;",
+        side: "right",
+      }),
+    ).toBe("null チェックを追加してください\n\n```suggestion\nif (!value) return;\n```");
+
+    expect(
+      buildGhInlineCommentBody({
+        comment: "",
+        suggestionEnabled: true,
+        suggestionCode: "if (!value) return;",
+        side: "right",
+      }),
+    ).toBe("```suggestion\nif (!value) return;\n```");
+
+    expect(
+      buildGhInlineCommentBody({
+        comment: "すでに埋込み済み\n\n```suggestion\nconst a = 1;\n```",
+        suggestionEnabled: true,
+        suggestionCode: "const a = 2;",
+        side: "right",
+      }),
+    ).toBe("すでに埋込み済み\n\n```suggestion\nconst a = 1;\n```");
+
+    expect(
+      buildGhInlineCommentBody({
+        comment: "削除理由の確認",
+        suggestionEnabled: true,
+        suggestionCode: "unused",
+        side: "left",
+      }),
+    ).toBe("削除理由の確認");
+
+    expect(
+      hasInlineCardDraftContent({
+        aiDraft: "  ",
+        ghComment: "",
+        ghSuggestionEnabled: false,
+      }),
+    ).toBe(false);
+    expect(
+      hasInlineCardDraftContent({
+        aiDraft: "",
+        ghComment: "PR に指摘を入力中",
+        ghSuggestionEnabled: false,
+      }),
+    ).toBe(true);
+    expect(
+      hasInlineCardDraftContent({
+        aiDraft: "",
+        ghComment: "",
+        ghSuggestionEnabled: true,
+      }),
+    ).toBe(true);
+    expect(
+      resolveInlineDraftTextForParent({
+        aiDraft: "",
+        ghComment: "指摘案",
+        ghSuggestionEnabled: false,
+        ghSuggestionCode: "",
+      }),
+    ).toBe("指摘案");
+
+    const postSpy = vi.spyOn(commands, "postPrInlineComment").mockResolvedValue({
+      comment_id: "123456",
+      pr_number: 42,
+      url: "https://github.com/gitbrief-dev/gitbrief/pull/42#discussion_r123456",
+      summary: "PR #42 にインラインコメントを投稿しました",
+    });
+
+    const req = {
+      repo_path: "/repo/gitbrief",
+      pr_number: 42,
+      file_path: "src/diff-engine/fullFileRenderer.ts",
+      start_line: 71,
+      end_line: 75,
+      side: "right" as const,
+      body: "提案です\n\n```suggestion\nconst next = 1;\n```",
+    };
+    const posted = await invokePostPrInlineComment(req);
+    expect(postSpy).toHaveBeenCalledWith(req);
+    expect(posted.pr_number).toBe(42);
+    expect(posted.comment_id).toBe("123456");
+
+    const preview = buildPreviewPostPrInlineCommentResult(
+      req,
+      "https://github.com/gitbrief-dev/gitbrief/pull/42",
+    );
+    expect(preview.pr_number).toBe(42);
+    expect(preview.url).toBe("https://github.com/gitbrief-dev/gitbrief/pull/42");
+    expect(preview.summary).toContain("L71–L75");
+    expect(preview.summary).toContain("RIGHT");
+  });
+
+  it("renders InlineReviewCard GitHub mode with Open PR selector, LEFT/RIGHT side note, Suggestion control, and result link", () => {
+    const ghRightHtml = renderToStaticMarkup(
+      createElement(InlineReviewCard, {
+        anchor: {
+          file_path: "src/diff-engine/fullFileRenderer.ts",
+          start_line: 71,
+          end_line: 75,
+        },
+        sourceLabel: "PR #42",
+        provider: "agy",
+        modelId: "Pro",
+        effort: "high",
+        messages: [],
+        diffSide: "right",
+        selectedLinesText: "const a = 1;\nconst b = 2;",
+        activePrNumber: null,
+        availablePrs: SAMPLE_GH_ITEMS,
+        initialMode: "github",
+        initialGhResult: {
+          comment_id: "9001",
+          pr_number: 42,
+          url: "https://github.com/gitbrief-dev/gitbrief/pull/42#discussion_r9001",
+          summary: "PR #42 (L71–L75) にインラインコメントを投稿しました",
+        },
+        onCollapse: vi.fn(),
+        onClose: vi.fn(),
+      }),
+    );
+
+    expect(ghRightHtml).toContain('data-testid="inline-mode-ai-btn"');
+    expect(ghRightHtml).toContain('data-testid="inline-mode-gh-btn"');
+    expect(ghRightHtml).toContain('data-testid="inline-gh-form"');
+    expect(ghRightHtml).toContain("src/diff-engine/fullFileRenderer.ts · L71–L75");
+    expect(ghRightHtml).toContain("RIGHT（追加/現在側）");
+    expect(ghRightHtml).toContain('data-testid="inline-gh-pr-select"');
+    expect(ghRightHtml).toContain("PR #42: 待機フリーズ解消と段階的レビュー導線");
+    expect(ghRightHtml).not.toContain("Issue #18");
+    expect(ghRightHtml).toContain('aria-label="GitHub レビューコメントを入力"');
+    expect(ghRightHtml).toContain('data-testid="inline-gh-suggestion-toggle"');
+    expect(ghRightHtml).toContain("修正提案を追加 (Suggestion)");
+    expect(ghRightHtml).toContain('data-testid="inline-gh-result"');
+    expect(ghRightHtml).toContain('data-testid="inline-gh-result-link"');
+    expect(ghRightHtml).toContain("GitHub で開く");
+    assertCleanReviewUi(ghRightHtml);
+
+    const ghLeftHtml = renderToStaticMarkup(
+      createElement(InlineReviewCard, {
+        anchor: {
+          file_path: "src/diff-engine/fullFileRenderer.ts",
+          start_line: 7,
+          end_line: 7,
+        },
+        sourceLabel: "working tree",
+        provider: "agy",
+        modelId: "Pro",
+        effort: "high",
+        messages: [],
+        diffSide: "left",
+        activePrNumber: null,
+        availablePrs: [],
+        initialMode: "github",
+      }),
+    );
+
+    expect(ghLeftHtml).toContain("LEFT（削除側）");
+    expect(ghLeftHtml).toContain('data-testid="inline-gh-no-pr-notice"');
+    expect(ghLeftHtml).toContain('data-testid="inline-gh-left-suggestion-note"');
+    expect(ghLeftHtml).not.toContain('data-testid="inline-gh-suggestion-toggle"');
+    assertCleanReviewUi(ghLeftHtml);
   });
 });
 

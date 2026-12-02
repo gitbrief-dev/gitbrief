@@ -15,6 +15,16 @@ import type {
 
 export type DiffLayoutMode = "split" | "unified";
 
+export type DiffSelectionSide = "left" | "right";
+
+export type DiffSelectionMode = "none" | "focus" | "range";
+
+export interface LineSelectionState {
+  mode: DiffSelectionMode;
+  isStart: boolean;
+  isEnd: boolean;
+}
+
 export type ModuleSelection =
   | { kind: "all" }
   | { kind: "module"; modulePath: string }
@@ -878,7 +888,157 @@ export function isLineInAnchor(
   anchor: CodeAnchor | null | undefined,
 ): boolean {
   if (!anchor || lineNo === null) return false;
-  return anchor.file_path === filePath && lineNo >= anchor.start_line && lineNo <= anchor.end_line;
+  const start = Math.min(anchor.start_line, anchor.end_line);
+  const end = Math.max(anchor.start_line, anchor.end_line);
+  return anchor.file_path === filePath && lineNo >= start && lineNo <= end;
+}
+
+/**
+ * Checks whether two CodeAnchors refer to the exact same file and line range.
+ */
+export function isSameAnchor(
+  a: CodeAnchor | null | undefined,
+  b: CodeAnchor | null | undefined,
+): boolean {
+  if (!a || !b) return false;
+  return a.file_path === b.file_path && a.start_line === b.start_line && a.end_line === b.end_line;
+}
+
+/**
+ * Checks whether a CodeAnchor spans multiple lines.
+ */
+export function isMultiLineAnchor(anchor: CodeAnchor | null | undefined): boolean {
+  if (!anchor) return false;
+  return anchor.end_line > anchor.start_line;
+}
+
+/**
+ * Computes a normalized CodeAnchor for a mouse drag from `originLine` to `currentLine`.
+ */
+export function computeDraggedAnchor(
+  filePath: string,
+  originLine: number,
+  currentLine: number,
+): CodeAnchor {
+  return {
+    file_path: filePath,
+    start_line: Math.min(originLine, currentLine),
+    end_line: Math.max(originLine, currentLine),
+  };
+}
+
+/**
+ * Resolves focus vs. range selection mode and start/end boundary flags for a rendered line.
+ */
+export function getLineSelectionState(
+  filePath: string,
+  lineNo: number | null,
+  anchor: CodeAnchor | null | undefined,
+): LineSelectionState {
+  if (!anchor || !isLineInAnchor(filePath, lineNo, anchor)) {
+    return { mode: "none", isStart: false, isEnd: false };
+  }
+  const start = Math.min(anchor.start_line, anchor.end_line);
+  const end = Math.max(anchor.start_line, anchor.end_line);
+  const isRange = end > start;
+  return {
+    mode: isRange ? "range" : "focus",
+    isStart: lineNo === start,
+    isEnd: lineNo === end,
+  };
+}
+
+/**
+ * Resolves the line number on the requested Split side (`left` = old, `right` = new).
+ */
+export function resolveRowLineNumberForSide(
+  row: SplitDiffRow,
+  side: DiffSelectionSide,
+): number | null {
+  return side === "left" ? (row.left_line_no ?? null) : (row.right_line_no ?? null);
+}
+
+/**
+ * Infers whether an external CodeAnchor corresponds to the left (deleted) or right (added/context) side.
+ */
+export function inferAnchorSideForFile(
+  file: FullFileDiff | null | undefined,
+  anchor: CodeAnchor | null | undefined,
+): DiffSelectionSide {
+  if (!file || !anchor || file.path !== anchor.file_path) {
+    return "right";
+  }
+  const start = Math.min(anchor.start_line, anchor.end_line);
+  const end = Math.max(anchor.start_line, anchor.end_line);
+  let hasRight = false;
+  let hasLeft = false;
+  for (const row of file.rows) {
+    if (
+      row.right_line_no !== null &&
+      row.right_line_no !== undefined &&
+      row.right_line_no >= start &&
+      row.right_line_no <= end
+    ) {
+      hasRight = true;
+      break;
+    }
+    if (
+      row.left_line_no !== null &&
+      row.left_line_no !== undefined &&
+      row.left_line_no >= start &&
+      row.left_line_no <= end
+    ) {
+      hasLeft = true;
+    }
+  }
+  if (!hasRight && hasLeft) {
+    return "left";
+  }
+  return "right";
+}
+
+/**
+ * Formats an anchor line span (`L71` or `L71–L75`).
+ */
+export function formatAnchorLineRangeLabel(anchor: CodeAnchor): string {
+  const start = Math.min(anchor.start_line, anchor.end_line);
+  const end = Math.max(anchor.start_line, anchor.end_line);
+  return end > start ? `L${start}–L${end}` : `L${start}`;
+}
+
+/**
+ * Extracts actual code lines within `anchor.start_line..=anchor.end_line` for the chosen side,
+ * joined by `\n`. Used to prefill GitHub PR Suggestion blocks.
+ */
+export function extractSelectedLinesText(
+  file: FullFileDiff | null | undefined,
+  anchor: CodeAnchor | null | undefined,
+  side: DiffSelectionSide,
+): string {
+  if (!file || !anchor || file.is_binary || file.path !== anchor.file_path) {
+    return "";
+  }
+  const startLine = Math.min(anchor.start_line, anchor.end_line);
+  const endLine = Math.max(anchor.start_line, anchor.end_line);
+  const lines: string[] = [];
+
+  for (const row of file.rows) {
+    if (side === "left") {
+      if (row.kind === "insert") continue;
+      const lineNo = row.left_line_no ?? null;
+      if (lineNo !== null && lineNo >= startLine && lineNo <= endLine) {
+        lines.push(row.left_text);
+      }
+    } else {
+      if (row.kind === "delete") continue;
+      const lineNo = row.right_line_no ?? null;
+      if (lineNo !== null && lineNo >= startLine && lineNo <= endLine) {
+        lines.push(row.right_text);
+      }
+    }
+  }
+
+  return lines.join("\n");
 }
 
 /**
