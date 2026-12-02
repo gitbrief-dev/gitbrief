@@ -546,3 +546,206 @@ fn remote_fetch_pull_push_and_remote_branch_checkout_with_ahead_behind() {
     let ff_fail = git_pull_sync(repo_a);
     assert!(matches!(ff_fail, Err(AppError::GitError(_))));
 }
+
+#[test]
+fn worktree_list_safety_guards_remove_and_cleanup_work_end_to_end() {
+    let ws = TempDirGuard::new("wt-cleanup");
+    let main_path = ws.path.join("main-repo");
+    init_unborn_repo(&main_path);
+    let main_str = main_path.to_string_lossy().into_owned();
+
+    fs::write(main_path.join("README.md"), "base\n").unwrap();
+    stage_all_sync(main_str.clone()).unwrap();
+    create_commit_sync(main_str.clone(), "chore: base".into(), false).unwrap();
+
+    // 1. Create branches for worktrees:
+    //    - wt-merged: points to main (is_merged = true)
+    //    - wt-unmerged: extra commit (is_merged = false)
+    //    - wt-dirty: extra commit + uncommitted file (is_dirty = true)
+    //    - wt-prunable: deleted from disk (is_prunable = true)
+    //    - wt-current: opened as repo_path to verify is_current guard
+    let merged_wt_path = ws.path.join("wt-merged");
+    let unmerged_wt_path = ws.path.join("wt-unmerged");
+    let dirty_wt_path = ws.path.join("wt-dirty");
+    let prunable_wt_path = ws.path.join("wt-prunable");
+    let current_wt_path = ws.path.join("wt-current");
+
+    for (wt_path, branch) in [
+        (&merged_wt_path, "feat/wt-merged"),
+        (&unmerged_wt_path, "feat/wt-unmerged"),
+        (&dirty_wt_path, "feat/wt-dirty"),
+        (&prunable_wt_path, "feat/wt-prunable"),
+        (&current_wt_path, "feat/wt-current"),
+    ] {
+        let status = Command::new("git")
+            .args([
+                "worktree",
+                "add",
+                "-b",
+                branch,
+                &wt_path.to_string_lossy(),
+                "main",
+            ])
+            .current_dir(&main_path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "failed to add worktree {branch}");
+        configure_repo_identity(wt_path);
+    }
+
+    // Add an unmerged commit inside wt-unmerged
+    let unmerged_str = unmerged_wt_path.to_string_lossy().into_owned();
+    fs::write(unmerged_wt_path.join("unmerged.txt"), "wip\n").unwrap();
+    stage_all_sync(unmerged_str.clone()).unwrap();
+    create_commit_sync(unmerged_str.clone(), "feat: unmerged work".into(), false).unwrap();
+
+    // Add an unmerged commit + dirty untracked file inside wt-dirty
+    let dirty_str = dirty_wt_path.to_string_lossy().into_owned();
+    fs::write(dirty_wt_path.join("dirty_committed.txt"), "c\n").unwrap();
+    stage_all_sync(dirty_str.clone()).unwrap();
+    create_commit_sync(dirty_str.clone(), "feat: dirty base".into(), false).unwrap();
+    fs::write(dirty_wt_path.join("dirty_untracked.txt"), "dirty\n").unwrap();
+
+    // Remove wt-prunable directory from disk directly to make it prunable
+    fs::remove_dir_all(&prunable_wt_path).unwrap();
+
+    // Inspect worktrees from main repo
+    let entries = list_worktrees_sync(main_str.clone()).expect("list worktrees from main");
+    assert_eq!(entries.len(), 6);
+
+    let main_entry = entries.iter().find(|e| e.name == "main-repo").unwrap();
+    assert!(main_entry.is_main);
+    assert!(main_entry.is_current);
+    assert!(!main_entry.can_delete);
+    assert_eq!(main_entry.branch.as_deref(), Some("main"));
+
+    let merged_entry = entries.iter().find(|e| e.name == "wt-merged").unwrap();
+    assert!(!merged_entry.is_main);
+    assert!(!merged_entry.is_current);
+    assert!(!merged_entry.is_dirty);
+    assert!(merged_entry.is_merged);
+    assert!(!merged_entry.is_prunable);
+    assert!(merged_entry.can_delete);
+
+    let unmerged_entry = entries.iter().find(|e| e.name == "wt-unmerged").unwrap();
+    assert!(!unmerged_entry.is_dirty);
+    assert!(!unmerged_entry.is_merged);
+    assert!(unmerged_entry.can_delete);
+
+    let dirty_entry = entries.iter().find(|e| e.name == "wt-dirty").unwrap();
+    assert!(dirty_entry.is_dirty);
+    assert!(dirty_entry.can_delete);
+
+    let prunable_entry = entries.iter().find(|e| e.name == "wt-prunable").unwrap();
+    assert!(prunable_entry.is_prunable);
+    assert!(prunable_entry.can_delete);
+
+    // Inspect from wt-current: main is is_main=true/is_current=false, wt-current is is_main=false/is_current=true
+    let current_str = current_wt_path.to_string_lossy().into_owned();
+    let entries_from_linked = list_worktrees_sync(current_str.clone()).expect("list from linked");
+    let main_from_linked = entries_from_linked
+        .iter()
+        .find(|e| e.name == "main-repo")
+        .unwrap();
+    assert!(main_from_linked.is_main);
+    assert!(!main_from_linked.is_current);
+    assert!(!main_from_linked.can_delete);
+
+    let cur_from_linked = entries_from_linked
+        .iter()
+        .find(|e| e.name == "wt-current")
+        .unwrap();
+    assert!(!cur_from_linked.is_main);
+    assert!(cur_from_linked.is_current);
+    assert!(!cur_from_linked.can_delete);
+
+    // Safety guard: remove_worktree refuses main & current even with force=true
+    assert!(matches!(
+        remove_worktree_sync(current_str.clone(), main_entry.path.clone(), true, true),
+        Err(AppError::GitError(_))
+    ));
+    assert!(matches!(
+        remove_worktree_sync(
+            current_str.clone(),
+            cur_from_linked.path.clone(),
+            true,
+            true
+        ),
+        Err(AppError::GitError(_))
+    ));
+    assert!(main_path.exists());
+    assert!(current_wt_path.exists());
+
+    // Safety guard: dirty worktree rejected when force=false
+    assert!(matches!(
+        remove_worktree_sync(main_str.clone(), dirty_entry.path.clone(), false, false),
+        Err(AppError::GitError(_))
+    ));
+    assert!(dirty_wt_path.exists());
+
+    // Unmerged clean worktree with force=false, delete_branch=true removes dir but skips unmerged branch
+    let unmerged_res =
+        remove_worktree_sync(main_str.clone(), unmerged_entry.path.clone(), false, true)
+            .expect("remove unmerged wt");
+    assert_eq!(
+        unmerged_res.removed_paths,
+        vec![unmerged_entry.path.clone()]
+    );
+    assert!(unmerged_res.deleted_branches.is_empty());
+    assert_eq!(
+        unmerged_res.skipped,
+        vec!["branch:feat/wt-unmerged".to_string()]
+    );
+    assert!(!unmerged_wt_path.exists());
+
+    // Batch cleanup with prune_only=true removes only prunable metadata
+    let prune_res = cleanup_worktrees_sync(CleanupWorktreesRequest {
+        repo_path: main_str.clone(),
+        worktree_paths: vec![],
+        prune_only: true,
+        force: false,
+        delete_branches: false,
+    })
+    .expect("prune only");
+    assert_eq!(prune_res.pruned_count, 1);
+    assert!(prune_res.removed_paths.is_empty());
+
+    // Batch cleanup from wt-current attempting to delete main, current, dirty, merged, and nonexistent
+    let batch_res = cleanup_worktrees_sync(CleanupWorktreesRequest {
+        repo_path: current_str.clone(),
+        worktree_paths: vec![
+            main_entry.path.clone(),
+            cur_from_linked.path.clone(),
+            dirty_entry.path.clone(),
+            merged_entry.path.clone(),
+            ws.path.join("missing-wt").to_string_lossy().into_owned(),
+        ],
+        prune_only: false,
+        force: false,
+        delete_branches: true,
+    })
+    .expect("batch cleanup");
+
+    assert_eq!(batch_res.removed_paths, vec![merged_entry.path.clone()]);
+    assert_eq!(
+        batch_res.deleted_branches,
+        vec!["feat/wt-merged".to_string()]
+    );
+    assert!(batch_res.skipped.contains(&main_entry.path));
+    assert!(batch_res.skipped.contains(&cur_from_linked.path));
+    assert!(batch_res.skipped.contains(&dirty_entry.path));
+    assert!(main_path.exists());
+    assert!(current_wt_path.exists());
+    assert!(dirty_wt_path.exists());
+    assert!(!merged_wt_path.exists());
+
+    // Finally force-remove the dirty worktree and its unmerged branch
+    let force_res = remove_worktree_sync(main_str, dirty_entry.path.clone(), true, true)
+        .expect("force remove dirty");
+    assert_eq!(force_res.removed_paths, vec![dirty_entry.path.clone()]);
+    assert_eq!(
+        force_res.deleted_branches,
+        vec!["feat/wt-dirty".to_string()]
+    );
+    assert!(!dirty_wt_path.exists());
+}

@@ -495,3 +495,99 @@ fn get_graph_snapshot_scales_past_1000_commits() {
     assert_eq!(snapshot.commits[0].additions, 1);
     assert_eq!(snapshot.commits[0].deletions, 1);
 }
+
+#[test]
+fn open_repository_and_snapshot_detect_untracked_file_as_dirty() {
+    let guard = TempRepoGuard::new("dirty-untracked");
+    let repo = init_test_repo(&guard);
+    let ts = 1_730_000_000_i64;
+
+    write_and_stage_bytes(&repo, "README.md", b"# Clean\n");
+    commit_index(&repo, "chore: init", &[], ts);
+
+    let clean_summary = open_repository_sync(guard.path_str()).expect("clean summary");
+    assert!(!clean_summary.is_dirty);
+
+    // Untracked file must flip is_dirty to true in both open_repository and get_graph_snapshot.
+    fs::write(guard.path.join("untracked_note.txt"), b"draft\n").expect("write untracked");
+
+    let dirty_summary = open_repository_sync(guard.path_str()).expect("dirty summary");
+    assert!(dirty_summary.is_dirty);
+
+    let dirty_snap = get_graph_snapshot_sync(guard.path_str(), 20).expect("dirty snapshot");
+    assert!(dirty_snap.repo.is_dirty);
+}
+
+#[test]
+fn commit_graph_git_log_walker_matches_revwalk_on_multi_branch_dag() {
+    let guard = TempRepoGuard::new("commit-graph-parity");
+    let repo = init_test_repo(&guard);
+    let mut ts = 1_730_000_000_i64;
+
+    write_and_stage_bytes(&repo, "README.md", b"# Base\n");
+    let c0_oid = commit_index(&repo, "chore: base", &[], ts);
+    let c0 = repo.find_commit(c0_oid).unwrap();
+    repo.branch("main", &c0, true).unwrap();
+    repo.branch("feat/side", &c0, true).unwrap();
+
+    repo.set_head("refs/heads/feat/side").unwrap();
+    ts += 60;
+    write_and_stage_bytes(&repo, "side.rs", b"pub fn side() {}\n");
+    let side_oid = commit_index(&repo, "feat: side\n\nDetailed body line", &[&c0], ts);
+    let side = repo.find_commit(side_oid).unwrap();
+
+    repo.set_head("refs/heads/main").unwrap();
+    ts += 60;
+    write_and_stage_bytes(&repo, "main.rs", b"fn main() {}\n");
+    let main_oid = commit_index(&repo, "feat: main", &[&c0], ts);
+    let main_c = repo.find_commit(main_oid).unwrap();
+
+    ts += 60;
+    write_and_stage_bytes(&repo, "side.rs", b"pub fn side() {}\n");
+    commit_index(&repo, "merge: side into main", &[&main_c, &side], ts);
+
+    let status = std::process::Command::new("git")
+        .args(["commit-graph", "write", "--reachable"])
+        .current_dir(&guard.path)
+        .status()
+        .expect("write commit-graph");
+    assert!(status.success());
+    assert!(crate::features::repo_graph::dag::has_commit_graph(&repo));
+
+    let mut mut_repo = Repository::open(&guard.path).unwrap();
+    let collected =
+        crate::features::repo_graph::refs::collect_refs(&mut mut_repo, &guard.path).unwrap();
+
+    let (fast_commits, fast_more, ..) =
+        crate::features::repo_graph::dag::walk_dag_commits_via_git_log(
+            &mut_repo,
+            &collected.walk_roots,
+            10,
+        )
+        .expect("git log walk")
+        .expect("commit-graph git log output");
+    let (rev_commits, rev_more) = crate::features::repo_graph::dag::walk_dag_commits_revwalk(
+        &mut_repo,
+        &collected.walk_roots,
+        10,
+    )
+    .expect("revwalk");
+
+    assert_eq!(fast_more, rev_more);
+    assert_eq!(fast_commits.len(), rev_commits.len());
+    for (a, b) in fast_commits.iter().zip(rev_commits.iter()) {
+        assert_eq!(a.oid, b.oid);
+        assert_eq!(a.parent_oids, b.parent_oids);
+        assert_eq!(a.message_subject, b.message_subject);
+        assert_eq!(a.message_body, b.message_body);
+        assert_eq!(a.committed_at, b.committed_at);
+        assert_eq!(a.additions, b.additions);
+        assert_eq!(a.deletions, b.deletions);
+        assert_eq!(a.changed_files_count, b.changed_files_count);
+    }
+
+    // Verify full snapshot with limit < total triggers has_more=true via commit-graph path.
+    let paged = get_graph_snapshot_sync(guard.path_str(), 2).expect("paged snapshot");
+    assert_eq!(paged.commits.len(), 2);
+    assert!(paged.has_more);
+}

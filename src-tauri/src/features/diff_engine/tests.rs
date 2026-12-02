@@ -885,3 +885,62 @@ fn working_tree_diff_includes_mixed_staged_unstaged_and_untracked_without_hidden
     assert_eq!(deep_untracked.rows[0].right_line_no, Some(1));
     assert_eq!(deep_untracked.rows[1].right_line_no, Some(2));
 }
+
+#[test]
+fn filters_handle_literal_bracket_paths_module_prefix_and_working_tree() {
+    let mut temp = TempRepo::new("filter-pathspec");
+    temp.write_file("app/jobs/[id]/page.tsx", b"export const v = 1;\n");
+    temp.write_file("app/jobs_extra/other.tsx", b"export const x = 1;\n");
+    temp.write_file("app/jobs/list.tsx", b"export const l = 1;\n");
+    temp.write_file("app/jobs/nested/sub.tsx", b"export const s = 1;\n");
+    temp.stage_all();
+    temp.commit("base");
+
+    temp.write_file("app/jobs/[id]/page.tsx", b"export const v = 2;\n");
+    temp.write_file("app/jobs_extra/other.tsx", b"export const x = 2;\n");
+    temp.write_file("app/jobs/list.tsx", b"export const l = 2;\n");
+    temp.write_file("app/jobs/nested/sub.tsx", b"export const s = 2;\n");
+    temp.stage_all();
+    let commit_oid = temp.commit("update bracket and module files");
+
+    // 1. file_filter with bracket characters `[id]` must match literally without glob misinterpretation.
+    let single_file = get_module_diff_sync(DiffRequest {
+        repo_path: temp.path_str(),
+        target: DiffTarget::Commit {
+            oid: commit_oid.clone(),
+        },
+        module_filter: None,
+        file_filter: Some("app/jobs/[id]/page.tsx".to_string()),
+        ignore_whitespace: false,
+    })
+    .expect("bracket file filter");
+    assert_eq!(single_file.files.len(), 1);
+    assert_eq!(single_file.files[0].path, "app/jobs/[id]/page.tsx");
+    assert_eq!(single_file.files[0].additions, 1);
+
+    // 2. module_filter must include direct module files only (not sibling prefix `app/jobs_extra` or deeper `app/jobs/nested`).
+    let module_only = get_module_diff_sync(DiffRequest {
+        repo_path: temp.path_str(),
+        target: DiffTarget::Commit { oid: commit_oid },
+        module_filter: Some("app/jobs".to_string()),
+        file_filter: None,
+        ignore_whitespace: false,
+    })
+    .expect("module filter");
+    assert_eq!(module_only.files.len(), 1);
+    assert_eq!(module_only.files[0].path, "app/jobs/list.tsx");
+
+    // 3. WorkingTree with untracked file + file_filter
+    temp.write_file("app/jobs/[id]/draft.tsx", b"export const d = 1;\n");
+    let wt_single = get_module_diff_sync(DiffRequest {
+        repo_path: temp.path_str(),
+        target: DiffTarget::WorkingTree,
+        module_filter: None,
+        file_filter: Some("app/jobs/[id]/draft.tsx".to_string()),
+        ignore_whitespace: false,
+    })
+    .expect("working tree untracked file filter");
+    assert_eq!(wt_single.files.len(), 1);
+    assert_eq!(wt_single.files[0].status, FileChangeStatus::Added);
+    assert_eq!(wt_single.files[0].path, "app/jobs/[id]/draft.tsx");
+}

@@ -1,8 +1,7 @@
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use tauri::{Emitter, Manager};
@@ -24,33 +23,56 @@ pub(crate) fn global_coordinator() -> &'static DownloadCoordinator {
     GLOBAL_COORDINATOR.get_or_init(DownloadCoordinator::new)
 }
 
-pub(crate) struct DownloadCoordinator {
-    download_mutex: Mutex<()>,
-    in_progress: AtomicBool,
-    latest_status: Mutex<Option<VoiceModelStatus>>,
+#[derive(Default)]
+struct CoordinatorState {
+    active_target: Option<PathBuf>,
+    generation: u64,
+    latest_status: Option<VoiceModelStatus>,
+    last_result: Option<(u64, Result<VoiceModelStatus, AppError>)>,
 }
 
-struct InProgressReset<'a>(&'a DownloadCoordinator);
+pub(crate) struct DownloadCoordinator {
+    state: Mutex<CoordinatorState>,
+    condvar: Condvar,
+}
 
-impl Drop for InProgressReset<'_> {
+struct ActiveDownloadGuard<'a> {
+    coordinator: &'a DownloadCoordinator,
+    generation: u64,
+    finished: bool,
+}
+
+impl Drop for ActiveDownloadGuard<'_> {
     fn drop(&mut self) {
-        self.0.in_progress.store(false, Ordering::Release);
+        if !self.finished {
+            if let Ok(mut guard) = self.coordinator.state.lock() {
+                if guard.generation == self.generation {
+                    guard.active_target = None;
+                    guard.last_result = Some((
+                        self.generation,
+                        Err(AppError::IoError(
+                            "音声認識モデルのダウンロード処理が中断されました".into(),
+                        )),
+                    ));
+                    self.coordinator.condvar.notify_all();
+                }
+            }
+        }
     }
 }
 
 impl DownloadCoordinator {
     pub(crate) fn new() -> Self {
         Self {
-            download_mutex: Mutex::new(()),
-            in_progress: AtomicBool::new(false),
-            latest_status: Mutex::new(None),
+            state: Mutex::new(CoordinatorState::default()),
+            condvar: Condvar::new(),
         }
     }
 
     pub(crate) fn inspect_status(&self, model_path: &Path) -> VoiceModelStatus {
-        if self.in_progress.load(Ordering::Acquire) {
-            if let Ok(guard) = self.latest_status.lock() {
-                if let Some(status) = guard.as_ref() {
+        if let Ok(guard) = self.state.lock() {
+            if guard.active_target.as_deref() == Some(model_path) {
+                if let Some(status) = guard.latest_status.as_ref() {
                     if status.state == VoiceModelState::Downloading {
                         return status.clone();
                     }
@@ -66,6 +88,7 @@ impl DownloadCoordinator {
         fields(
             model_id = VOICE_MODEL_ID,
             already_present = tracing::field::Empty,
+            joined_inflight = tracing::field::Empty,
             total_bytes = tracing::field::Empty
         )
     )]
@@ -78,41 +101,79 @@ impl DownloadCoordinator {
     where
         F: FnMut(&VoiceModelStatus) + Send,
     {
-        let _guard = self
-            .download_mutex
-            .lock()
-            .map_err(|_| AppError::IoError("Voice model download lock was poisoned".into()))?;
+        let my_generation = {
+            let mut guard = self.state.lock().map_err(|_| {
+                AppError::IoError("音声認識モデル取得の同期ロックが破損しました".into())
+            })?;
 
-        if is_model_ready(model_path) {
-            let ready = inspect_disk_status(model_path);
-            tracing::Span::current().record("already_present", true);
-            tracing::Span::current().record("total_bytes", ready.total_bytes);
-            self.record_status(&ready);
-            emit_progress(&ready);
-            return Ok(ready);
-        }
+            while let Some(active_path) = guard.active_target.as_ref() {
+                let same_target = active_path == model_path;
+                let inflight_gen = guard.generation;
+                guard = self.condvar.wait(guard).map_err(|_| {
+                    AppError::IoError("音声認識モデル取得の待機中にロックが破損しました".into())
+                })?;
+
+                if same_target {
+                    if let Some((res_gen, res)) = guard.last_result.as_ref() {
+                        if *res_gen == inflight_gen {
+                            let cloned = res.clone();
+                            drop(guard);
+                            tracing::Span::current().record("joined_inflight", true);
+                            match &cloned {
+                                Ok(status) => {
+                                    tracing::Span::current().record("already_present", false);
+                                    tracing::Span::current()
+                                        .record("total_bytes", status.total_bytes);
+                                    emit_progress(status);
+                                }
+                                Err(err) => {
+                                    emit_progress(&make_error_status(model_path, err));
+                                }
+                            }
+                            return cloned;
+                        }
+                    }
+                }
+            }
+
+            if is_model_ready(model_path) {
+                let ready = inspect_disk_status(model_path);
+                guard.latest_status = Some(ready.clone());
+                drop(guard);
+                tracing::Span::current().record("joined_inflight", false);
+                tracing::Span::current().record("already_present", true);
+                tracing::Span::current().record("total_bytes", ready.total_bytes);
+                emit_progress(&ready);
+                return Ok(ready);
+            }
+
+            guard.generation = guard.generation.wrapping_add(1);
+            let gen = guard.generation;
+            guard.active_target = Some(model_path.to_path_buf());
+            guard.last_result = None;
+            gen
+        };
+
+        tracing::Span::current().record("joined_inflight", false);
         tracing::Span::current().record("already_present", false);
 
-        if let Some(parent) = model_path.parent() {
-            fs::create_dir_all(parent).map_err(|err| {
-                AppError::IoError(format!(
-                    "Failed to create voice model directory {}: {err}",
-                    parent.display()
-                ))
-            })?;
-        }
+        let mut active_guard = ActiveDownloadGuard {
+            coordinator: self,
+            generation: my_generation,
+            finished: false,
+        };
 
-        self.in_progress.store(true, Ordering::Release);
-        let _reset = InProgressReset(self);
-
-        let result = std::thread::scope(|scope| {
-            let handle = scope.spawn(|| {
-                self.download_to_part_and_rename(model_path, download_url, &mut emit_progress)
-            });
-            handle
-                .join()
-                .map_err(|_| AppError::IoError("Voice model download thread panicked".into()))?
-        });
+        let result = (|| {
+            if let Some(parent) = model_path.parent() {
+                fs::create_dir_all(parent).map_err(|err| {
+                    AppError::IoError(format!(
+                        "音声認識モデル保存ディレクトリの作成に失敗しました {}: {err}",
+                        parent.display()
+                    ))
+                })?;
+            }
+            self.download_to_part_and_rename(model_path, download_url, &mut emit_progress)
+        })();
 
         match &result {
             Ok(status) => {
@@ -120,19 +181,18 @@ impl DownloadCoordinator {
                 self.record_status(status);
             }
             Err(err) => {
-                let err_status = VoiceModelStatus {
-                    model_id: VOICE_MODEL_ID.to_string(),
-                    state: VoiceModelState::Error,
-                    model_path: Some(model_path.to_string_lossy().into_owned()),
-                    downloaded_bytes: 0,
-                    total_bytes: 0,
-                    progress_pct: 0,
-                    message: Some(err.to_string()),
-                };
+                let err_status = make_error_status(model_path, err);
                 self.record_status(&err_status);
                 emit_progress(&err_status);
             }
         }
+
+        if let Ok(mut guard) = self.state.lock() {
+            guard.active_target = None;
+            guard.last_result = Some((my_generation, result.clone()));
+            self.condvar.notify_all();
+        }
+        active_guard.finished = true;
 
         result
     }
@@ -151,13 +211,17 @@ impl DownloadCoordinator {
             .connect_timeout(Duration::from_secs(30))
             .timeout(None)
             .build()
-            .map_err(|err| AppError::IoError(format!("Failed to initialize HTTP client: {err}")))?;
+            .map_err(|err| {
+                AppError::IoError(format!("HTTP クライアントの初期化に失敗しました: {err}"))
+            })?;
 
         let mut response = client
             .get(download_url)
             .send()
             .and_then(|res| res.error_for_status())
-            .map_err(|err| AppError::IoError(format!("Failed to download Whisper model: {err}")))?;
+            .map_err(|err| {
+                AppError::IoError(format!("音声認識モデルのダウンロードに失敗しました: {err}"))
+            })?;
 
         let total_bytes_u64 = response.content_length().unwrap_or(0);
         let initial_status = make_downloading_status(model_path, 0, total_bytes_u64);
@@ -166,7 +230,7 @@ impl DownloadCoordinator {
 
         let file = File::create(&part_path).map_err(|err| {
             AppError::IoError(format!(
-                "Failed to create partial model file {}: {err}",
+                "音声認識モデル一時ファイルの作成に失敗しました {}: {err}",
                 part_path.display()
             ))
         })?;
@@ -179,13 +243,17 @@ impl DownloadCoordinator {
         let write_result: Result<(), AppError> = (|| {
             loop {
                 let read = response.read(&mut buf).map_err(|err| {
-                    AppError::IoError(format!("Error reading Whisper model stream: {err}"))
+                    AppError::IoError(format!(
+                        "音声認識モデルストリームの受信中にエラーが発生しました: {err}"
+                    ))
                 })?;
                 if read == 0 {
                     break;
                 }
                 writer.write_all(&buf[..read]).map_err(|err| {
-                    AppError::IoError(format!("Error writing Whisper model file: {err}"))
+                    AppError::IoError(format!(
+                        "音声認識モデルファイルへの書き込みに失敗しました: {err}"
+                    ))
                 })?;
                 downloaded_u64 = downloaded_u64.saturating_add(read as u64);
 
@@ -200,7 +268,9 @@ impl DownloadCoordinator {
             }
 
             writer.flush().map_err(|err| {
-                AppError::IoError(format!("Failed to flush Whisper model file: {err}"))
+                AppError::IoError(format!(
+                    "音声認識モデルファイルの保存確定に失敗しました: {err}"
+                ))
             })?;
             Ok(())
         })();
@@ -215,7 +285,7 @@ impl DownloadCoordinator {
         if downloaded_u64 == 0 {
             let _ = fs::remove_file(&part_path);
             return Err(AppError::IoError(
-                "Downloaded Whisper model stream was empty".into(),
+                "ダウンロードした音声認識モデルが空でした".into(),
             ));
         }
 
@@ -225,7 +295,7 @@ impl DownloadCoordinator {
         fs::rename(&part_path, model_path).map_err(|err| {
             let _ = fs::remove_file(&part_path);
             AppError::IoError(format!(
-                "Failed to finalize Whisper model {}: {err}",
+                "音声認識モデルの配置に失敗しました {}: {err}",
                 model_path.display()
             ))
         })?;
@@ -237,8 +307,8 @@ impl DownloadCoordinator {
     }
 
     fn record_status(&self, status: &VoiceModelStatus) {
-        if let Ok(mut guard) = self.latest_status.lock() {
-            *guard = Some(status.clone());
+        if let Ok(mut guard) = self.state.lock() {
+            guard.latest_status = Some(status.clone());
         }
     }
 }
@@ -247,7 +317,7 @@ pub(crate) fn resolve_voice_model_path(app: &tauri::AppHandle) -> Result<PathBuf
     let app_data_dir = app
         .path()
         .app_data_dir()
-        .map_err(|err| AppError::IoError(format!("Failed to resolve app_data_dir: {err}")))?;
+        .map_err(|err| AppError::IoError(format!("アプリデータ領域の取得に失敗しました: {err}")))?;
     Ok(app_data_dir
         .join("models")
         .join("whisper")
@@ -265,7 +335,7 @@ pub(crate) fn ensure_voice_model_ready(app: &tauri::AppHandle) -> Result<PathBuf
         Ok(model_path)
     } else {
         Err(AppError::IoError(format!(
-            "Whisper model missing after download attempt: {}",
+            "ダウンロード後も音声認識モデルが見つかりません: {}",
             model_path.display()
         )))
     }
@@ -292,7 +362,7 @@ pub(crate) fn is_model_ready(model_path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn inspect_disk_status(model_path: &Path) -> VoiceModelStatus {
+pub(crate) fn inspect_disk_status(model_path: &Path) -> VoiceModelStatus {
     match fs::metadata(model_path) {
         Ok(meta) if meta.is_file() && meta.len() > 0 => {
             let size = saturate_u32(meta.len());
@@ -303,7 +373,7 @@ fn inspect_disk_status(model_path: &Path) -> VoiceModelStatus {
                 downloaded_bytes: size,
                 total_bytes: size,
                 progress_pct: 100,
-                message: Some("ローカル Whisper モデルは利用可能です".to_string()),
+                message: Some("音声認識モデルは利用可能です".to_string()),
             }
         }
         _ => VoiceModelStatus {
@@ -313,12 +383,16 @@ fn inspect_disk_status(model_path: &Path) -> VoiceModelStatus {
             downloaded_bytes: 0,
             total_bytes: 0,
             progress_pct: 0,
-            message: Some("初回利用時に Whisper モデルをダウンロードします".to_string()),
+            message: Some("初回利用時に音声認識モデルを準備します".to_string()),
         },
     }
 }
 
-fn make_downloading_status(model_path: &Path, downloaded: u64, total: u64) -> VoiceModelStatus {
+pub(crate) fn make_downloading_status(
+    model_path: &Path,
+    downloaded: u64,
+    total: u64,
+) -> VoiceModelStatus {
     let progress_pct = downloaded
         .saturating_mul(100)
         .checked_div(total)
@@ -332,10 +406,22 @@ fn make_downloading_status(model_path: &Path, downloaded: u64, total: u64) -> Vo
         total_bytes: saturate_u32(total),
         progress_pct,
         message: Some(if total > 0 {
-            format!("Whisper モデルをダウンロード中 ({progress_pct}%)")
+            format!("音声認識モデルを準備中 ({progress_pct}%)")
         } else {
-            "Whisper モデルをダウンロード中...".to_string()
+            "音声認識モデルを準備中...".to_string()
         }),
+    }
+}
+
+fn make_error_status(model_path: &Path, err: &AppError) -> VoiceModelStatus {
+    VoiceModelStatus {
+        model_id: VOICE_MODEL_ID.to_string(),
+        state: VoiceModelState::Error,
+        model_path: Some(model_path.to_string_lossy().into_owned()),
+        downloaded_bytes: 0,
+        total_bytes: 0,
+        progress_pct: 0,
+        message: Some(err.to_string()),
     }
 }
 

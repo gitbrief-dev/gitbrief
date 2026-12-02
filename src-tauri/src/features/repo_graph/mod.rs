@@ -6,6 +6,7 @@ mod refs;
 mod stash;
 mod stats;
 mod working_tree;
+mod worktree;
 
 #[cfg(test)]
 mod tests;
@@ -14,14 +15,17 @@ mod tests_git_ops;
 
 use std::path::{Path, PathBuf};
 
-use git2::{Repository, StatusOptions};
+use git2::{Repository, StatusOptions, StatusShow};
 
 use crate::contracts::{
     AppError, CleanupWorktreesRequest, CleanupWorktreesResult, CloneRequest, CommitDetail,
     CommitNode, GitSyncResult, GraphSnapshot, RangeDetail, RepoSummary, WorkingTreeStatus,
     WorktreeStatusEntry,
 };
-use crate::features::repo_graph::dag::{assign_lanes, build_commit_node, walk_dag_commits};
+use crate::features::repo_graph::dag::{
+    assign_lanes, build_commit_node, has_commit_graph, walk_dag_commits,
+};
+use crate::features::repo_graph::git_cmd::{run_git, DEFAULT_GIT_LOCAL_TIMEOUT};
 use crate::features::repo_graph::refs::{bind_ref_lanes, collect_refs, collect_refs_for_oid};
 use crate::features::repo_graph::stats::{
     compute_tree_diff_summary, resolve_commit, resolve_range, CommitDeltaStats,
@@ -73,10 +77,32 @@ pub async fn get_graph_snapshot(repo_path: String, limit: u32) -> Result<GraphSn
 )]
 pub fn get_graph_snapshot_sync(repo_path: String, limit: u32) -> Result<GraphSnapshot, AppError> {
     let (mut repo, root) = discover_repository(&repo_path)?;
-    let summary = build_repo_summary(&repo, &root)?;
+    let parallel_summary = is_large_index(&repo) || has_commit_graph(&repo);
 
-    let mut collected_refs = collect_refs(&mut repo, &root)?;
-    let (mut commits, has_more) = walk_dag_commits(&repo, &collected_refs.walk_roots, limit)?;
+    let (summary, mut collected_refs, (mut commits, has_more)) = if parallel_summary {
+        std::thread::scope(|scope| {
+            let root_ref = &root;
+            let summary_handle = scope.spawn(move || -> Result<RepoSummary, AppError> {
+                let summary_repo = Repository::open(root_ref).map_err(|err| {
+                    AppError::RepoNotFound(format!("{}: {err}", root_ref.display()))
+                })?;
+                build_repo_summary(&summary_repo, root_ref)
+            });
+
+            let collected_refs = collect_refs(&mut repo, &root)?;
+            let walked = walk_dag_commits(&repo, &collected_refs.walk_roots, limit)?;
+            let summary = summary_handle
+                .join()
+                .map_err(|_| AppError::GitError("summary worker panicked".into()))??;
+            Ok::<_, AppError>((summary, collected_refs, walked))
+        })?
+    } else {
+        let summary = build_repo_summary(&repo, &root)?;
+        let collected_refs = collect_refs(&mut repo, &root)?;
+        let walked = walk_dag_commits(&repo, &collected_refs.walk_roots, limit)?;
+        (summary, collected_refs, walked)
+    };
+
     let oid_to_lane = assign_lanes(&mut commits);
     let mut refs_by_oid = bind_ref_lanes(&repo, &mut collected_refs.items, &oid_to_lane);
 
@@ -268,14 +294,47 @@ pub(crate) fn resolve_head_branch(repo: &Repository) -> Option<String> {
     }
 }
 
+const LARGE_INDEX_THRESHOLD: usize = 2_000;
+
+fn is_large_index(repo: &Repository) -> bool {
+    repo.index()
+        .map(|idx| idx.len() >= LARGE_INDEX_THRESHOLD)
+        .unwrap_or(false)
+}
+
 fn check_is_dirty(repo: &Repository) -> Result<bool, AppError> {
     if repo.is_bare() {
         return Ok(false);
     }
+
+    if is_large_index(repo) {
+        if let Some(workdir) = repo.workdir() {
+            if let Ok(out) = run_git(
+                Some(workdir),
+                &[
+                    "status",
+                    "--porcelain",
+                    "--untracked-files=normal",
+                    "--no-renames",
+                ],
+                DEFAULT_GIT_LOCAL_TIMEOUT,
+                "dirty-check",
+            ) {
+                return Ok(!out.stdout.trim().is_empty());
+            }
+        }
+    }
+
     let mut opts = StatusOptions::new();
-    opts.include_untracked(true)
+    opts.show(StatusShow::IndexAndWorkdir)
+        .include_untracked(true)
         .recurse_untracked_dirs(false)
-        .exclude_submodules(true);
+        .exclude_submodules(true)
+        .renames_head_to_index(false)
+        .renames_index_to_workdir(false)
+        .renames_from_rewrites(false)
+        .include_ignored(false)
+        .include_unmodified(false);
     let statuses = repo
         .statuses(Some(&mut opts))
         .map_err(|err| AppError::GitError(err.to_string()))?;
@@ -779,10 +838,13 @@ pub(crate) fn stash_drop_sync(
 #[specta::specta]
 #[tracing::instrument(skip_all, fields(action = "list_worktrees", count = tracing::field::Empty))]
 pub async fn list_worktrees(repo_path: String) -> Result<Vec<WorktreeStatusEntry>, AppError> {
-    let _ = repo_path;
-    Err(AppError::NotImplemented(
-        "list_worktrees is not implemented yet".to_string(),
-    ))
+    let entries = crate::run_blocking(move || list_worktrees_sync(repo_path)).await?;
+    tracing::Span::current().record("count", entries.len());
+    Ok(entries)
+}
+
+pub(crate) fn list_worktrees_sync(repo_path: String) -> Result<Vec<WorktreeStatusEntry>, AppError> {
+    worktree::list_worktrees_impl(&repo_path)
 }
 
 #[tauri::command]
@@ -792,7 +854,8 @@ pub async fn list_worktrees(repo_path: String) -> Result<Vec<WorktreeStatusEntry
     fields(
         action = "remove_worktree",
         force = force,
-        delete_branch = delete_branch
+        delete_branch = delete_branch,
+        success = tracing::field::Empty
     )
 )]
 pub async fn remove_worktree(
@@ -801,10 +864,21 @@ pub async fn remove_worktree(
     force: bool,
     delete_branch: bool,
 ) -> Result<CleanupWorktreesResult, AppError> {
-    let _ = (repo_path, worktree_path, force, delete_branch);
-    Err(AppError::NotImplemented(
-        "remove_worktree is not implemented yet".to_string(),
-    ))
+    crate::run_blocking(move || {
+        remove_worktree_sync(repo_path, worktree_path, force, delete_branch)
+    })
+    .await
+}
+
+pub(crate) fn remove_worktree_sync(
+    repo_path: String,
+    worktree_path: String,
+    force: bool,
+    delete_branch: bool,
+) -> Result<CleanupWorktreesResult, AppError> {
+    let res = worktree::remove_worktree_impl(&repo_path, &worktree_path, force, delete_branch);
+    tracing::Span::current().record("success", res.is_ok());
+    res
 }
 
 #[tauri::command]
@@ -816,14 +890,20 @@ pub async fn remove_worktree(
         targets_count = request.worktree_paths.len(),
         prune_only = request.prune_only,
         force = request.force,
-        delete_branches = request.delete_branches
+        delete_branches = request.delete_branches,
+        success = tracing::field::Empty
     )
 )]
 pub async fn cleanup_worktrees(
     request: CleanupWorktreesRequest,
 ) -> Result<CleanupWorktreesResult, AppError> {
-    let _ = request;
-    Err(AppError::NotImplemented(
-        "cleanup_worktrees is not implemented yet".to_string(),
-    ))
+    crate::run_blocking(move || cleanup_worktrees_sync(request)).await
+}
+
+pub(crate) fn cleanup_worktrees_sync(
+    request: CleanupWorktreesRequest,
+) -> Result<CleanupWorktreesResult, AppError> {
+    let res = worktree::cleanup_worktrees_impl(request);
+    tracing::Span::current().record("success", res.is_ok());
+    res
 }

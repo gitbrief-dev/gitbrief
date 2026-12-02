@@ -1,9 +1,20 @@
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use git2::{Commit, Oid, Repository, Sort};
 
 use crate::contracts::{AppError, CommitNode, RefItem};
 use crate::features::repo_graph::stats::{compute_commit_stats_fast, CommitDeltaStats};
+
+const GUARANTEED_STATS_COMMITS: usize = 32;
+const STATS_TIME_BUDGET: Duration = Duration::from_millis(50);
+
+pub(crate) fn has_commit_graph(repo: &Repository) -> bool {
+    let info_dir = repo.path().join("objects").join("info");
+    info_dir.join("commit-graph").is_file() || info_dir.join("commit-graphs").is_dir()
+}
 
 /// Walk commits in topological + timestamp descending order up to `limit`.
 #[tracing::instrument(
@@ -11,8 +22,11 @@ use crate::features::repo_graph::stats::{compute_commit_stats_fast, CommitDeltaS
     fields(
         limit = limit,
         roots_count = walk_roots.len(),
+        via_commit_graph = tracing::field::Empty,
         commits_count = tracing::field::Empty,
         has_more = tracing::field::Empty,
+        stats_computed_commits = tracing::field::Empty,
+        stats_skipped_commits = tracing::field::Empty,
         total_changed_files = tracing::field::Empty,
         tree_cache_size = tracing::field::Empty
     )
@@ -24,13 +38,233 @@ pub(crate) fn walk_dag_commits(
 ) -> Result<(Vec<CommitNode>, bool), AppError> {
     if walk_roots.is_empty() {
         let span = tracing::Span::current();
+        span.record("via_commit_graph", false);
         span.record("commits_count", 0usize);
         span.record("has_more", false);
+        span.record("stats_computed_commits", 0usize);
+        span.record("stats_skipped_commits", 0usize);
         span.record("total_changed_files", 0u64);
         span.record("tree_cache_size", 0usize);
         return Ok((Vec::new(), false));
     }
 
+    if limit > 0 && has_commit_graph(repo) {
+        if let Some((
+            commits,
+            has_more,
+            stats_computed,
+            stats_skipped,
+            total_files,
+            tree_cache_len,
+        )) = walk_dag_commits_via_git_log(repo, walk_roots, limit)?
+        {
+            let span = tracing::Span::current();
+            span.record("via_commit_graph", true);
+            span.record("commits_count", commits.len());
+            span.record("has_more", has_more);
+            span.record("stats_computed_commits", stats_computed);
+            span.record("stats_skipped_commits", stats_skipped);
+            span.record("total_changed_files", total_files);
+            span.record("tree_cache_size", tree_cache_len);
+            return Ok((commits, has_more));
+        }
+    }
+
+    tracing::Span::current().record("via_commit_graph", false);
+    walk_dag_commits_revwalk(repo, walk_roots, limit)
+}
+
+type DagWalkOutput = (Vec<CommitNode>, bool, usize, usize, u64, usize);
+
+pub(crate) fn walk_dag_commits_via_git_log(
+    repo: &Repository,
+    walk_roots: &[Oid],
+    limit: u32,
+) -> Result<Option<DagWalkOutput>, AppError> {
+    let max_items = limit as usize;
+    let max_fetch = max_items.saturating_add(1);
+
+    let mut seen_roots = HashSet::with_capacity(walk_roots.len());
+    let mut stdin_payload = String::with_capacity(walk_roots.len() * 42);
+    for &oid in walk_roots {
+        if seen_roots.insert(oid) {
+            stdin_payload.push_str(&oid.to_string());
+            stdin_payload.push('\n');
+        }
+    }
+    if stdin_payload.is_empty() {
+        return Ok(Some((Vec::new(), false, 0, 0, 0, 0)));
+    }
+
+    let mut cmd = Command::new("git");
+    cmd.arg("--git-dir")
+        .arg(repo.path())
+        .args([
+            "log",
+            "--stdin",
+            "--date-order",
+            "--max-count",
+            &max_fetch.to_string(),
+            "-z",
+            "--format=%H%x1f%P%x1f%at%x1f%an%x1f%ae%x1f%s%x1f%b",
+        ])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let Ok(mut child) = cmd.spawn() else {
+        return Ok(None);
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        if stdin.write_all(stdin_payload.as_bytes()).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+    }
+    let Ok(output) = child.wait_with_output() else {
+        return Ok(None);
+    };
+    if !output.status.success() {
+        return Ok(None);
+    }
+
+    let raw = String::from_utf8_lossy(&output.stdout);
+    let mut records: Vec<&str> = raw.split('\0').filter(|s| !s.is_empty()).collect();
+    let has_more = records.len() > max_items;
+    if has_more {
+        records.truncate(max_items);
+    }
+
+    let mut commits = Vec::with_capacity(records.len());
+    let mut tree_cache = HashMap::with_capacity(GUARANTEED_STATS_COMMITS * 3 + 16);
+    let mut blob_cache = HashMap::with_capacity(128);
+    let mut commit_cache: HashMap<Oid, Commit<'_>> = HashMap::with_capacity(64);
+    let mut stats_computed_commits = 0usize;
+    let mut stats_skipped_commits = 0usize;
+    let mut total_changed_files = 0u64;
+    let mut budget_exhausted = false;
+    let stats_started = Instant::now();
+
+    for record in records {
+        let mut parts = record.splitn(7, '\x1f');
+        let (
+            Some(oid_str),
+            Some(parents_str),
+            Some(at_str),
+            Some(an),
+            Some(ae),
+            Some(subj),
+            Some(body),
+        ) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        )
+        else {
+            return Ok(None);
+        };
+
+        let oid_trimmed = oid_str.trim();
+        let Ok(commit_oid) = Oid::from_str(oid_trimmed) else {
+            return Ok(None);
+        };
+        let parent_oids: Vec<String> = parents_str.split_whitespace().map(str::to_string).collect();
+
+        if !budget_exhausted
+            && stats_computed_commits >= GUARANTEED_STATS_COMMITS
+            && stats_started.elapsed() >= STATS_TIME_BUDGET
+        {
+            budget_exhausted = true;
+            commit_cache.clear();
+            blob_cache.clear();
+        }
+
+        let stats = if !budget_exhausted {
+            let commit = match commit_cache.remove(&commit_oid) {
+                Some(c) => c,
+                None => repo
+                    .find_commit(commit_oid)
+                    .map_err(|err| AppError::GitError(err.to_string()))?,
+            };
+            let parent_commit = if let Some(first_parent) = parent_oids.first() {
+                let p0_oid = Oid::from_str(first_parent)
+                    .map_err(|err| AppError::GitError(err.to_string()))?;
+                let p0 = match commit_cache.entry(p0_oid) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let p0 = repo
+                            .find_commit(p0_oid)
+                            .map_err(|err| AppError::GitError(err.to_string()))?;
+                        entry.insert(p0)
+                    }
+                };
+                Some(&*p0)
+            } else {
+                None
+            };
+
+            let computed = compute_commit_stats_fast(
+                repo,
+                &commit,
+                parent_commit,
+                &mut tree_cache,
+                &mut blob_cache,
+            )?;
+            stats_computed_commits += 1;
+            computed
+        } else {
+            stats_skipped_commits += 1;
+            CommitDeltaStats::default()
+        };
+
+        total_changed_files += u64::from(stats.changed_files_count);
+        let short_oid = oid_trimmed.chars().take(7).collect();
+        let timestamp = at_str.trim().parse::<i64>().unwrap_or(0);
+        let author_name = if an.is_empty() {
+            "Unknown".to_string()
+        } else {
+            an.to_string()
+        };
+
+        commits.push(CommitNode {
+            oid: oid_trimmed.to_string(),
+            short_oid,
+            message_subject: subj.trim_end_matches(['\r', '\n']).to_string(),
+            message_body: body.trim().to_string(),
+            author_name,
+            author_email: ae.to_string(),
+            committed_at: format_unix_utc(timestamp),
+            parent_oids,
+            refs: Vec::new(),
+            lane: 0,
+            additions: stats.additions,
+            deletions: stats.deletions,
+            changed_files_count: stats.changed_files_count,
+        });
+    }
+
+    Ok(Some((
+        commits,
+        has_more,
+        stats_computed_commits,
+        stats_skipped_commits,
+        total_changed_files,
+        tree_cache.len(),
+    )))
+}
+
+pub(crate) fn walk_dag_commits_revwalk(
+    repo: &Repository,
+    walk_roots: &[Oid],
+    limit: u32,
+) -> Result<(Vec<CommitNode>, bool), AppError> {
     let mut walk = repo
         .revwalk()
         .map_err(|err| AppError::GitError(err.to_string()))?;
@@ -52,6 +286,10 @@ pub(crate) fn walk_dag_commits(
     let mut pending_commits: HashMap<Oid, Commit<'_>> = HashMap::with_capacity(32);
     let mut has_more = false;
     let mut total_changed_files = 0u64;
+    let mut stats_computed_commits = 0usize;
+    let mut stats_skipped_commits = 0usize;
+    let mut budget_exhausted = false;
+    let stats_started = Instant::now();
 
     for oid_result in walk {
         let oid = oid_result.map_err(|err| AppError::GitError(err.to_string()))?;
@@ -66,31 +304,49 @@ pub(crate) fn walk_dag_commits(
                 .find_commit(oid)
                 .map_err(|err| AppError::GitError(err.to_string()))?,
         };
-        let parent_commit = if commit.parent_count() > 0 {
-            let p0_oid = commit
-                .parent_id(0)
-                .map_err(|err| AppError::GitError(err.to_string()))?;
-            let p0 = match pending_commits.entry(p0_oid) {
-                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    let p0 = repo
-                        .find_commit(p0_oid)
-                        .map_err(|err| AppError::GitError(err.to_string()))?;
-                    entry.insert(p0)
-                }
+
+        if !budget_exhausted
+            && stats_computed_commits >= GUARANTEED_STATS_COMMITS
+            && stats_started.elapsed() >= STATS_TIME_BUDGET
+        {
+            budget_exhausted = true;
+            pending_commits.clear();
+            blob_cache.clear();
+        }
+
+        let stats = if !budget_exhausted {
+            let parent_commit = if commit.parent_count() > 0 {
+                let p0_oid = commit
+                    .parent_id(0)
+                    .map_err(|err| AppError::GitError(err.to_string()))?;
+                let p0 = match pending_commits.entry(p0_oid) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let p0 = repo
+                            .find_commit(p0_oid)
+                            .map_err(|err| AppError::GitError(err.to_string()))?;
+                        entry.insert(p0)
+                    }
+                };
+                Some(&*p0)
+            } else {
+                None
             };
-            Some(&*p0)
+
+            let computed = compute_commit_stats_fast(
+                repo,
+                &commit,
+                parent_commit,
+                &mut tree_cache,
+                &mut blob_cache,
+            )?;
+            stats_computed_commits += 1;
+            computed
         } else {
-            None
+            stats_skipped_commits += 1;
+            CommitDeltaStats::default()
         };
 
-        let stats = compute_commit_stats_fast(
-            repo,
-            &commit,
-            parent_commit,
-            &mut tree_cache,
-            &mut blob_cache,
-        )?;
         total_changed_files += u64::from(stats.changed_files_count);
         commits.push(build_commit_node(&commit, stats, Vec::new(), 0));
     }
@@ -98,6 +354,8 @@ pub(crate) fn walk_dag_commits(
     let span = tracing::Span::current();
     span.record("commits_count", commits.len());
     span.record("has_more", has_more);
+    span.record("stats_computed_commits", stats_computed_commits);
+    span.record("stats_skipped_commits", stats_skipped_commits);
     span.record("total_changed_files", total_changed_files);
     span.record("tree_cache_size", tree_cache.len());
 
