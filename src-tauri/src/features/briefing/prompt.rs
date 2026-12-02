@@ -5,9 +5,10 @@ use serde::Deserialize;
 
 use crate::contracts::{
     AppError, BriefingGenerationMode, BriefingGranularity, BriefingHighlight, BriefingRequest,
-    CallPathStep, CodeAnchor, CommitWalkthroughBriefing, CommitWalkthroughRequest, DiffRowKind,
-    DiffTarget, FileChangeStatus, FileStepPriority, FileWalkthroughBriefing,
-    FileWalkthroughRequest, FullFileDiff, GhItemKind, HunkWalkthroughGuide, ModuleDiffStream,
+    BriefingScenario, CallPathStep, CodeAnchor, CommitWalkthroughBriefing,
+    CommitWalkthroughRequest, DiffRowKind, DiffTarget, FileChangeStatus, FileStepPriority,
+    FileWalkthroughBriefing, FileWalkthroughRequest, FullFileDiff, GhItemKind,
+    HunkWalkthroughGuide, ModuleDiffStream, OverviewChangeCategory, OverviewHighlightItem,
     PrOverviewBriefing, PrOverviewRequest, RecommendedCommitStep, RecommendedFileStep,
     RefineVoiceDraftRequest, ReviewBriefing, SendFixRequest, SendFixResult, SplitDiffRow,
     VoiceDraftKind, VoiceReviewReply, VoiceReviewRequest,
@@ -71,9 +72,23 @@ struct RawPrOverviewOutput {
     #[serde(default)]
     overall_approach: Option<String>,
     #[serde(default)]
+    highlights: Vec<RawOverviewHighlightItem>,
+    #[serde(default)]
     file_order: Vec<RawRecommendedFileStep>,
     #[serde(default)]
     commit_order: Vec<RawRecommendedCommitStep>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawOverviewHighlightItem {
+    #[serde(default)]
+    category: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    detail: Option<String>,
+    #[serde(default)]
+    related_ref: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -114,7 +129,7 @@ struct RawCommitWalkthroughOutput {
     context_takeaway: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct TargetCommitInfo {
     pub oid: String,
     pub short_oid: String,
@@ -125,6 +140,8 @@ pub(crate) struct TargetCommitInfo {
     pub deletions: u32,
     pub changed_paths: Vec<String>,
     pub all_files_boilerplate: bool,
+    pub pr_number: Option<u32>,
+    pub unit_target: Option<DiffTarget>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -296,10 +313,38 @@ fn order_step_array_schema(key_field: &str) -> serde_json::Value {
 
 #[cfg(test)]
 pub(crate) fn pr_overview_json_schema() -> String {
-    pr_overview_json_schema_for_granularity(BriefingGranularity::ByFile)
+    pr_overview_json_schema_for(BriefingGranularity::ByFile, BriefingScenario::PrReview)
 }
 
+#[cfg(test)]
 pub(crate) fn pr_overview_json_schema_for_granularity(granularity: BriefingGranularity) -> String {
+    pr_overview_json_schema_for(granularity, BriefingScenario::PrReview)
+}
+
+fn highlights_array_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "array",
+        "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["category", "title", "detail", "related_ref"],
+            "properties": {
+                "category": {
+                    "type": "string",
+                    "enum": ["new_feature", "bug_fix", "improvement", "breaking_or_note"]
+                },
+                "title": { "type": "string" },
+                "detail": { "type": "string" },
+                "related_ref": { "type": ["string", "null"] }
+            }
+        }
+    })
+}
+
+pub(crate) fn pr_overview_json_schema_for(
+    granularity: BriefingGranularity,
+    scenario: BriefingScenario,
+) -> String {
     let (order_field, order_key) = match granularity {
         BriefingGranularity::ByFile => ("file_order", "file_path"),
         BriefingGranularity::ByCommit | BriefingGranularity::ByPullRequest => {
@@ -307,25 +352,48 @@ pub(crate) fn pr_overview_json_schema_for_granularity(granularity: BriefingGranu
         }
     };
 
+    let mut required = vec![
+        "title",
+        "source_label",
+        "scope_badge",
+        "who_and_problem",
+        "overall_approach",
+    ];
+    let mut properties = serde_json::Map::new();
+    properties.insert("title".into(), serde_json::json!({ "type": "string" }));
+    properties.insert(
+        "source_label".into(),
+        serde_json::json!({ "type": "string" }),
+    );
+    properties.insert(
+        "scope_badge".into(),
+        serde_json::json!({ "type": "string" }),
+    );
+    properties.insert(
+        "who_and_problem".into(),
+        serde_json::json!({ "type": "string" }),
+    );
+    properties.insert(
+        "overall_approach".into(),
+        serde_json::json!({ "type": "string" }),
+    );
+
+    if matches!(
+        scenario,
+        BriefingScenario::CatchUpRange | BriefingScenario::ReleaseNotes
+    ) {
+        required.push("highlights");
+        properties.insert("highlights".into(), highlights_array_schema());
+    }
+
+    required.push(order_field);
+    properties.insert(order_field.into(), order_step_array_schema(order_key));
+
     serde_json::json!({
         "type": "object",
         "additionalProperties": false,
-        "required": [
-            "title",
-            "source_label",
-            "scope_badge",
-            "who_and_problem",
-            "overall_approach",
-            order_field
-        ],
-        "properties": {
-            "title": { "type": "string" },
-            "source_label": { "type": "string" },
-            "scope_badge": { "type": "string" },
-            "who_and_problem": { "type": "string" },
-            "overall_approach": { "type": "string" },
-            order_field: order_step_array_schema(order_key)
-        }
+        "required": required,
+        "properties": properties
     })
     .to_string()
 }
@@ -491,6 +559,7 @@ pub(crate) fn build_pr_overview_prompts(
         issue_detail,
         diff_stream,
         &[],
+        request.granularity,
         source_label,
     )
 }
@@ -500,7 +569,8 @@ pub(crate) fn build_pr_overview_prompts(
     fields(
         diff_files = diff_stream.files.len(),
         commits_count = commits.len(),
-        granularity = ?request.granularity,
+        granularity = ?effective_granularity,
+        scenario = ?request.scenario,
         has_pr_detail = pr_detail.is_some(),
         has_issue_detail = issue_detail.is_some(),
         mode = ?request.mode,
@@ -513,26 +583,32 @@ pub(crate) fn build_pr_overview_prompts_for_commits(
     issue_detail: Option<&GhItemDetail>,
     diff_stream: &ModuleDiffStream,
     commits: &[TargetCommitInfo],
+    effective_granularity: BriefingGranularity,
     source_label: &str,
 ) -> (String, String) {
-    let order_guidance = match request.granularity {
+    let order_guidance = match effective_granularity {
         BriefingGranularity::ByFile => {
             "- `file_order`: レビュアーが追うべきファイル順序の配列。`file_path` は提示された正確なファイルパスをそのまま使い、\
 `priority` は `must_review`（必読）/ `related`（関連）/ `skip_recommended`（定型・スキップ推奨）から選んでください。\
 ロックファイル（`Cargo.lock`, `pnpm-lock.yaml` 等）、自動生成ファイル、テスト用スナップショット／フィクスチャは \
 `skip_recommended` かつ `default_skip: true` に設定し、中核の変更ファイルを先に並べてください。"
         }
-        BriefingGranularity::ByCommit | BriefingGranularity::ByPullRequest => {
+        BriefingGranularity::ByCommit => {
             "- `commit_order`: レビュアーが追うべきコミット順序の配列。`oid` には提示されたコミットの OID をそのまま使い、\
 `priority` は `must_review`（必読）/ `related`（関連）/ `skip_recommended`（定型・スキップ推奨）から選んでください。\
 土台となる設計変更や中核機能のコミットを先に並べ、定型フォーマット修正・依存ロック更新・自動生成物のみのコミットは \
 `skip_recommended` かつ `default_skip: true` に設定してください。`file_order` は出力しないでください。"
         }
+        BriefingGranularity::ByPullRequest => {
+            "- `commit_order`: 追うべき PR または変更単位の順序の配列。`oid` には提示された代表 OID（または `PR #<番号>`）をそのまま使い、\
+`priority` は `must_review`（必読）/ `related`（関連）/ `skip_recommended`（定型・スキップ推奨）から選んでください。\
+全体構造の土台や体験の中核を変える PR を先に並べ、依存更新・定型整形のみの単位は \
+`skip_recommended` かつ `default_skip: true` に設定してください。`file_order` は出力しないでください。"
+        }
     };
 
-    let system_prompt = format!(
-        "\
-あなたは変更を担当した AI エンジニアです。\
+    let scenario_guidance = match request.scenario {
+        BriefingScenario::PrReview => "\
 最終責任者であるレビュアー本人がコードを読む前に、変更全体の意味・背景・確認すべき順序を数分で把握できるよう、\
 **業務・利用者の言葉**だけで案内を作成してください。\n\
 必須規約:\n\
@@ -540,7 +616,36 @@ pub(crate) fn build_pr_overview_prompts_for_commits(
 - 「誰が」「どんな場面で何に困っていて」「この変更によって体験や業務がどう変わるか」を日常的な日本語で説明してください。\n\
 - `who_and_problem`: 誰のどんな困りごとを解決するか（2〜3文）。\n\
 - `scope_badge`: 担当スコープを表す短い業務ラベル（例: 「画面操作・レビュー案内」「音声認識・変更一覧表示」）。\n\
-- `overall_approach`: 全体としてどういうアプローチで解決するか（2〜4文）。\n\
+- `overall_approach`: 全体としてどういうアプローチで解決するか（2〜4文）。"
+            .to_string(),
+        BriefingScenario::CatchUpRange => "\
+数日ぶりに変更履歴を追う利用者が「この間に何がどれだけ進み、どの新機能・不具合修正・注意点が入ったか」を短時間で把握できるよう、\
+**業務・利用者の言葉**だけでキャッチアップ要約を作成してください。\n\
+必須規約:\n\
+- スレッド名・非同期ランタイム名・通信境界・ライブラリ名・音声認識エンジン名などの内部実装用語を羅列しないでください。\n\
+- `who_and_problem`: この期間で誰のどんな課題に対して何がどれだけ進んだか（2〜3文）。\n\
+- `scope_badge`: 変更範囲を表す短い業務ラベル（例: 「レビュー体験改善・記録整備」）。\n\
+- `overall_approach`: 期間全体の変化の傾向と、追う際に押さえるべきポイント（2〜4文）。\n\
+- `highlights`: 新機能 (`new_feature`)・不具合修正 (`bug_fix`)・改善 (`improvement`)・注意点や互換性への影響 (`breaking_or_note`) を分類した要点配列。\
+各項目には短い見出し `title`、利用者の言葉での説明 `detail`、関連する PR 番号（例 `PR #42`）や短縮識別子 `related_ref` を添えてください。"
+            .to_string(),
+        BriefingScenario::ReleaseNotes => "\
+前回リリースからの変更点サマリーとして、新機能・改善・不具合修正・注意点や互換性への影響を、\
+**業務・利用者の言葉**だけで分かりやすく整理してください。\n\
+必須規約:\n\
+- スレッド名・非同期ランタイム名・通信境界・ライブラリ名・音声認識エンジン名などの内部実装用語を羅列しないでください。\n\
+- `who_and_problem`: 前回リリース以降に解決した利用者の課題と主な進展（2〜3文）。\n\
+- `scope_badge`: リリース範囲を表す短い業務ラベル（例: 「リリース変更点・運用影響」）。\n\
+- `overall_approach`: リリース全体の方針と、利用・移行時の注意点や互換性への影響（2〜4文）。\n\
+- `highlights`: 新機能 (`new_feature`)・改善 (`improvement`)・不具合修正 (`bug_fix`)・注意点や破壊的変更 (`breaking_or_note`) を分類したリリース要点配列。\
+各項目には `title`、`detail`、関連する PR 番号や識別子 `related_ref` を添えてください。"
+            .to_string(),
+    };
+
+    let system_prompt = format!(
+        "\
+あなたは変更を担当した AI エンジニアです。\n\
+{scenario_guidance}\n\
 {order_guidance}\n\
 出力は指定された JSON スキーマに厳密に従ってください。"
     );
@@ -549,19 +654,37 @@ pub(crate) fn build_pr_overview_prompts_for_commits(
         BriefingGenerationMode::OnDemand => "都度生成（まず全体と順序のみ生成）",
         BriefingGenerationMode::EagerAll => "一括生成（対象範囲を順次生成）",
     };
+    let scenario_title = match request.scenario {
+        BriefingScenario::PrReview => "# PR全体概要と確認順序の作成依頼",
+        BriefingScenario::CatchUpRange => "# 期間キャッチアップ要約と確認順序の作成依頼",
+        BriefingScenario::ReleaseNotes => "# リリース変更点サマリーと確認順序の作成依頼",
+    };
+    let scenario_label = match request.scenario {
+        BriefingScenario::PrReview => "通常レビュー",
+        BriefingScenario::CatchUpRange => "範囲キャッチアップ",
+        BriefingScenario::ReleaseNotes => "リリース差分要約",
+    };
 
     let mut prompt = String::new();
-    let _ = writeln!(prompt, "# PR全体概要と確認順序の作成依頼");
+    let _ = writeln!(prompt, "{scenario_title}");
+    let _ = writeln!(prompt, "- 説明スタイル: {scenario_label}");
     let _ = writeln!(prompt, "- 対象ラベル: {source_label}");
+    if let Some(range_label) = request
+        .range_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let _ = writeln!(prompt, "- 対象範囲ラベル: {range_label}");
+    }
     let _ = writeln!(prompt, "- Diff 対象: {}", describe_target(&request.target));
     let _ = writeln!(
         prompt,
         "- 確認粒度: {}",
-        match request.granularity {
+        match effective_granularity {
             BriefingGranularity::ByFile => "ファイル単位で追う",
             BriefingGranularity::ByCommit => "コミット単位で順番を決めて細かく追う",
-            BriefingGranularity::ByPullRequest =>
-                "PR単位で順番を決めて追う（スカッシュ時はコミット単位）",
+            BriefingGranularity::ByPullRequest => "PR単位で順番を決めて追う",
         }
     );
     let _ = writeln!(
@@ -581,13 +704,13 @@ pub(crate) fn build_pr_overview_prompts_for_commits(
         issue_detail,
     );
 
-    match request.granularity {
+    match effective_granularity {
         BriefingGranularity::ByFile => {
             let diff_summary = summarize_module_diff(diff_stream, BRIEFING_DIFF_CHAR_BUDGET);
             let _ = writeln!(prompt, "\n## 変更ファイルと差分概要\n{diff_summary}");
         }
         BriefingGranularity::ByCommit | BriefingGranularity::ByPullRequest => {
-            append_commit_list_summary(&mut prompt, commits);
+            append_commit_list_summary(&mut prompt, commits, effective_granularity);
             let overview = summarize_file_overview(diff_stream);
             if !overview.is_empty() {
                 let _ = writeln!(
@@ -627,17 +750,8 @@ pub(crate) fn parse_pr_overview_response(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-#[tracing::instrument(
-    skip_all,
-    fields(
-        raw_chars = raw_text.len(),
-        granularity = ?request.granularity,
-        parsed_json = tracing::field::Empty,
-        file_order_count = tracing::field::Empty,
-        commit_order_count = tracing::field::Empty
-    )
-)]
 pub(crate) fn parse_pr_overview_response_for_commits(
     raw_text: &str,
     request: &PrOverviewRequest,
@@ -645,6 +759,45 @@ pub(crate) fn parse_pr_overview_response_for_commits(
     issue_detail: Option<&GhItemDetail>,
     diff_stream: &ModuleDiffStream,
     commits: &[TargetCommitInfo],
+    default_label: &str,
+    session_id: Option<String>,
+) -> Result<PrOverviewBriefing, AppError> {
+    parse_pr_overview_response_with_options(
+        raw_text,
+        request,
+        pr_detail,
+        issue_detail,
+        diff_stream,
+        commits,
+        request.granularity,
+        None,
+        default_label,
+        session_id,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tracing::instrument(
+    skip_all,
+    fields(
+        raw_chars = raw_text.len(),
+        granularity = ?effective_granularity,
+        scenario = ?request.scenario,
+        parsed_json = tracing::field::Empty,
+        file_order_count = tracing::field::Empty,
+        commit_order_count = tracing::field::Empty,
+        highlights_count = tracing::field::Empty
+    )
+)]
+pub(crate) fn parse_pr_overview_response_with_options(
+    raw_text: &str,
+    request: &PrOverviewRequest,
+    pr_detail: Option<&GhItemDetail>,
+    issue_detail: Option<&GhItemDetail>,
+    diff_stream: &ModuleDiffStream,
+    commits: &[TargetCommitInfo],
+    effective_granularity: BriefingGranularity,
+    granularity_note: Option<String>,
     default_label: &str,
     session_id: Option<String>,
 ) -> Result<PrOverviewBriefing, AppError> {
@@ -659,7 +812,11 @@ pub(crate) fn parse_pr_overview_response_for_commits(
         .or(issue_detail)
         .map(|d| d.title.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("{default_label} レビュー案内"));
+        .unwrap_or_else(|| match request.scenario {
+            BriefingScenario::PrReview => format!("{default_label} レビュー案内"),
+            BriefingScenario::CatchUpRange => format!("{default_label} キャッチアップ要約"),
+            BriefingScenario::ReleaseNotes => format!("{default_label} リリース変更点"),
+        });
 
     let fallback_who = pr_detail
         .or(issue_detail)
@@ -679,7 +836,17 @@ pub(crate) fn parse_pr_overview_response_for_commits(
                 truncate_chars(body_first, 240)
             }
         })
-        .unwrap_or_else(|| format!("{default_label} の変更で解消する課題・背景を確認します。"));
+        .unwrap_or_else(|| match request.scenario {
+            BriefingScenario::PrReview => {
+                format!("{default_label} の変更で解消する課題・背景を確認します。")
+            }
+            BriefingScenario::CatchUpRange => {
+                format!("{default_label} の期間に進んだ変更と背景を確認します。")
+            }
+            BriefingScenario::ReleaseNotes => {
+                format!("{default_label} で追加・改善・修正された変更点を確認します。")
+            }
+        });
 
     if let Some(parsed) = extract_json_candidate(trimmed)
         .and_then(|json| serde_json::from_str::<RawPrOverviewOutput>(&json).ok())
@@ -693,8 +860,9 @@ pub(crate) fn parse_pr_overview_response_for_commits(
             non_empty_trimmed(parsed.who_and_problem).unwrap_or_else(|| fallback_who.clone());
         let overall_approach = non_empty_trimmed(parsed.overall_approach)
             .unwrap_or_else(|| format!("{default_label} の目的を達成するための変更構成です。"));
+        let highlights = normalize_overview_highlights(parsed.highlights, request.scenario);
 
-        let (file_order, commit_order) = match request.granularity {
+        let (file_order, commit_order) = match effective_granularity {
             BriefingGranularity::ByFile => (
                 reconcile_file_order(parsed.file_order, diff_stream, true),
                 Vec::new(),
@@ -709,6 +877,7 @@ pub(crate) fn parse_pr_overview_response_for_commits(
         span.record("parsed_json", true);
         span.record("file_order_count", file_order.len());
         span.record("commit_order_count", commit_order.len());
+        span.record("highlights_count", highlights.len());
 
         return Ok(PrOverviewBriefing {
             title,
@@ -716,10 +885,10 @@ pub(crate) fn parse_pr_overview_response_for_commits(
             scope_badge,
             who_and_problem,
             overall_approach,
-            granularity: request.granularity,
+            granularity: effective_granularity,
             scenario: request.scenario,
-            granularity_note: None,
-            highlights: Vec::new(),
+            granularity_note,
+            highlights,
             file_order,
             commit_order,
             provider: request.provider,
@@ -729,7 +898,7 @@ pub(crate) fn parse_pr_overview_response_for_commits(
         });
     }
 
-    let (file_order, commit_order) = match request.granularity {
+    let (file_order, commit_order) = match effective_granularity {
         BriefingGranularity::ByFile => (
             reconcile_file_order(Vec::new(), diff_stream, false),
             Vec::new(),
@@ -743,6 +912,7 @@ pub(crate) fn parse_pr_overview_response_for_commits(
     span.record("parsed_json", false);
     span.record("file_order_count", file_order.len());
     span.record("commit_order_count", commit_order.len());
+    span.record("highlights_count", 0usize);
 
     Ok(PrOverviewBriefing {
         title: fallback_title,
@@ -750,9 +920,9 @@ pub(crate) fn parse_pr_overview_response_for_commits(
         scope_badge: infer_scope_badge(diff_stream),
         who_and_problem: fallback_who,
         overall_approach: trimmed.to_string(),
-        granularity: request.granularity,
+        granularity: effective_granularity,
         scenario: request.scenario,
-        granularity_note: None,
+        granularity_note,
         highlights: Vec::new(),
         file_order,
         commit_order,
@@ -763,15 +933,7 @@ pub(crate) fn parse_pr_overview_response_for_commits(
     })
 }
 
-#[tracing::instrument(
-    skip_all,
-    fields(
-        short_oid = %short_oid,
-        diff_files = diff_stream.files.len(),
-        reviewed_commits_count = request.reviewed_commits.len(),
-        prompt_chars = tracing::field::Empty
-    )
-)]
+#[cfg(test)]
 pub(crate) fn build_commit_walkthrough_prompts(
     request: &CommitWalkthroughRequest,
     commit_oid: &str,
@@ -781,20 +943,69 @@ pub(crate) fn build_commit_walkthrough_prompts(
     diff_stream: &ModuleDiffStream,
     fallback_gh_detail: Option<&GhItemDetail>,
 ) -> (String, String) {
-    let system_prompt = "\
+    build_commit_walkthrough_prompts_with_unit(
+        request,
+        commit_oid,
+        short_oid,
+        message_subject,
+        message_body,
+        diff_stream,
+        &[],
+        fallback_gh_detail,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tracing::instrument(
+    skip_all,
+    fields(
+        short_oid = %short_oid,
+        diff_files = diff_stream.files.len(),
+        unit_commits_count = unit_commits.len(),
+        reviewed_commits_count = request.reviewed_commits.len(),
+        prompt_chars = tracing::field::Empty
+    )
+)]
+pub(crate) fn build_commit_walkthrough_prompts_with_unit(
+    request: &CommitWalkthroughRequest,
+    commit_oid: &str,
+    short_oid: &str,
+    message_subject: &str,
+    message_body: &str,
+    diff_stream: &ModuleDiffStream,
+    unit_commits: &[TargetCommitInfo],
+    fallback_gh_detail: Option<&GhItemDetail>,
+) -> (String, String) {
+    let is_pr_unit = request.pr_number.is_some()
+        || request
+            .unit_target
+            .as_ref()
+            .is_some_and(|t| matches!(t, DiffTarget::Range { .. }))
+        || request
+            .unit_label
+            .as_deref()
+            .is_some_and(|l| l.trim().starts_with("PR #"));
+    let unit_noun = if is_pr_unit {
+        "対象 PR / 変更単位"
+    } else {
+        "対象コミット"
+    };
+
+    let system_prompt = format!(
+        "\
 あなたは変更を担当した AI エンジニアです。\
-レビュー責任者である利用者に向けて、対象コミットが PR 全体の目的の中でなぜ必要だったのか、\
-何を変えたのか、そしてこのコミット内のどのファイルから追うべきかを、**業務・利用者の言葉**だけで分かりやすく説明してください。\n\
+レビュー責任者である利用者に向けて、{unit_noun}が全体の目的の中でなぜ必要だったのか、\
+何を変えたのか、そしてこの中のどのファイルから追うべきかを、**業務・利用者の言葉**だけで分かりやすく説明してください。\n\
 必須規約:\n\
 - スレッド名・非同期ランタイム名・通信境界・ライブラリ名・音声認識エンジン名などの内部実装用語を羅列しないでください。\n\
-- `why_this_commit`: なぜこのコミットが必要か、PR 全体の目的やこれまで確認したコミットの流れからどう位置づくか（1〜3 文）。\n\
-- `what_changed`: このコミットで変えた内容と利用者体験・業務への影響（2〜4 文）。\n\
-- `file_order`: このコミット内で確認すべきファイル順序の配列。`file_path` は提示された正確なファイルパスをそのまま使い、\
+- `why_this_commit`: なぜこの変更が必要か、全体の目的やこれまで確認した流れからどう位置づくか（1〜3 文）。\n\
+- `what_changed`: この単位で変えた内容と利用者体験・業務への影響（2〜4 文）。\n\
+- `file_order`: この中で確認すべきファイル順序の配列。`file_path` は提示された正確なファイルパスをそのまま使い、\
 `priority` は `must_review`（必読）/ `related`（関連）/ `skip_recommended`（定型・スキップ推奨）から選んでください。\
 ロックファイル・自動生成物・テスト用スナップショット／フィクスチャは `skip_recommended` かつ `default_skip: true` に設定してください。\n\
-- `context_takeaway`: 次のコミットやファイル確認へ引き継ぐ簡潔な要点（1〜2 文）。\n\
+- `context_takeaway`: 次の単位やファイル確認へ引き継ぐ簡潔な要点（1〜2 文）。\n\
 出力は指定された JSON スキーマに厳密に従ってください。"
-        .to_string();
+    );
 
     let subject_display = if message_subject.trim().is_empty() {
         "(件名なし)"
@@ -803,16 +1014,22 @@ pub(crate) fn build_commit_walkthrough_prompts(
     };
 
     let mut prompt = String::new();
-    let _ = writeln!(prompt, "# コミット単位ガイド作成依頼");
-    let _ = writeln!(prompt, "- 対象コミット: {short_oid} ({commit_oid})");
-    let _ = writeln!(prompt, "- コミット件名: {subject_display}");
+    let _ = writeln!(prompt, "# {unit_noun}ガイド作成依頼");
+    let _ = writeln!(prompt, "- 対象ラベル: {short_oid} ({commit_oid})");
+    if let Some(pr_num) = request.pr_number {
+        let _ = writeln!(prompt, "- 関連 PR: #{pr_num}");
+    }
+    let _ = writeln!(prompt, "- 代表件名: {subject_display}");
     let trimmed_body = message_body.trim();
     if !trimmed_body.is_empty() {
         let _ = writeln!(
             prompt,
-            "- コミット本文:\n{}",
+            "- 説明本文:\n{}",
             truncate_chars(trimmed_body, 1_000)
         );
+    }
+    if let Some(unit_target) = &request.unit_target {
+        let _ = writeln!(prompt, "- 単位差分範囲: {}", describe_target(unit_target));
     }
     let _ = writeln!(prompt, "- 全体対象: {}", describe_target(&request.target));
     let _ = writeln!(
@@ -825,15 +1042,35 @@ pub(crate) fn build_commit_walkthrough_prompts(
     if !goal_ctx.is_empty() {
         let _ = writeln!(
             prompt,
-            "\n## PR全体の目的・背景\n{}",
+            "\n## 全体の目的・背景\n{}",
             truncate_chars(goal_ctx, 2_000)
         );
     } else if let Some(detail) = fallback_gh_detail {
         append_gh_detail(&mut prompt, detail);
     }
 
+    if !unit_commits.is_empty() {
+        let _ = writeln!(
+            prompt,
+            "\n## この PR / 範囲に含まれる主なコミット（{} 件）",
+            unit_commits.len()
+        );
+        for item in unit_commits.iter().take(20) {
+            let subj = if item.message_subject.trim().is_empty() {
+                "(件名なし)"
+            } else {
+                item.message_subject.trim()
+            };
+            let _ = writeln!(
+                prompt,
+                "- {} | {} (+{} / -{})",
+                item.short_oid, subj, item.additions, item.deletions
+            );
+        }
+    }
+
     if !request.reviewed_commits.is_empty() {
-        let _ = writeln!(prompt, "\n## これまでに確認したコミットからの引き継ぎ");
+        let _ = writeln!(prompt, "\n## これまでに確認した流れからの引き継ぎ");
         for item in request.reviewed_commits.iter().take(20) {
             let trimmed = item.trim();
             if !trimmed.is_empty() {
@@ -843,10 +1080,7 @@ pub(crate) fn build_commit_walkthrough_prompts(
     }
 
     let diff_summary = summarize_module_diff(diff_stream, BRIEFING_DIFF_CHAR_BUDGET);
-    let _ = writeln!(
-        prompt,
-        "\n## このコミットの変更ファイルと差分\n{diff_summary}"
-    );
+    let _ = writeln!(prompt, "\n## この単位の変更ファイルと差分\n{diff_summary}");
 
     tracing::Span::current().record("prompt_chars", prompt.len());
     (system_prompt, prompt)
@@ -1455,6 +1689,46 @@ fn reconcile_file_order(
     )
 }
 
+fn parse_overview_change_category(raw: Option<&str>) -> OverviewChangeCategory {
+    let normalized = raw
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .replace('-', "_");
+    match normalized.as_str() {
+        "new_feature" | "feature" | "feat" | "added" => OverviewChangeCategory::NewFeature,
+        "bug_fix" | "bugfix" | "fix" | "bug" => OverviewChangeCategory::BugFix,
+        "breaking_or_note" | "breaking" | "note" | "caution" | "warning" => {
+            OverviewChangeCategory::BreakingOrNote
+        }
+        _ => OverviewChangeCategory::Improvement,
+    }
+}
+
+fn normalize_overview_highlights(
+    raw_items: Vec<RawOverviewHighlightItem>,
+    scenario: BriefingScenario,
+) -> Vec<OverviewHighlightItem> {
+    if scenario == BriefingScenario::PrReview {
+        return Vec::new();
+    }
+    raw_items
+        .into_iter()
+        .filter_map(|raw| {
+            let title = non_empty_trimmed(raw.title)?;
+            let detail = non_empty_trimmed(raw.detail)?;
+            let category = parse_overview_change_category(raw.category.as_deref());
+            let related_ref = non_empty_trimmed(raw.related_ref);
+            Some(OverviewHighlightItem {
+                category,
+                title,
+                detail,
+                related_ref,
+            })
+        })
+        .collect()
+}
+
 fn resolve_target_commit<'a>(
     raw_oid: &str,
     raw_short_oid: Option<&str>,
@@ -1476,6 +1750,20 @@ fn resolve_target_commit<'a>(
         .find(|c| c.oid.eq_ignore_ascii_case(&lower) || c.short_oid.eq_ignore_ascii_case(&lower))
     {
         return Some(exact);
+    }
+
+    if let Some(pr_digits) = lower
+        .strip_prefix("pr #")
+        .or_else(|| lower.strip_prefix('#'))
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&n| n > 0)
+    {
+        let mut pr_matches = commits.iter().filter(|c| c.pr_number == Some(pr_digits));
+        if let Some(first) = pr_matches.next() {
+            if pr_matches.next().is_none() {
+                return Some(first);
+            }
+        }
     }
 
     if lower.len() < 4 || !lower.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -1529,8 +1817,8 @@ fn build_commit_step(
         changed_files_count: commit.changed_files_count,
         additions: commit.additions,
         deletions: commit.deletions,
-        pr_number: None,
-        unit_target: None,
+        pr_number: commit.pr_number,
+        unit_target: commit.unit_target.clone(),
     }
 }
 
@@ -2557,10 +2845,18 @@ fn append_pr_and_issue_context(
     }
 }
 
-fn append_commit_list_summary(prompt: &mut String, commits: &[TargetCommitInfo]) {
-    let _ = writeln!(prompt, "\n## 対象コミット一覧（全 {} 件）", commits.len());
+fn append_commit_list_summary(
+    prompt: &mut String,
+    commits: &[TargetCommitInfo],
+    granularity: BriefingGranularity,
+) {
+    let section_title = match granularity {
+        BriefingGranularity::ByPullRequest => "対象 PR・変更単位一覧",
+        BriefingGranularity::ByCommit | BriefingGranularity::ByFile => "対象コミット一覧",
+    };
+    let _ = writeln!(prompt, "\n## {section_title}（全 {} 件）", commits.len());
     if commits.is_empty() {
-        let _ = writeln!(prompt, "(対象範囲内のコミットはありません)");
+        let _ = writeln!(prompt, "(対象範囲内の項目はありません)");
         return;
     }
 
