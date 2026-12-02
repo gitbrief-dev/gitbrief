@@ -18,7 +18,8 @@ use crate::contracts::{
 use crate::features::ai_providers::{AiProvider, ProviderPromptRequest, ProviderPromptResponse};
 
 use super::gh::{
-    classify_gh_failure, merge_gh_error_output, parse_gh_issue_list, parse_gh_item_detail,
+    classify_gh_failure, fetch_pr_and_issues_with_runner, fetch_pr_view_with_runner,
+    format_gh_action_error, merge_gh_error_output, parse_gh_issue_list, parse_gh_item_detail,
     parse_gh_pr_list, parse_gh_pr_view, GhCliFailure, GhPrView, GhRunner,
 };
 use super::prompt::{
@@ -300,6 +301,7 @@ fn parses_gh_pr_view_json() {
         view.base_ref_oid.as_deref(),
         Some("2222222222222222222222222222222222222222")
     );
+    assert_eq!(view.author_login, None);
 
     let minimal = r#"{"number": 7, "headRefName": "", "baseRefName": null}"#;
     let parsed_min = parse_gh_pr_view(minimal).expect("parse minimal pr view");
@@ -308,8 +310,151 @@ fn parses_gh_pr_view_json() {
     assert_eq!(parsed_min.base_ref_name, None);
     assert_eq!(parsed_min.head_ref_oid, None);
     assert_eq!(parsed_min.base_ref_oid, None);
+    assert_eq!(parsed_min.author_login, None);
 
     assert!(parse_gh_pr_view("not-json").is_err());
+}
+
+#[test]
+fn parses_gh_pr_list_author_and_bot_detection() {
+    let pr_json = r#"[
+        {
+            "number": 101,
+            "title": "Bot PR via app prefix",
+            "headRefName": "feat/bot-pr",
+            "baseRefName": "main",
+            "url": "https://github.com/org/repo/pull/101",
+            "state": "OPEN",
+            "author": {"login": "app/gitbrief-agent", "is_bot": false}
+        },
+        {
+            "number": 102,
+            "title": "Bot PR via [bot] suffix",
+            "headRefName": "feat/bot-suffix",
+            "baseRefName": "main",
+            "state": "OPEN",
+            "author": {"login": "gitbrief-agent[bot]", "is_bot": false}
+        },
+        {
+            "number": 103,
+            "title": "Bot PR via is_bot flag",
+            "headRefName": "feat/bot-flag",
+            "baseRefName": "main",
+            "state": "OPEN",
+            "author": {"login": "automation-actor", "is_bot": true}
+        },
+        {
+            "number": 104,
+            "title": "Human user PR",
+            "headRefName": "feat/human-pr",
+            "baseRefName": "main",
+            "state": "OPEN",
+            "author": {"login": "kkm-horikawa", "is_bot": false}
+        },
+        {
+            "number": 105,
+            "title": "Null author PR",
+            "headRefName": "feat/null-author",
+            "baseRefName": "main",
+            "state": "OPEN",
+            "author": null
+        }
+    ]"#;
+
+    let prs = parse_gh_pr_list(pr_json).expect("parse pr list with authors");
+    assert_eq!(prs.len(), 5);
+
+    assert_eq!(prs[0].author_login.as_deref(), Some("app/gitbrief-agent"));
+    assert!(prs[0].is_bot_author);
+
+    assert_eq!(prs[1].author_login.as_deref(), Some("gitbrief-agent[bot]"));
+    assert!(prs[1].is_bot_author);
+
+    assert_eq!(prs[2].author_login.as_deref(), Some("automation-actor"));
+    assert!(prs[2].is_bot_author);
+
+    assert_eq!(prs[3].author_login.as_deref(), Some("kkm-horikawa"));
+    assert!(!prs[3].is_bot_author);
+
+    assert_eq!(prs[4].author_login, None);
+    assert!(!prs[4].is_bot_author);
+
+    let runner = MockGhRunner::new(vec![
+        Ok(r#"[{"number":101,"title":"Bot PR","headRefName":"feat/bot","baseRefName":"main","state":"OPEN","author":{"login":"app/gitbrief-agent","is_bot":true}}]"#.into()),
+        Ok("[]".into()),
+    ]);
+    let fetched = fetch_pr_and_issues_with_runner(Path::new("/tmp/repo"), &runner)
+        .expect("fetch_pr_and_issues_with_runner succeeds");
+    assert_eq!(fetched.len(), 1);
+    assert_eq!(
+        fetched[0].author_login.as_deref(),
+        Some("app/gitbrief-agent")
+    );
+    assert!(fetched[0].is_bot_author);
+    let calls = runner.calls();
+    assert_eq!(
+        calls[0].args,
+        vec![
+            "pr",
+            "list",
+            "--limit",
+            "25",
+            "--state",
+            "open",
+            "--json",
+            "number,title,headRefName,baseRefName,url,state,author"
+        ]
+    );
+}
+
+#[test]
+fn parses_gh_pr_view_author_and_requests_author_field() {
+    for (raw_author, expected_login) in [
+        (
+            r#"{"login": "app/gitbrief-agent", "is_bot": true}"#,
+            Some("app/gitbrief-agent"),
+        ),
+        (
+            r#"{"login": "gitbrief-agent[bot]", "is_bot": false}"#,
+            Some("gitbrief-agent[bot]"),
+        ),
+        (
+            r#"{"login": "kkm-horikawa", "is_bot": false}"#,
+            Some("kkm-horikawa"),
+        ),
+        (r#"null"#, None),
+        (r#"{"login": "   ", "is_bot": false}"#, None),
+    ] {
+        let json = format!(
+            r#"{{
+                "number": 42,
+                "headRefName": "feat/pr-author",
+                "baseRefName": "main",
+                "headRefOid": "1111111111111111111111111111111111111111",
+                "baseRefOid": "2222222222222222222222222222222222222222",
+                "author": {raw_author}
+            }}"#
+        );
+        let view = parse_gh_pr_view(&json).expect("parse pr view with author");
+        assert_eq!(view.author_login.as_deref(), expected_login);
+    }
+
+    let runner = MockGhRunner::new(vec![Ok(
+        r#"{"number":42,"headRefName":"feat/bot","baseRefName":"main","author":{"login":"app/gitbrief-agent","is_bot":true}}"#.into(),
+    )]);
+    let view = fetch_pr_view_with_runner(Path::new("/tmp/repo"), 42, &runner)
+        .expect("fetch_pr_view_with_runner succeeds");
+    assert_eq!(view.author_login.as_deref(), Some("app/gitbrief-agent"));
+    assert_eq!(
+        runner.calls()[0].args,
+        vec![
+            "pr",
+            "view",
+            "42",
+            "--json",
+            "number,headRefName,baseRefName,headRefOid,baseRefOid,author"
+        ]
+    );
 }
 
 #[test]
@@ -686,6 +831,7 @@ fn resolve_pr_diff_target_fetches_missing_pr_and_base_refs_and_uses_merge_base()
             base_ref_name: Some("main".to_string()),
             head_ref_oid: Some(pr_head_oid.clone()),
             base_ref_oid: Some(main_tip_oid.clone()),
+            author_login: None,
         }),
     )
     .expect("resolve pr diff target");
@@ -791,6 +937,7 @@ fn resolve_pr_diff_target_returns_clear_japanese_errors_when_unresolvable() {
             base_ref_name: Some("main".into()),
             head_ref_oid: Some("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".into()),
             base_ref_oid: Some("cafebabecafebabecafebabecafebabecafebabe".into()),
+            author_login: None,
         }),
     )
     .expect_err("missing commit oids error");
@@ -1861,6 +2008,69 @@ fn pr_actions_return_clear_japanese_errors_and_async_wrappers_validate_inputs() 
         .to_string()
         .contains("required status check pending"));
 
+    let expected_self_approve_guidance = "自分が作成した PR は GitHub 仕様上自己 Approve できません。確認済みコメント付きでの Merge または次回からの Agent Bot 名義での PR 作成をご利用ください。";
+    for raw_err in [
+        "GraphQL: Can not approve your own pull request (addPullRequestReview)",
+        "failed to create review: Pull request author cannot approve their own pull request",
+        "gh: Unprocessable Entity (HTTP 422)\n{\"message\":\"Unprocessable Entity\",\"errors\":[\"Review cannot be created by pull request author\"]}",
+        "You cannot approve your own pull request",
+    ] {
+        let classified = classify_gh_failure(Some(1), raw_err, &raw_err.to_lowercase());
+        assert!(
+            matches!(&classified, GhCliFailure::CommandFailed { reason, .. } if reason.contains(expected_self_approve_guidance)),
+            "expected self-approve guidance from classify_gh_failure for `{raw_err}`, got {classified:?}"
+        );
+
+        let formatted_from_classified = format_gh_action_error("レビュー提出", 42, &classified);
+        assert!(
+            matches!(&formatted_from_classified, AppError::GitError(msg) if msg.contains("PR #42") && msg.contains(expected_self_approve_guidance)),
+            "unexpected formatted error: {formatted_from_classified}"
+        );
+
+        let formatted_from_raw = format_gh_action_error(
+            "レビュー提出",
+            42,
+            &GhCliFailure::CommandFailed {
+                exit_code: Some(1),
+                reason: raw_err.to_string(),
+            },
+        );
+        assert!(
+            matches!(&formatted_from_raw, AppError::GitError(msg) if msg.contains("PR #42") && msg.contains(expected_self_approve_guidance)),
+            "unexpected formatted raw error: {formatted_from_raw}"
+        );
+
+        let self_approve_runner = MockGhRunner::new(vec![Err(classified)]);
+        let review_err = submit_pr_review_with_runner(
+            SubmitPrReviewRequest {
+                repo_path: temp.path().to_string_lossy().to_string(),
+                pr_number: 42,
+                verdict: PrReviewVerdict::Approve,
+                body: String::new(),
+            },
+            &self_approve_runner,
+        )
+        .expect_err("self approve rejected with guidance");
+        assert!(review_err.to_string().contains(expected_self_approve_guidance));
+    }
+
+    assert_eq!(
+        classify_gh_failure(
+            Some(1),
+            "Could not resolve to a PullRequest",
+            "could not resolve to a pullrequest"
+        ),
+        GhCliFailure::PrNotFound
+    );
+    assert_eq!(
+        classify_gh_failure(
+            Some(1),
+            "not logged into any GitHub hosts",
+            "not logged into any github hosts"
+        ),
+        GhCliFailure::NotAuthenticated
+    );
+
     // Async wrappers through crate::run_blocking reject pr_number = 0 cleanly.
     let async_review_err =
         tauri::async_runtime::block_on(submit_pr_review(SubmitPrReviewRequest {
@@ -1953,7 +2163,7 @@ fn post_pr_inline_comment_single_line_right_normalizes_path_and_omits_start_line
             "view",
             "42",
             "--json",
-            "number,headRefName,baseRefName,headRefOid,baseRefOid"
+            "number,headRefName,baseRefName,headRefOid,baseRefOid,author"
         ]
     );
     assert_eq!(calls[0].stdin, None);
@@ -2284,6 +2494,7 @@ fn voice_draft_refinement_schema_and_prompts_cover_all_kinds() {
     let schema: serde_json::Value =
         serde_json::from_str(&voice_draft_refinement_json_schema()).expect("valid schema json");
     assert_eq!(schema["type"], "object");
+    assert_eq!(schema["additionalProperties"], false);
     assert_eq!(schema["required"], serde_json::json!(["refined_text"]));
     assert_eq!(schema["properties"]["refined_text"]["type"], "string");
 
@@ -2295,6 +2506,10 @@ fn voice_draft_refinement_schema_and_prompts_cover_all_kinds() {
             "AI アシスタントへの質問・修正指示",
         ),
         (VoiceDraftKind::CommitMessage, "日本語コミットメッセージ"),
+        (
+            VoiceDraftKind::PrDescription,
+            "Pull Request のタイトル・説明文",
+        ),
     ] {
         let req = RefineVoiceDraftRequest {
             repo_path: "/tmp/repo".into(),
@@ -2315,6 +2530,12 @@ fn voice_draft_refinement_schema_and_prompts_cover_all_kinds() {
         assert!(prompt.contains("src/auth.rs"));
         assert!(prompt.contains("L2-L4"));
         assert!(prompt.contains("えーと、トークンの長さ確認を整理したい"));
+        for forbidden in ["Whisper", "tokio", "GTK", "IPC"] {
+            assert!(
+                !sys.contains(forbidden) && !prompt.contains(forbidden),
+                "unexpected forbidden term `{forbidden}` in prompt"
+            );
+        }
     }
 }
 
@@ -2432,6 +2653,52 @@ fn refine_voice_draft_with_provider_selects_fast_model_handles_fallbacks_and_val
     );
     assert_eq!(commit_res.used_model_id, "gpt-5.4-mini");
     assert_eq!(commit_res.used_effort, EffortLevel::Low);
+
+    // 3b. PrDescription with Markdown structured JSON response & schema propagation.
+    let provider_pr_desc = MockAiProvider::new(
+        r###"{"refined_text":"## 変更概要\n- Agent Bot 名義での PR 作成に対応\n\n## 確認観点\n- 作成された PR を本人アカウントで Approve できること"}"###,
+        None,
+    );
+    let pr_desc_res = refine_voice_draft_with_provider(
+        RefineVoiceDraftRequest {
+            repo_path: repo_path.clone(),
+            raw_text: "えーと、Agent Bot 名義で PR を作れるようにしたので、確認観点として本人アカウントで Approve できるか見たい".into(),
+            kind: VoiceDraftKind::PrDescription,
+            file_path: None,
+            anchor: None,
+            provider: AiProviderKind::Agy,
+            model_id: "gemini-4-neon-high".into(),
+            available_model_ids: vec![
+                "gemini-4-neon-high".into(),
+                "gemini-4-hydrogen-low".into(),
+            ],
+        },
+        &provider_pr_desc,
+    )
+    .expect("pr description refinement succeeds");
+    assert_eq!(
+        pr_desc_res.refined_text,
+        "## 変更概要\n- Agent Bot 名義での PR 作成に対応\n\n## 確認観点\n- 作成された PR を本人アカウントで Approve できること"
+    );
+    let pr_desc_reqs = provider_pr_desc
+        .captured_requests
+        .lock()
+        .expect("lock")
+        .clone();
+    assert_eq!(
+        pr_desc_reqs[0].json_schema.as_deref(),
+        Some(voice_draft_refinement_json_schema().as_str())
+    );
+    assert!(pr_desc_reqs[0]
+        .prompt
+        .contains("Pull Request のタイトル・説明文"));
+    assert_eq!(
+        parse_voice_draft_refinement_response(
+            "はい、以下に整形しました。\n\n```markdown\n## 変更概要\n- Bot で PR 作成\n```",
+            "元の発話"
+        ),
+        "## 変更概要\n- Bot で PR 作成"
+    );
 
     // 4. Parser preserves suggestion code blocks and falls back safely on empty/preamble-only/broken-json outputs.
     assert_eq!(

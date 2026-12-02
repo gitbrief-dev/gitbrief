@@ -64,6 +64,7 @@ pub(crate) struct GhPrView {
     pub base_ref_name: Option<String>,
     pub head_ref_oid: Option<String>,
     pub base_ref_oid: Option<String>,
+    pub author_login: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,6 +91,8 @@ struct RawGhPrListItem {
     #[serde(default)]
     url: Option<String>,
     state: String,
+    #[serde(default)]
+    author: Option<RawGhAuthor>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -112,11 +115,16 @@ struct RawGhPrView {
     head_ref_oid: Option<String>,
     #[serde(default, rename = "baseRefOid")]
     base_ref_oid: Option<String>,
+    #[serde(default)]
+    author: Option<RawGhAuthor>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawGhAuthor {
+    #[serde(default)]
     login: Option<String>,
+    #[serde(default)]
+    is_bot: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -194,11 +202,26 @@ enum GhExecOutcome {
     )
 )]
 pub(crate) fn fetch_pr_and_issues(repo_path: &Path) -> Result<Vec<GhContextItem>, AppError> {
+    fetch_pr_and_issues_with_runner(repo_path, &SystemGhRunner)
+}
+
+#[tracing::instrument(
+    skip_all,
+    fields(
+        pr_count = tracing::field::Empty,
+        issue_count = tracing::field::Empty
+    )
+)]
+pub(crate) fn fetch_pr_and_issues_with_runner(
+    repo_path: &Path,
+    runner: &dyn GhRunner,
+) -> Result<Vec<GhContextItem>, AppError> {
     let mut items = Vec::new();
     let mut pr_count = 0usize;
     let mut issue_count = 0usize;
 
-    if let GhExecOutcome::Stdout(pr_json) = run_gh_command(
+    if let GhExecOutcome::Stdout(pr_json) = run_gh_command_with_runner(
+        runner,
         repo_path,
         &[
             "pr",
@@ -208,7 +231,7 @@ pub(crate) fn fetch_pr_and_issues(repo_path: &Path) -> Result<Vec<GhContextItem>
             "--state",
             "open",
             "--json",
-            "number,title,headRefName,baseRefName,url,state",
+            "number,title,headRefName,baseRefName,url,state,author",
         ],
     ) {
         match parse_gh_pr_list(&pr_json) {
@@ -222,7 +245,8 @@ pub(crate) fn fetch_pr_and_issues(repo_path: &Path) -> Result<Vec<GhContextItem>
         }
     }
 
-    if let GhExecOutcome::Stdout(issue_json) = run_gh_command(
+    if let GhExecOutcome::Stdout(issue_json) = run_gh_command_with_runner(
+        runner,
         repo_path,
         &[
             "issue",
@@ -334,7 +358,7 @@ pub(crate) fn fetch_pr_view_with_runner(
             "view",
             &num_str,
             "--json",
-            "number,headRefName,baseRefName,headRefOid,baseRefOid",
+            "number,headRefName,baseRefName,headRefOid,baseRefOid,author",
         ],
     )?;
     let view =
@@ -348,16 +372,19 @@ pub(crate) fn parse_gh_pr_list(json: &str) -> Result<Vec<GhContextItem>, AppErro
         .map_err(|err| AppError::IoError(format!("Invalid gh pr list JSON: {err}")))?;
     Ok(raw
         .into_iter()
-        .map(|item| GhContextItem {
-            number: item.number,
-            kind: GhItemKind::PullRequest,
-            title: item.title,
-            head_ref: normalize_non_empty(item.head_ref_name),
-            base_ref: normalize_non_empty(item.base_ref_name),
-            url: normalize_non_empty(item.url),
-            state: item.state,
-            author_login: None,
-            is_bot_author: false,
+        .map(|item| {
+            let (author_login, is_bot_author) = extract_gh_author(item.author);
+            GhContextItem {
+                number: item.number,
+                kind: GhItemKind::PullRequest,
+                title: item.title,
+                head_ref: normalize_non_empty(item.head_ref_name),
+                base_ref: normalize_non_empty(item.base_ref_name),
+                url: normalize_non_empty(item.url),
+                state: item.state,
+                author_login,
+                is_bot_author,
+            }
         })
         .collect())
 }
@@ -384,13 +411,30 @@ pub(crate) fn parse_gh_issue_list(json: &str) -> Result<Vec<GhContextItem>, AppE
 pub(crate) fn parse_gh_pr_view(json: &str) -> Result<GhPrView, AppError> {
     let raw: RawGhPrView = serde_json::from_str(json)
         .map_err(|err| AppError::IoError(format!("Invalid gh pr view JSON: {err}")))?;
+    let (author_login, _) = extract_gh_author(raw.author);
     Ok(GhPrView {
         number: raw.number,
         head_ref_name: normalize_non_empty(raw.head_ref_name),
         base_ref_name: normalize_non_empty(raw.base_ref_name),
         head_ref_oid: normalize_non_empty(raw.head_ref_oid),
         base_ref_oid: normalize_non_empty(raw.base_ref_oid),
+        author_login,
     })
+}
+
+fn extract_gh_author(author: Option<RawGhAuthor>) -> (Option<String>, bool) {
+    let Some(author) = author else {
+        return (None, false);
+    };
+    let is_bot_flag = author.is_bot == Some(true);
+    let login = normalize_non_empty(author.login);
+    let is_bot_login = login.as_deref().is_some_and(is_bot_login_name);
+    (login, is_bot_flag || is_bot_login)
+}
+
+fn is_bot_login_name(login: &str) -> bool {
+    let lower = login.trim().to_ascii_lowercase();
+    lower.ends_with("[bot]") || lower.starts_with("app/")
 }
 
 fn normalize_non_empty(value: Option<String>) -> Option<String> {
@@ -430,10 +474,6 @@ pub(crate) fn parse_gh_item_detail(json: &str, kind: GhItemKind) -> Result<GhIte
         body: raw.body.unwrap_or_default().trim().to_string(),
         comments,
     })
-}
-
-fn run_gh_command(repo_path: &Path, args: &[&str]) -> GhExecOutcome {
-    run_gh_command_with_runner(&SystemGhRunner, repo_path, args)
 }
 
 fn run_gh_command_with_runner(
@@ -853,7 +893,24 @@ fn extract_http_url(text: &str) -> Option<String> {
     })
 }
 
-fn format_gh_action_error(action_label: &str, pr_number: u32, failure: &GhCliFailure) -> AppError {
+const SELF_APPROVE_GUIDANCE: &str = "自分が作成した PR は GitHub 仕様上自己 Approve できません。確認済みコメント付きでの Merge または次回からの Agent Bot 名義での PR 作成をご利用ください。";
+
+fn is_self_approve_error(text_lower: &str) -> bool {
+    text_lower.contains("can not approve your own pull request")
+        || text_lower.contains("cannot approve your own pull request")
+        || text_lower.contains("approve your own pull request")
+        || text_lower.contains("approve your own pr")
+        || text_lower.contains("author cannot approve")
+        || text_lower.contains("author can not approve")
+        || text_lower.contains("review cannot be created by pull request author")
+        || text_lower.contains("review can not be created by pull request author")
+}
+
+pub(crate) fn format_gh_action_error(
+    action_label: &str,
+    pr_number: u32,
+    failure: &GhCliFailure,
+) -> AppError {
     let msg = match failure {
         GhCliFailure::NotFound => format!(
             "PR #{pr_number} の{action_label}を実行できませんでした。GitHub CLI (`gh`) が見つかりません。`gh` をインストールして `gh auth login` で認証してください。"
@@ -868,7 +925,13 @@ fn format_gh_action_error(action_label: &str, pr_number: u32, failure: &GhCliFai
             "PR #{pr_number} が GitHub 上に見つかりませんでした。PR番号を確認してください。"
         ),
         GhCliFailure::CommandFailed { reason, .. } => {
-            format!("PR #{pr_number} の{action_label}に失敗しました: {reason}")
+            if reason.contains(SELF_APPROVE_GUIDANCE)
+                || is_self_approve_error(&reason.to_ascii_lowercase())
+            {
+                format!("PR #{pr_number} の{action_label}に失敗しました: {SELF_APPROVE_GUIDANCE}")
+            } else {
+                format!("PR #{pr_number} の{action_label}に失敗しました: {reason}")
+            }
         }
         GhCliFailure::InvalidOutput(detail) => {
             format!("PR #{pr_number} の GitHub CLI 応答を解析できませんでした: {detail}")
@@ -1065,6 +1128,13 @@ pub(crate) fn classify_gh_failure(
         return GhCliFailure::NoRemote;
     }
 
+    if is_self_approve_error(stderr_lower) {
+        return GhCliFailure::CommandFailed {
+            exit_code,
+            reason: SELF_APPROVE_GUIDANCE.to_string(),
+        };
+    }
+
     let is_validation_422 = stderr_lower.contains("422")
         || stderr_lower.contains("unprocessable")
         || stderr_lower.contains("part of the diff")
@@ -1090,6 +1160,13 @@ pub(crate) fn classify_gh_failure(
         }
         _ => first_line.to_string(),
     };
+
+    if is_self_approve_error(&combined_reason.to_ascii_lowercase()) {
+        return GhCliFailure::CommandFailed {
+            exit_code,
+            reason: SELF_APPROVE_GUIDANCE.to_string(),
+        };
+    }
 
     GhCliFailure::CommandFailed {
         exit_code,
