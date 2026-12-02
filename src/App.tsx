@@ -28,6 +28,7 @@ export function App() {
   const [provider, setProvider] = useState<AiProviderKind>("agy");
   const [effort, setEffort] = useState<EffortLevel>("high");
   const [repoPathInput, setRepoPathInput] = useState("");
+  const [repoPickerOpen, setRepoPickerOpen] = useState(false);
   const [repo, setRepo] = useState<RepoSummary | null>(null);
   const [diffTarget, setDiffTarget] = useState<DiffTarget>({ kind: "working_tree" });
   const [blockStatus, setBlockStatus] = useState<{ current: number; total: number }>({
@@ -71,6 +72,7 @@ export function App() {
       const summary = await commands.openRepository(trimmed);
       setRepo(summary);
       setRepoPathInput(summary.path);
+      setRepoPickerOpen(false);
       setDiffTarget({ kind: "working_tree" });
     } catch (err) {
       if (typeof err === "object" && err !== null && "code" in err && "message" in err) {
@@ -85,16 +87,16 @@ export function App() {
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-[var(--gb-bg)] text-[var(--gb-fg)]">
       {/* Shared Top Toolbar */}
-      <header className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-[var(--gb-border)] bg-[var(--gb-surface)] px-3">
-        <div className="flex min-w-0 items-center gap-2.5">
-          <div className="flex items-center gap-1.5 font-semibold text-sm">
+      <header className="relative flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[var(--gb-border)] bg-[var(--gb-surface)] px-3">
+        <div className="flex min-w-0 shrink-0 items-center gap-2">
+          <div className="flex shrink-0 items-center gap-1.5 whitespace-nowrap font-semibold text-sm">
             <GitFork className="h-4 w-4 text-[var(--gb-teal)]" />
             <span>GitBrief</span>
           </div>
 
           {repo && (
             <span
-              className="hidden max-w-44 truncate rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2 py-0.5 font-mono text-[11px] text-[var(--gb-muted)] sm:inline-block"
+              className="hidden max-w-36 truncate rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2 py-0.5 font-mono text-[11px] text-[var(--gb-muted)] sm:inline-block"
               title={repo.path}
             >
               {repo.name}
@@ -105,18 +107,18 @@ export function App() {
             <button
               type="button"
               onClick={() => setScreen("graph")}
-              className="rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] p-1 text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
+              className="shrink-0 rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] p-1 text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
               aria-label="Graph 画面へ戻る"
             >
               <ArrowLeft className="h-3.5 w-3.5" />
             </button>
           )}
 
-          <div className="flex items-center rounded-md border border-[var(--gb-border)] bg-[var(--gb-elevated)] p-0.5 text-xs">
+          <div className="flex shrink-0 items-center rounded-md border border-[var(--gb-border)] bg-[var(--gb-elevated)] p-0.5 text-xs">
             <button
               type="button"
               onClick={() => setScreen("graph")}
-              className={`rounded px-2.5 py-0.5 font-medium ${
+              className={`whitespace-nowrap rounded px-2.5 py-0.5 font-medium ${
                 screen === "graph"
                   ? "bg-[var(--gb-primary)] text-white"
                   : "text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
@@ -127,7 +129,7 @@ export function App() {
             <button
               type="button"
               onClick={() => setScreen("diff")}
-              className={`rounded px-2.5 py-0.5 font-medium ${
+              className={`whitespace-nowrap rounded px-2.5 py-0.5 font-medium ${
                 screen === "diff"
                   ? "bg-[var(--gb-primary)] text-white"
                   : "text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
@@ -137,8 +139,9 @@ export function App() {
             </button>
           </div>
 
+          {/* Inline path form on 2xl+ screens; compact toggle button on narrower windows (e.g. 1024px) */}
           <form
-            className="hidden items-center gap-1 lg:flex"
+            className="hidden items-center gap-1 2xl:flex"
             onSubmit={(e) => {
               e.preventDefault();
               void handleOpenRepo(repoPathInput);
@@ -149,11 +152,11 @@ export function App() {
               value={repoPathInput}
               onChange={(e) => setRepoPathInput(e.target.value)}
               placeholder="/path/to/git/repo"
-              className="w-52 rounded border border-[var(--gb-border)] bg-[var(--gb-bg)] px-2 py-1 font-mono text-xs text-[var(--gb-fg)] placeholder:text-[var(--gb-muted)] outline-none focus:border-[var(--gb-primary)]"
+              className="w-48 rounded border border-[var(--gb-border)] bg-[var(--gb-bg)] px-2 py-1 font-mono text-xs text-[var(--gb-fg)] placeholder:text-[var(--gb-muted)] outline-none focus:border-[var(--gb-primary)]"
             />
             <button
               type="submit"
-              className="flex items-center gap-1 rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2 py-1 text-xs text-[var(--gb-fg)] hover:border-[var(--gb-primary)]"
+              className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2 py-1 text-xs text-[var(--gb-fg)] hover:border-[var(--gb-primary)]"
             >
               <FolderOpen className="h-3.5 w-3.5" />
               <span>開く</span>
@@ -161,23 +164,65 @@ export function App() {
             <button
               type="button"
               onClick={() => void handlePickRepoFolder()}
-              className="rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2 py-1 text-xs text-[var(--gb-muted)] hover:border-[var(--gb-primary)] hover:text-[var(--gb-fg)]"
+              className="shrink-0 rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2 py-1 text-xs text-[var(--gb-muted)] hover:border-[var(--gb-primary)] hover:text-[var(--gb-fg)]"
               title="フォルダを選択"
               aria-label="フォルダを選択"
             >
               …
             </button>
           </form>
+
+          <button
+            type="button"
+            onClick={() => setRepoPickerOpen((prev) => !prev)}
+            className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2 py-1 text-xs text-[var(--gb-fg)] hover:border-[var(--gb-primary)] 2xl:hidden"
+            title="リポジトリを開く"
+            aria-label="リポジトリを開く"
+          >
+            <FolderOpen className="h-3.5 w-3.5 text-[var(--gb-teal)]" />
+            <span className="hidden xl:inline">Open</span>
+          </button>
+
+          {repoPickerOpen && (
+            <form
+              className="absolute top-12 left-3 z-50 flex items-center gap-1.5 rounded-lg border border-[var(--gb-border)] bg-[var(--gb-surface)] p-2 shadow-xl 2xl:hidden"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleOpenRepo(repoPathInput);
+              }}
+            >
+              <input
+                type="text"
+                value={repoPathInput}
+                onChange={(e) => setRepoPathInput(e.target.value)}
+                placeholder="/path/to/git/repo"
+                className="w-64 rounded border border-[var(--gb-border)] bg-[var(--gb-bg)] px-2 py-1 font-mono text-xs text-[var(--gb-fg)] placeholder:text-[var(--gb-muted)] outline-none focus:border-[var(--gb-primary)]"
+              />
+              <button
+                type="submit"
+                className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded bg-[var(--gb-primary)] px-2.5 py-1 text-xs font-medium text-white hover:opacity-90"
+              >
+                開く
+              </button>
+              <button
+                type="button"
+                onClick={() => void handlePickRepoFolder()}
+                className="shrink-0 whitespace-nowrap rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2 py-1 text-xs text-[var(--gb-fg)] hover:border-[var(--gb-primary)]"
+              >
+                選択…
+              </button>
+            </form>
+          )}
         </div>
 
         {/* Contextual Center Controls */}
-        <div className="flex items-center gap-2 text-xs">
+        <div className="flex shrink-0 items-center gap-2 text-xs">
           {screen === "graph" ? (
-            <div className="flex items-center rounded-md border border-[var(--gb-border)] bg-[var(--gb-elevated)] p-0.5">
+            <div className="flex shrink-0 items-center rounded-md border border-[var(--gb-border)] bg-[var(--gb-elevated)] p-0.5">
               <button
                 type="button"
                 onClick={() => setOrientation("vertical")}
-                className={`rounded px-2.5 py-0.5 font-medium ${
+                className={`whitespace-nowrap rounded px-2.5 py-0.5 font-medium ${
                   orientation === "vertical"
                     ? "bg-[var(--gb-primary)] text-white"
                     : "text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
@@ -188,7 +233,7 @@ export function App() {
               <button
                 type="button"
                 onClick={() => setOrientation("horizontal")}
-                className={`rounded px-2.5 py-0.5 font-medium ${
+                className={`whitespace-nowrap rounded px-2.5 py-0.5 font-medium ${
                   orientation === "horizontal"
                     ? "bg-[var(--gb-primary)] text-white"
                     : "text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
@@ -199,11 +244,11 @@ export function App() {
             </div>
           ) : (
             <>
-              <div className="flex items-center rounded-md border border-[var(--gb-border)] bg-[var(--gb-elevated)] p-0.5">
+              <div className="flex shrink-0 items-center rounded-md border border-[var(--gb-border)] bg-[var(--gb-elevated)] p-0.5">
                 <button
                   type="button"
                   onClick={() => setDiffLayout("split")}
-                  className={`rounded px-2.5 py-0.5 font-medium ${
+                  className={`whitespace-nowrap rounded px-2.5 py-0.5 font-medium ${
                     diffLayout === "split"
                       ? "bg-[var(--gb-primary)] text-white"
                       : "text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
@@ -214,7 +259,7 @@ export function App() {
                 <button
                   type="button"
                   onClick={() => setDiffLayout("unified")}
-                  className={`rounded px-2.5 py-0.5 font-medium ${
+                  className={`whitespace-nowrap rounded px-2.5 py-0.5 font-medium ${
                     diffLayout === "unified"
                       ? "bg-[var(--gb-primary)] text-white"
                       : "text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
@@ -223,10 +268,10 @@ export function App() {
                   Unified
                 </button>
               </div>
-              <span className="rounded-full border border-[var(--gb-success)]/40 bg-[var(--gb-success)]/15 px-2.5 py-0.5 font-medium text-[var(--gb-success)]">
+              <span className="shrink-0 whitespace-nowrap rounded-full border border-[var(--gb-success)]/40 bg-[var(--gb-success)]/15 px-2.5 py-0.5 font-medium text-[var(--gb-success)]">
                 FULL MODULE · 0 LINES HIDDEN
               </span>
-              <div className="flex items-center gap-1 rounded-md border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2 py-0.5 font-mono text-[11px] text-[var(--gb-fg)]">
+              <div className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2 py-0.5 font-mono text-[11px] text-[var(--gb-fg)]">
                 <span>
                   {blockStatus.current} / {blockStatus.total}
                 </span>
@@ -256,7 +301,7 @@ export function App() {
         </div>
 
         {/* Right: AI Subscription Selector & Brief Me */}
-        <div className="flex items-center gap-2">
+        <div className="flex shrink-0 items-center gap-2">
           <AiProviderPill
             provider={provider}
             effort={effort}
@@ -266,7 +311,7 @@ export function App() {
           <button
             type="button"
             disabled
-            className="flex items-center gap-1.5 rounded-md bg-[var(--gb-primary)] px-2.5 py-1 text-xs font-medium text-white opacity-75"
+            className="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md bg-[var(--gb-primary)] px-2.5 py-1 text-xs font-medium text-white opacity-75"
             title="Phase 2 で Issue/PR からのレビュー説明生成を接続します"
           >
             <Sparkles className="h-3.5 w-3.5" />
