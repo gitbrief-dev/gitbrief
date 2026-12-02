@@ -1,14 +1,31 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it, vi } from "vitest";
-import type { CodeAnchor, VoiceModelStatus } from "../../generated/bindings";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  type CodeAnchor,
+  commands,
+  type TranscriptionResult_Serialize,
+  type VoiceModelStatus,
+  type VoiceRecordingStartResult_Serialize,
+} from "../../generated/bindings";
 import { VoiceDock } from "./VoiceDock";
 import {
   clampProgressPct,
   computeWaveformBars,
   formatVoiceAnchorChip,
+  formatVoiceError,
   formatVoiceProviderChip,
   getNextPhaseOnToggleRecord,
+  getVoiceModelStatusLabel,
+  getVoiceModelTooltip,
+  invokeCancelVoiceRecording,
+  invokeStartVoiceRecording,
+  invokeStopAndTranscribeVoice,
+  normalizeNativeWaveformBars,
+  sanitizeVoiceUiText,
+  shouldUseNativeVoiceCapture,
+  VOICE_PROGRESS_EVENT,
+  VOICE_WAVEFORM_EVENT,
 } from "./voiceModel";
 import {
   buildInitialPrompt,
@@ -20,9 +37,27 @@ import {
   WAV_HEADER_BYTES,
 } from "./wavEncoder";
 
+const EMOJI_PATTERN = /\p{Extended_Pictographic}/u;
+
 function readAscii(bytes: Uint8Array, start: number, length: number): string {
   return String.fromCharCode(...bytes.slice(start, start + length));
 }
+
+function assertCleanVoiceUi(html: string): void {
+  expect(html).not.toMatch(/whisper/i);
+  expect(html).not.toMatch(EMOJI_PATTERN);
+}
+
+const originalWindow = globalThis.window;
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  if (originalWindow === undefined) {
+    Reflect.deleteProperty(globalThis, "window");
+  } else {
+    globalThis.window = originalWindow;
+  }
+});
 
 describe("wavEncoder: 16kHz mono PCM WAV & initial_prompt", () => {
   it("writes a valid 44-byte RIFF/WAVE 16kHz mono PCM16 header and resamples 48kHz to 16kHz", () => {
@@ -60,7 +95,7 @@ describe("wavEncoder: 16kHz mono PCM WAV & initial_prompt", () => {
     expect(base64.startsWith("UklGR")).toBe(true); // "RIFF" in base64
   });
 
-  it("downmixes stereo channels to mono and builds Whisper initial_prompt hints", () => {
+  it("downmixes stereo channels to mono and builds speech-recognition initial_prompt hints", () => {
     const left = new Float32Array([0.6, -0.4]);
     const right = new Float32Array([0.2, -0.8]);
     const mono = downmixToMono([left, right]);
@@ -79,13 +114,125 @@ describe("wavEncoder: 16kHz mono PCM WAV & initial_prompt", () => {
   });
 });
 
-describe("voiceModel & VoiceDock state transitions and rendering", () => {
-  it("computes waveform bars, progress clamping, and state transitions cleanly", () => {
+describe("voiceModel: waveform scaling, native IPC capture, and status sanitization", () => {
+  it("normalizes native 0..100 waveform bars into 0.14..1.0 and computes FFT bars", () => {
+    const nativeBars = normalizeNativeWaveformBars([0, 50, 100, 150, -10]);
+    expect(nativeBars).toHaveLength(16);
+    expect(nativeBars[0]).toBe(0.14);
+    expect(nativeBars[1]).toBe(0.57);
+    expect(nativeBars[2]).toBe(1);
+    expect(nativeBars[3]).toBe(1);
+    expect(nativeBars[4]).toBe(0.14);
+    expect(nativeBars[15]).toBe(0.14);
+
     const bins = new Uint8Array(32).fill(105);
     const bars = computeWaveformBars(bins, 16);
     expect(bars).toHaveLength(16);
     expect(bars[0]).toBeCloseTo(0.5, 2);
+  });
 
+  it("maps voice model statuses and strips any Whisper label from UI text", () => {
+    expect(VOICE_PROGRESS_EVENT).toBe("voice://model-download-progress");
+    expect(VOICE_WAVEFORM_EVENT).toBe("voice://recording-waveform");
+
+    expect(
+      getVoiceModelStatusLabel({
+        model_id: "m",
+        state: "not_downloaded",
+        model_path: null,
+        downloaded_bytes: 0,
+        total_bytes: 0,
+        progress_pct: 0,
+        message: null,
+      }),
+    ).toBe("音声認識を準備");
+
+    expect(
+      getVoiceModelStatusLabel({
+        model_id: "m",
+        state: "downloading",
+        model_path: null,
+        downloaded_bytes: 42,
+        total_bytes: 100,
+        progress_pct: 42,
+        message: null,
+      }),
+    ).toBe("音声認識準備中 42% (裏実行中)");
+
+    expect(
+      getVoiceModelStatusLabel({
+        model_id: "m",
+        state: "ready",
+        model_path: "/models/speech.bin",
+        downloaded_bytes: 100,
+        total_bytes: 100,
+        progress_pct: 100,
+        message: null,
+      }),
+    ).toBe("音声認識 待機中");
+
+    expect(
+      getVoiceModelStatusLabel({
+        model_id: "m",
+        state: "error",
+        model_path: null,
+        downloaded_bytes: 0,
+        total_bytes: 0,
+        progress_pct: 0,
+        message: "Failed to download Whisper model",
+      }),
+    ).toBe("音声認識を再取得");
+
+    expect(sanitizeVoiceUiText("Whisper モデル準備中")).toBe("音声認識モデル準備中");
+    expect(formatVoiceError(new Error("Whisper unavailable"))).not.toMatch(/whisper/i);
+    expect(
+      getVoiceModelTooltip({
+        model_id: "m",
+        state: "error",
+        model_path: null,
+        downloaded_bytes: 0,
+        total_bytes: 0,
+        progress_pct: 0,
+        message: "Whisper load error",
+      }),
+    ).not.toMatch(/whisper/i);
+  });
+
+  it("selects native Tauri recording commands when running in Tauri and invokes start/stop/cancel", async () => {
+    expect(shouldUseNativeVoiceCapture(false)).toBe(false);
+    (globalThis as { window?: unknown }).window = { __TAURI_INTERNALS__: {} };
+    expect(shouldUseNativeVoiceCapture(false)).toBe(true);
+    expect(shouldUseNativeVoiceCapture(true)).toBe(false);
+
+    const startMock: VoiceRecordingStartResult_Serialize = {
+      recording_id: "rec-1",
+      device_name: "Built-in Mic",
+      sample_rate: 48_000,
+      channels: 1,
+    };
+    const transcriptMock: TranscriptionResult_Serialize = {
+      text: "この関数の非同期化の狙いを確認したい",
+      language: "ja",
+      duration_ms: 2100,
+    };
+
+    const startSpy = vi.spyOn(commands, "startVoiceRecording").mockResolvedValue(startMock);
+    const stopSpy = vi.spyOn(commands, "stopAndTranscribeVoice").mockResolvedValue(transcriptMock);
+    const cancelSpy = vi.spyOn(commands, "cancelVoiceRecording").mockResolvedValue(null);
+
+    const started = await invokeStartVoiceRecording();
+    expect(startSpy).toHaveBeenCalledTimes(1);
+    expect(started.recording_id).toBe("rec-1");
+
+    const result = await invokeStopAndTranscribeVoice("rec-1", "Code review context: mod.rs");
+    expect(stopSpy).toHaveBeenCalledWith("rec-1", "Code review context: mod.rs");
+    expect(result.text).toContain("非同期化");
+
+    await invokeCancelVoiceRecording("rec-1");
+    expect(cancelSpy).toHaveBeenCalledWith("rec-1");
+  });
+
+  it("clamps progress and computes state transitions and chips cleanly", () => {
     expect(clampProgressPct(-5)).toBe(0);
     expect(clampProgressPct(42.6)).toBe(43);
     expect(clampProgressPct(140)).toBe(100);
@@ -103,8 +250,10 @@ describe("voiceModel & VoiceDock state transitions and rendering", () => {
     expect(formatVoiceAnchorChip(anchor)).toBe("L48–L52");
     expect(formatVoiceProviderChip("agy", "Pro", "high")).toBe("Gemini · Pro · High");
   });
+});
 
-  it("renders VoiceDock across idle, recording, transcribing, downloading, and text-input states", () => {
+describe("VoiceDock rendering", () => {
+  it("renders VoiceDock across recording, transcribing, downloading, not_downloaded, error, and ready without Whisper or emojis", () => {
     const anchor: CodeAnchor = {
       file_path: "src/diff-engine/fullFileRenderer.ts",
       start_line: 48,
@@ -121,7 +270,7 @@ describe("voiceModel & VoiceDock state transitions and rendering", () => {
         initialModelStatus: {
           model_id: "ggml-large-v3-turbo-q5_0",
           state: "ready",
-          model_path: "/models/whisper.bin",
+          model_path: "/models/speech.bin",
           downloaded_bytes: 100,
           total_bytes: 100,
           progress_pct: 100,
@@ -133,10 +282,12 @@ describe("voiceModel & VoiceDock state transitions and rendering", () => {
 
     expect(listeningHtml).toContain('data-testid="voice-dock-pill"');
     expect(listeningHtml).toContain('data-testid="voice-waveform"');
-    expect(listeningHtml).toContain("Listening...");
+    expect(listeningHtml).toContain('data-testid="voice-cancel-btn"');
+    expect(listeningHtml).toContain("音声認識中...");
     expect(listeningHtml).toContain("L48–L52");
     expect(listeningHtml).toContain("Gemini · Pro · High");
     expect(listeningHtml).toContain('aria-pressed="true"');
+    assertCleanVoiceUi(listeningHtml);
 
     const transcribingHtml = renderToStaticMarkup(
       createElement(VoiceDock, {
@@ -146,8 +297,9 @@ describe("voiceModel & VoiceDock state transitions and rendering", () => {
         initialPhase: "transcribing",
       }),
     );
-    expect(transcribingHtml).toContain("Transcribing...");
+    expect(transcribingHtml).toContain("文字起こし中...");
     expect(transcribingHtml).toContain("Claude · Sonnet 4.5 · Med");
+    assertCleanVoiceUi(transcribingHtml);
 
     const downloadingStatus: VoiceModelStatus = {
       model_id: "ggml-large-v3-turbo-q5_0",
@@ -167,9 +319,10 @@ describe("voiceModel & VoiceDock state transitions and rendering", () => {
       }),
     );
     expect(downloadingHtml).toContain('data-testid="voice-model-downloading"');
-    expect(downloadingHtml).toContain("Whisper DL 42%");
+    expect(downloadingHtml).toContain("音声認識準備中 42% (裏実行中)");
     expect(downloadingHtml).toContain("width:42%");
     expect(downloadingHtml).toContain('data-testid="voice-text-fallback"');
+    assertCleanVoiceUi(downloadingHtml);
 
     const notDownloadedHtml = renderToStaticMarkup(
       createElement(VoiceDock, {
@@ -177,7 +330,44 @@ describe("voiceModel & VoiceDock state transitions and rendering", () => {
         effort: "xhigh",
       }),
     );
-    expect(notDownloadedHtml).toContain("Prepare Whisper");
+    expect(notDownloadedHtml).toContain("音声認識を準備");
     expect(notDownloadedHtml).toContain("Codex · XHigh");
+    assertCleanVoiceUi(notDownloadedHtml);
+
+    const readyHtml = renderToStaticMarkup(
+      createElement(VoiceDock, {
+        provider: "agy",
+        effort: "high",
+        initialModelStatus: {
+          model_id: "ggml-large-v3-turbo-q5_0",
+          state: "ready",
+          model_path: "/models/speech.bin",
+          downloaded_bytes: 100,
+          total_bytes: 100,
+          progress_pct: 100,
+          message: null,
+        },
+      }),
+    );
+    expect(readyHtml).toContain("音声認識 待機中");
+    assertCleanVoiceUi(readyHtml);
+
+    const errorHtml = renderToStaticMarkup(
+      createElement(VoiceDock, {
+        provider: "agy",
+        effort: "high",
+        initialModelStatus: {
+          model_id: "ggml-large-v3-turbo-q5_0",
+          state: "error",
+          model_path: null,
+          downloaded_bytes: 0,
+          total_bytes: 0,
+          progress_pct: 0,
+          message: "Whisper download failed",
+        },
+      }),
+    );
+    expect(errorHtml).toContain("音声認識を再取得");
+    assertCleanVoiceUi(errorHtml);
   });
 });

@@ -8,6 +8,7 @@ import {
   type EffortLevel,
   type TranscriptionResult,
   type VoiceModelStatus,
+  type VoiceWaveformPayload,
 } from "../../generated/bindings";
 import { type LiveAudioRecorder, startLiveAudioRecorder } from "./audioRecorder";
 import {
@@ -16,9 +17,17 @@ import {
   formatVoiceAnchorChip,
   formatVoiceError,
   formatVoiceProviderChip,
+  getVoiceModelStatusLabel,
+  getVoiceModelTooltip,
   IDLE_WAVEFORM_BARS,
+  invokeCancelVoiceRecording,
+  invokeStartVoiceRecording,
+  invokeStopAndTranscribeVoice,
   isTauriRuntime,
+  normalizeNativeWaveformBars,
+  shouldUseNativeVoiceCapture,
   VOICE_PROGRESS_EVENT,
+  VOICE_WAVEFORM_EVENT,
   type VoiceDockPhase,
   WAVEFORM_BAR_SLOTS,
 } from "./voiceModel";
@@ -44,9 +53,9 @@ export interface VoiceDockProps {
 }
 
 /**
- * Slim bottom-center floating voice bar matching `gitbrief-diff-fullscreen.png`:
- * live waveform visualizer, 16kHz mono WAV capture + Whisper transcription,
- * Whisper download progress, selected CodeAnchor chip, provider pill, and text fallback.
+ * Slim bottom-center floating voice bar:
+ * native Tauri audio capture + live waveform event listener (with Web Audio fallback),
+ * speech-recognition model background prep status, selected CodeAnchor chip, provider pill, and text fallback.
  */
 export function VoiceDock({
   provider,
@@ -73,6 +82,8 @@ export function VoiceDock({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const recorderRef = useRef<LiveAudioRecorder | null>(null);
+  const activeRecordingIdRef = useRef<string | null>(null);
+  const waveformUnlistenRef = useRef<(() => void) | undefined>(undefined);
 
   useEffect(() => {
     if (initialModelStatus !== undefined) {
@@ -80,7 +91,7 @@ export function VoiceDock({
     }
   }, [initialModelStatus]);
 
-  // Query Whisper model status and subscribe to Tauri download progress events.
+  // Query speech-recognition status and subscribe to background preparation progress events.
   useEffect(() => {
     if (!isTauriRuntime()) return;
 
@@ -96,7 +107,7 @@ export function VoiceDock({
           }
         })
         .catch(() => {
-          // Keep default status if backend hasn't initialized Whisper yet.
+          // Keep default status if backend hasn't initialized speech recognition yet.
         });
     }
 
@@ -122,9 +133,46 @@ export function VoiceDock({
     };
   }, [initialModelStatus]);
 
-  // Ensure live audio stream is released on unmount.
+  // Subscribe to native backend waveform events while running inside Tauri.
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+
+    let cancelled = false;
+    listen<VoiceWaveformPayload>(VOICE_WAVEFORM_EVENT, (event) => {
+      if (cancelled) return;
+      const activeId = activeRecordingIdRef.current;
+      if (!activeId) return;
+      if (event.payload.recording_id && event.payload.recording_id !== activeId) {
+        return;
+      }
+      setWaveformBars(normalizeNativeWaveformBars(event.payload.bars));
+    })
+      .then((unlistenFn) => {
+        if (cancelled) {
+          unlistenFn();
+        } else {
+          waveformUnlistenRef.current = unlistenFn;
+        }
+      })
+      .catch(() => {
+        // Non-fatal if event subscription fails outside full Tauri runtime.
+      });
+
+    return () => {
+      cancelled = true;
+      waveformUnlistenRef.current?.();
+      waveformUnlistenRef.current = undefined;
+    };
+  }, []);
+
+  // Ensure active native or browser audio capture is released on unmount.
   useEffect(() => {
     return () => {
+      const activeNativeId = activeRecordingIdRef.current;
+      if (activeNativeId) {
+        activeRecordingIdRef.current = null;
+        void invokeCancelVoiceRecording(activeNativeId).catch(() => {});
+      }
       void recorderRef.current?.abort();
       recorderRef.current = null;
     };
@@ -147,35 +195,61 @@ export function VoiceDock({
     }
   }, [onPrepareModel]);
 
+  async function handleCancelRecording() {
+    if (phase !== "recording") return;
+    setWaveformBars([...IDLE_WAVEFORM_BARS]);
+
+    const nativeId = activeRecordingIdRef.current;
+    activeRecordingIdRef.current = null;
+    const webRecorder = recorderRef.current;
+    recorderRef.current = null;
+
+    try {
+      if (nativeId) {
+        await invokeCancelVoiceRecording(nativeId);
+      } else if (webRecorder) {
+        await webRecorder.abort();
+      }
+    } catch {
+      // Ignore cancellation cleanup failures.
+    }
+    setPhase("idle");
+  }
+
   async function handleToggleRecording() {
     if (phase === "transcribing") return;
 
     if (phase === "recording") {
+      const nativeId = activeRecordingIdRef.current;
+      activeRecordingIdRef.current = null;
       const activeRecorder = recorderRef.current;
       recorderRef.current = null;
       setPhase("transcribing");
       setWaveformBars([...IDLE_WAVEFORM_BARS]);
 
       try {
-        if (!activeRecorder) {
-          setPhase("idle");
-          return;
-        }
-        const recorded = await activeRecorder.stop();
         const hintPrompt = buildInitialPrompt(
           selectedAnchor?.file_path ?? activeFilePath,
           activeSymbols,
         );
 
         let result: TranscriptionResult;
-        if (onTranscribe) {
-          result = await onTranscribe(recorded.wavBase64, hintPrompt);
-        } else if (isTauriRuntime()) {
-          result = await commands.transcribeAudioBase64(recorded.wavBase64, hintPrompt);
+        if (nativeId) {
+          result = await invokeStopAndTranscribeVoice(nativeId, hintPrompt);
+        } else if (activeRecorder) {
+          const recorded = await activeRecorder.stop();
+          if (onTranscribe) {
+            result = await onTranscribe(recorded.wavBase64, hintPrompt);
+          } else if (isTauriRuntime()) {
+            result = await commands.transcribeAudioBase64(recorded.wavBase64, hintPrompt);
+          } else {
+            throw new Error(
+              "ローカル音声認識は Tauri デスクトップ起動時（just dev）に動作します。",
+            );
+          }
         } else {
-          throw new Error(
-            "ローカル Whisper 文字起こしは Tauri デスクトップ起動時（just dev）に動作します。",
-          );
+          setPhase("idle");
+          return;
         }
 
         const spokenText = result.text.trim();
@@ -191,16 +265,24 @@ export function VoiceDock({
       return;
     }
 
-    // Start recording
+    // Start recording: native Tauri audio backend first; Web Audio fallback only in browser mode.
     setErrorMsg(null);
     setLastTranscript(null);
     try {
+      if (shouldUseNativeVoiceCapture(Boolean(onTranscribe))) {
+        const started = await invokeStartVoiceRecording();
+        activeRecordingIdRef.current = started.recording_id;
+        setPhase("recording");
+        return;
+      }
+
       const recorder = await startLiveAudioRecorder((bars) => {
         setWaveformBars(bars);
       });
       recorderRef.current = recorder;
       setPhase("recording");
     } catch (err) {
+      activeRecordingIdRef.current = null;
       setErrorMsg(formatVoiceError(err));
       setPhase("error");
       setTextInputOpen(true);
@@ -219,6 +301,7 @@ export function VoiceDock({
   const downloadPct = clampProgressPct(modelStatus.progress_pct);
   const anchorChip = selectedAnchor ? formatVoiceAnchorChip(selectedAnchor) : null;
   const providerChip = formatVoiceProviderChip(provider, modelId, effort);
+  const statusLabel = getVoiceModelStatusLabel(modelStatus);
 
   return (
     <div className="pointer-events-none fixed inset-x-0 bottom-4 z-40 flex flex-col items-center gap-2 px-4">
@@ -338,28 +421,42 @@ export function VoiceDock({
           )}
         </button>
 
-        {/* Status / Whisper Model Download State */}
+        {phase === "recording" && (
+          <button
+            type="button"
+            onClick={() => void handleCancelRecording()}
+            aria-label="録音をキャンセル"
+            data-testid="voice-cancel-btn"
+            title="録音をキャンセル"
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-[var(--gb-border)] bg-[var(--gb-elevated)] text-[var(--gb-muted)] transition-colors hover:border-[var(--gb-error)]/60 hover:text-[var(--gb-fg)]"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        )}
+
+        {/* Status / Speech Recognition Preparation State */}
         {phase === "recording" ? (
           <div
             data-testid="voice-status-listening"
             className="flex items-center gap-1.5 font-medium text-[var(--gb-fg)]"
           >
             <span className="h-2 w-2 animate-pulse rounded-full bg-cyan-400" />
-            <span>Listening...</span>
+            <span>音声認識中...</span>
           </div>
         ) : phase === "transcribing" ? (
           <span
             data-testid="voice-status-transcribing"
             className="font-medium text-[var(--gb-primary)]"
           >
-            Transcribing...
+            文字起こし中...
           </span>
         ) : modelStatus.state === "downloading" ? (
           <div
             data-testid="voice-model-downloading"
             className="flex items-center gap-2 rounded-full border border-[var(--gb-primary)]/35 bg-[var(--gb-elevated)] px-2.5 py-1"
           >
-            <span className="text-[11px] text-[var(--gb-fg)]">Whisper DL {downloadPct}%</span>
+            <Download className="h-3 w-3 shrink-0 text-[var(--gb-primary)]" />
+            <span className="text-[11px] text-[var(--gb-fg)]">{statusLabel}</span>
             <div className="h-1.5 w-16 overflow-hidden rounded-full bg-[var(--gb-bg)]">
               <div
                 style={{ width: `${downloadPct}%` }}
@@ -372,15 +469,15 @@ export function VoiceDock({
             type="button"
             onClick={() => void handlePrepareModel()}
             data-testid="voice-prepare-model-btn"
-            title={modelStatus.message ?? "初回 Whisper モデルを取得"}
+            title={getVoiceModelTooltip(modelStatus)}
             className="inline-flex items-center gap-1 rounded-full border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2.5 py-0.5 text-[11px] text-[var(--gb-muted)] transition-colors hover:border-[var(--gb-primary)] hover:text-[var(--gb-fg)]"
           >
             <Download className="h-3 w-3 text-[var(--gb-teal)]" />
-            <span>{modelStatus.state === "error" ? "Retry Whisper" : "Prepare Whisper"}</span>
+            <span>{statusLabel}</span>
           </button>
         ) : (
           <span data-testid="voice-status-ready" className="text-[11px] text-[var(--gb-muted)]">
-            Whisper Ready
+            {statusLabel}
           </span>
         )}
 
