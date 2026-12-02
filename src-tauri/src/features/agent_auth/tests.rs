@@ -2,7 +2,6 @@ use std::collections::VecDeque;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -174,7 +173,7 @@ impl BrowserLauncher for MockBrowserLauncher {
 
 fn init_test_github_repo(dir: &Path, remote_url: &str) {
     Repository::init(dir).expect("init git repo");
-    let status = Command::new("git")
+    let status = crate::git_env::git_command()
         .args(["symbolic-ref", "HEAD", "refs/heads/main"])
         .current_dir(dir)
         .status()

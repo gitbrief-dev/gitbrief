@@ -10,7 +10,7 @@ mod tests;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use git2::{Branch, ErrorCode, Repository};
@@ -889,7 +889,7 @@ fn run_git_with_bot_env(
     exe_path: &str,
     token: &str,
 ) -> Result<String, AppError> {
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::git_env::git_command();
     cmd.current_dir(repo_root)
         .args(args)
         .env("LC_ALL", "C")

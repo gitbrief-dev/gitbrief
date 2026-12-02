@@ -377,7 +377,9 @@ impl GitHubAppApi for ReqwestGitHubAppApi {
 }
 
 pub(crate) fn fetch_viewer_login_via_gh() -> Option<String> {
-    let mut child = Command::new("gh")
+    let mut cmd = Command::new("gh");
+    crate::git_env::strip_git_local_env(&mut cmd);
+    let mut child = cmd
         .args(["api", "user", "--jq", ".login"])
         .env("GH_PROMPT_DISABLED", "1")
         .stdin(Stdio::null())
