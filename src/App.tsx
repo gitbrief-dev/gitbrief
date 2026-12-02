@@ -22,33 +22,42 @@ import { AiProviderPill } from "./features/briefing/AiProviderPill";
 import { BriefMePopover } from "./features/briefing/BriefMePopover";
 import {
   type ActiveReviewThreadSummary,
+  applyCommitWalkthroughResult,
   applyFileWalkthroughResult,
   type BriefingTourState,
   buildPrGoalContext,
+  buildReviewedCommitsContext,
   buildReviewedContexts,
   buildTourStepsByPath,
   buildTourTrailSteps,
   confirmCurrentHunkAndAdvance,
   createInitialTourState,
+  DEFAULT_BRIEFING_GRANULARITY,
   DEFAULT_BRIEFING_MODE,
   DEFAULT_BRIEFING_SCOPE,
   FALLBACK_PROVIDERS,
   findFirstActiveFilePath,
   formatBriefingError,
+  formatReviewedCommitsForRequest,
   formatTargetBadge,
   type InlineReviewMessage,
+  invokeGenerateCommitWalkthrough,
   invokeGenerateFileWalkthrough,
   invokeGeneratePrOverview,
   markCurrentTourStepReviewed,
   navigateTourStep,
   resolveProviderSelection,
   selectTourStep,
+  setCommitWalkthroughLoading,
   setFileWalkthroughLoading,
+  skipCurrentTourCommitAndAdvance,
   skipCurrentTourFileAndAdvance,
   sortProviders,
   type TourTrailStep,
+  toggleTourCommitSkip,
   toggleTourFileSkip,
 } from "./features/briefing/briefingModel";
+import { CommitOverviewGuidePanel } from "./features/briefing/CommitOverviewGuidePanel";
 import { FileWalkthroughHeader } from "./features/briefing/FileWalkthroughHeader";
 import { GuidedTourBar } from "./features/briefing/GuidedTourBar";
 import { InlineReviewCard } from "./features/briefing/InlineReviewCard";
@@ -70,6 +79,7 @@ import { VoiceDock } from "./features/voice/VoiceDock";
 import {
   type AiProviderKind,
   type BriefingGenerationMode,
+  type BriefingGranularity,
   type BriefingScopeOptions,
   type CloneRequest_Deserialize,
   type CodeAnchor,
@@ -157,6 +167,9 @@ export function App() {
   const [briefingOpen, setBriefingOpen] = useState(false);
   const [briefingScope, setBriefingScope] = useState<BriefingScopeOptions>(DEFAULT_BRIEFING_SCOPE);
   const [briefingMode, setBriefingMode] = useState<BriefingGenerationMode>(DEFAULT_BRIEFING_MODE);
+  const [briefingGranularity, setBriefingGranularity] = useState<BriefingGranularity>(
+    DEFAULT_BRIEFING_GRANULARITY,
+  );
   const [prOverviewLoading, setPrOverviewLoading] = useState(false);
   const [prOverviewError, setPrOverviewError] = useState<string | null>(null);
   const [tourState, setTourState] = useState<BriefingTourState | null>(null);
@@ -181,6 +194,7 @@ export function App() {
   const tourRunIdRef = useRef(0);
   const tourStateRef = useRef<BriefingTourState | null>(tourState);
   tourStateRef.current = tourState;
+  const tourRootTargetRef = useRef<DiffTarget>({ kind: "working_tree" });
   const prReqSeqRef = useRef(0);
 
   const refreshProviders = useCallback(async () => {
@@ -619,12 +633,46 @@ export function App() {
   // Sync DiffScreen selection & anchor scroll whenever the active tour step changes.
   const syncDiffToTourStep = useCallback((nextTour: BriefingTourState) => {
     setTourState(nextTour);
-    if (nextTour.activeStep.kind !== "file") return;
+    if (nextTour.activeStep.kind === "overview") {
+      setDiffTarget((prev) =>
+        JSON.stringify(prev) === JSON.stringify(tourRootTargetRef.current)
+          ? prev
+          : tourRootTargetRef.current,
+      );
+      setControlledDiffSelection(undefined);
+      return;
+    }
 
-    const { filePath, activeHunkIndex } = nextTour.activeStep;
+    if (nextTour.activeStep.kind === "commit_overview") {
+      const { commitOid } = nextTour.activeStep;
+      setDiffTarget((prev) =>
+        prev.kind === "commit" && prev.oid === commitOid
+          ? prev
+          : { kind: "commit", oid: commitOid },
+      );
+      setControlledDiffSelection(undefined);
+      const firstCommitFile = nextTour.commitsByOid[commitOid]?.fileOrderPaths.find(
+        (path) => !nextTour.commitsByOid[commitOid]?.filesByPath[path]?.skipped,
+      );
+      if (firstCommitFile) {
+        setSelectedAnchor({ file_path: firstCommitFile, start_line: 1, end_line: 1 });
+      }
+      return;
+    }
+
+    const { filePath, activeHunkIndex, commitOid } = nextTour.activeStep;
+    if (commitOid) {
+      setDiffTarget((prev) =>
+        prev.kind === "commit" && prev.oid === commitOid
+          ? prev
+          : { kind: "commit", oid: commitOid },
+      );
+    }
     setControlledDiffSelection({ kind: "file", filePath });
 
-    const entry = nextTour.filesByPath[filePath];
+    const entry = commitOid
+      ? nextTour.commitsByOid[commitOid]?.filesByPath[filePath]
+      : nextTour.filesByPath[filePath];
     const hunks = entry?.walkthrough?.hunks ?? [];
     const targetHunk = hunks.find((h) => h.index === activeHunkIndex) ?? hunks[0] ?? null;
     if (targetHunk) {
@@ -639,32 +687,117 @@ export function App() {
     }
   }, []);
 
+  const generateWalkthroughForCommit = useCallback(
+    async (
+      commitOid: string,
+      runIdOverride?: number,
+      targetOverride?: DiffTarget,
+    ): Promise<void> => {
+      const activeRepoPath = repoPathRef.current;
+      const snapshotTour = tourStateRef.current;
+      if (!activeRepoPath || !snapshotTour) return;
+      const runId = runIdOverride ?? tourRunIdRef.current;
+      const entry = snapshotTour.commitsByOid[commitOid];
+      if (!entry || entry.loading) return;
+
+      setTourState((prev) =>
+        prev ? setCommitWalkthroughLoading(prev, commitOid, true, null) : prev,
+      );
+
+      try {
+        const walkthrough = await invokeGenerateCommitWalkthrough({
+          repo_path: activeRepoPath,
+          target: targetOverride ?? tourRootTargetRef.current,
+          commit_oid: commitOid,
+          pr_number:
+            snapshotTour.selectedGhItem?.kind === "pull_request"
+              ? snapshotTour.selectedGhItem.number
+              : null,
+          issue_number:
+            snapshotTour.selectedGhItem?.kind === "issue"
+              ? snapshotTour.selectedGhItem.number
+              : null,
+          include_file_guide: snapshotTour.scope.include_file_guide,
+          include_hunk_walkthrough: snapshotTour.scope.include_hunk_walkthrough,
+          pr_goal_context: buildPrGoalContext(snapshotTour.overview),
+          reviewed_commits: formatReviewedCommitsForRequest(snapshotTour, commitOid),
+          session_id: entry.walkthrough?.session_id ?? snapshotTour.overview?.session_id ?? null,
+          provider,
+          model_id: modelId,
+          effort,
+        });
+
+        if (tourRunIdRef.current !== runId) return;
+        setTourState((prev) =>
+          prev ? applyCommitWalkthroughResult(prev, commitOid, walkthrough) : prev,
+        );
+      } catch (err) {
+        if (tourRunIdRef.current !== runId) return;
+        setTourState((prev) =>
+          prev
+            ? setCommitWalkthroughLoading(prev, commitOid, false, formatBriefingError(err))
+            : prev,
+        );
+      }
+    },
+    [provider, modelId, effort],
+  );
+
   const generateWalkthroughForFile = useCallback(
     async (
       filePath: string,
       includeHunkWalkthrough: boolean,
       runIdOverride?: number,
       targetOverride?: DiffTarget,
+      commitOidOverride?: string | null,
     ) => {
       const activeRepoPath = repoPathRef.current;
       const snapshotTour = tourStateRef.current;
       if (!activeRepoPath || !snapshotTour) return;
       const runId = runIdOverride ?? tourRunIdRef.current;
-      const entry = snapshotTour.filesByPath[filePath];
+      const resolvedCommitOid =
+        commitOidOverride !== undefined
+          ? commitOidOverride
+          : snapshotTour.activeStep.kind === "overview"
+            ? null
+            : (snapshotTour.activeStep.commitOid ?? null);
+      const entry = resolvedCommitOid
+        ? snapshotTour.commitsByOid[resolvedCommitOid]?.filesByPath[filePath]
+        : snapshotTour.filesByPath[filePath];
       if (!entry || entry.loading) return;
 
+      const skipKey = resolvedCommitOid ? `${resolvedCommitOid}::${filePath}` : filePath;
       setDiffOnlyFilePaths((prev) => {
-        if (!prev.has(filePath)) return prev;
+        if (!prev.has(skipKey) && !prev.has(filePath)) return prev;
         const next = new Set(prev);
+        next.delete(skipKey);
         next.delete(filePath);
         return next;
       });
-      setTourState((prev) => (prev ? setFileWalkthroughLoading(prev, filePath, true, null) : prev));
+      setTourState((prev) =>
+        prev ? setFileWalkthroughLoading(prev, filePath, true, null, resolvedCommitOid) : prev,
+      );
+
+      const commitWalkthrough = resolvedCommitOid
+        ? snapshotTour.commitsByOid[resolvedCommitOid]?.walkthrough
+        : null;
+      const prGoalContext = [
+        buildPrGoalContext(snapshotTour.overview),
+        commitWalkthrough
+          ? `コミット ${commitWalkthrough.short_oid} (${commitWalkthrough.message_subject}): ${commitWalkthrough.why_this_commit} / ${commitWalkthrough.what_changed}`
+          : "",
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+
+      const effectiveDiffTarget: DiffTarget =
+        targetOverride ??
+        (resolvedCommitOid ? { kind: "commit", oid: resolvedCommitOid } : diffTarget);
 
       try {
         const walkthrough = await invokeGenerateFileWalkthrough({
           repo_path: activeRepoPath,
-          target: targetOverride ?? diffTarget,
+          target: effectiveDiffTarget,
           file_path: filePath,
           issue_number:
             snapshotTour.selectedGhItem?.kind === "issue"
@@ -675,9 +808,13 @@ export function App() {
               ? snapshotTour.selectedGhItem.number
               : null,
           include_hunk_walkthrough: includeHunkWalkthrough,
-          pr_goal_context: buildPrGoalContext(snapshotTour.overview),
-          reviewed_contexts: buildReviewedContexts(snapshotTour, filePath),
-          session_id: entry.walkthrough?.session_id ?? snapshotTour.overview?.session_id ?? null,
+          pr_goal_context: prGoalContext,
+          reviewed_contexts: buildReviewedContexts(snapshotTour, filePath, resolvedCommitOid),
+          session_id:
+            entry.walkthrough?.session_id ??
+            commitWalkthrough?.session_id ??
+            snapshotTour.overview?.session_id ??
+            null,
           provider,
           model_id: modelId,
           effort,
@@ -686,8 +823,17 @@ export function App() {
         if (tourRunIdRef.current !== runId) return;
         setTourState((prev) => {
           if (!prev) return prev;
-          const updated = applyFileWalkthroughResult(prev, filePath, walkthrough);
-          if (updated.activeStep.kind === "file" && updated.activeStep.filePath === filePath) {
+          const updated = applyFileWalkthroughResult(
+            prev,
+            filePath,
+            walkthrough,
+            resolvedCommitOid,
+          );
+          if (
+            updated.activeStep.kind === "file" &&
+            updated.activeStep.filePath === filePath &&
+            (updated.activeStep.commitOid ?? null) === (resolvedCommitOid ?? null)
+          ) {
             const firstHunk = walkthrough.hunks[0];
             if (firstHunk) {
               setSelectedAnchor(firstHunk.anchor);
@@ -702,7 +848,15 @@ export function App() {
       } catch (err) {
         if (tourRunIdRef.current !== runId) return;
         setTourState((prev) =>
-          prev ? setFileWalkthroughLoading(prev, filePath, false, formatBriefingError(err)) : prev,
+          prev
+            ? setFileWalkthroughLoading(
+                prev,
+                filePath,
+                false,
+                formatBriefingError(err),
+                resolvedCommitOid,
+              )
+            : prev,
         );
       }
     },
@@ -713,6 +867,7 @@ export function App() {
     async (params: {
       scope: BriefingScopeOptions;
       mode: BriefingGenerationMode;
+      granularity: BriefingGranularity;
       selectedGhItem: GhContextItem | null;
     }) => {
       if (!repo || !isTauriRuntime()) {
@@ -725,6 +880,7 @@ export function App() {
       const runId = ++tourRunIdRef.current;
       setBriefingScope(params.scope);
       setBriefingMode(params.mode);
+      setBriefingGranularity(params.granularity);
       setSelectedGhItem(params.selectedGhItem);
       setBriefingOpen(false);
       setScreen("diff");
@@ -748,6 +904,7 @@ export function App() {
           // Preserve active target if remote PR ref resolution fails.
         }
       }
+      tourRootTargetRef.current = effectiveTarget;
 
       try {
         const overview = await invokeGeneratePrOverview({
@@ -759,7 +916,7 @@ export function App() {
             params.selectedGhItem?.kind === "pull_request" ? params.selectedGhItem.number : null,
           scope: params.scope,
           mode: params.mode,
-          granularity: "by_file",
+          granularity: params.granularity,
           provider,
           model_id: modelId,
           effort,
@@ -776,24 +933,56 @@ export function App() {
         setPrOverviewLoading(false);
         syncDiffToTourStep(initialTour);
 
-        const firstFile = findFirstActiveFilePath(initialTour);
-        if (firstFile) {
-          setControlledDiffSelection({ kind: "file", filePath: firstFile });
-        }
+        if (params.granularity === "by_file") {
+          const firstFile = findFirstActiveFilePath(initialTour);
+          if (firstFile && !params.scope.include_pr_overview) {
+            setControlledDiffSelection({ kind: "file", filePath: firstFile });
+          }
 
-        if (params.mode === "eager_all" && params.scope.include_file_guide) {
+          if (params.mode === "eager_all" && params.scope.include_file_guide) {
+            void (async () => {
+              for (const path of initialTour.fileOrderPaths) {
+                if (tourRunIdRef.current !== runId) return;
+                const current = tourStateRef.current;
+                const entry = current?.filesByPath[path];
+                if (!entry || entry.skipped || entry.walkthrough) continue;
+                await generateWalkthroughForFile(
+                  path,
+                  params.scope.include_hunk_walkthrough,
+                  runId,
+                  effectiveTarget,
+                  null,
+                );
+              }
+            })();
+          }
+        } else if (params.mode === "eager_all") {
           void (async () => {
-            for (const path of initialTour.fileOrderPaths) {
+            for (const commitOid of initialTour.commitOrderOids) {
               if (tourRunIdRef.current !== runId) return;
               const current = tourStateRef.current;
-              const entry = current?.filesByPath[path];
-              if (!entry || entry.skipped || entry.walkthrough) continue;
-              await generateWalkthroughForFile(
-                path,
-                params.scope.include_hunk_walkthrough,
-                runId,
-                effectiveTarget,
-              );
+              const cEntry = current?.commitsByOid[commitOid];
+              if (!cEntry || cEntry.skipped) continue;
+              if (!cEntry.walkthrough) {
+                await generateWalkthroughForCommit(commitOid, runId, effectiveTarget);
+              }
+              if (tourRunIdRef.current !== runId) return;
+              if (params.scope.include_file_guide) {
+                const updatedEntry = tourStateRef.current?.commitsByOid[commitOid];
+                if (!updatedEntry) continue;
+                for (const filePath of updatedEntry.fileOrderPaths) {
+                  if (tourRunIdRef.current !== runId) return;
+                  const fEntry = updatedEntry.filesByPath[filePath];
+                  if (!fEntry || fEntry.skipped || fEntry.walkthrough) continue;
+                  await generateWalkthroughForFile(
+                    filePath,
+                    params.scope.include_hunk_walkthrough,
+                    runId,
+                    { kind: "commit", oid: commitOid },
+                    commitOid,
+                  );
+                }
+              }
             }
           })();
         }
@@ -803,18 +992,33 @@ export function App() {
         setPrOverviewError(formatBriefingError(err));
       }
     },
-    [repo, diffTarget, provider, modelId, effort, syncDiffToTourStep, generateWalkthroughForFile],
+    [
+      repo,
+      diffTarget,
+      provider,
+      modelId,
+      effort,
+      syncDiffToTourStep,
+      generateWalkthroughForCommit,
+      generateWalkthroughForFile,
+    ],
   );
 
   const handleSelectTourTrailStep = useCallback(
     (step: TourTrailStep) => {
       if (!tourState) return;
-      const next =
-        step.kind === "overview"
-          ? selectTourStep(tourState, { kind: "overview" })
-          : step.filePath
-            ? selectTourStep(tourState, { kind: "file", filePath: step.filePath })
-            : tourState;
+      let next = tourState;
+      if (step.kind === "overview") {
+        next = selectTourStep(tourState, { kind: "overview" });
+      } else if (step.kind === "commit_overview" && step.commitOid) {
+        next = selectTourStep(tourState, { kind: "commit_overview", commitOid: step.commitOid });
+      } else if (step.filePath) {
+        next = selectTourStep(tourState, {
+          kind: "file",
+          filePath: step.filePath,
+          commitOid: step.commitOid ?? null,
+        });
+      }
       syncDiffToTourStep(next);
     },
     [tourState, syncDiffToTourStep],
@@ -835,6 +1039,12 @@ export function App() {
   const handleSkipCurrentFile = useCallback(() => {
     if (!tourState) return;
     const next = skipCurrentTourFileAndAdvance(tourState);
+    syncDiffToTourStep(next);
+  }, [tourState, syncDiffToTourStep]);
+
+  const handleSkipCurrentCommit = useCallback(() => {
+    if (!tourState) return;
+    const next = skipCurrentTourCommitAndAdvance(tourState);
     syncDiffToTourStep(next);
   }, [tourState, syncDiffToTourStep]);
 
@@ -916,7 +1126,10 @@ export function App() {
 
   const activeTourFileEntry = useMemo(() => {
     if (!tourState?.isOpen || tourState.activeStep.kind !== "file") return null;
-    return tourState.filesByPath[tourState.activeStep.filePath] ?? null;
+    const { filePath, commitOid } = tourState.activeStep;
+    return commitOid
+      ? (tourState.commitsByOid[commitOid]?.filesByPath[filePath] ?? null)
+      : (tourState.filesByPath[filePath] ?? null);
   }, [tourState]);
 
   const activeTourHunk = useMemo<HunkWalkthroughGuide | null>(() => {
@@ -1103,6 +1316,7 @@ export function App() {
         onSelectStep={handleSelectTourTrailStep}
         onMarkReviewed={handleMarkCurrentReviewed}
         onSkipCurrentFile={handleSkipCurrentFile}
+        onSkipCurrentCommit={handleSkipCurrentCommit}
         onPrev={() => handleNavigateTour("prev")}
         onNext={() => handleNavigateTour("next")}
         onOpenPrCompletion={
@@ -1123,6 +1337,7 @@ export function App() {
     handleSelectTourTrailStep,
     handleMarkCurrentReviewed,
     handleSkipCurrentFile,
+    handleSkipCurrentCommit,
     handleNavigateTour,
     ghItems,
     handleOpenPrCompletion,
@@ -1139,6 +1354,7 @@ export function App() {
             void handleStartWalkthrough({
               scope: briefingScope,
               mode: briefingMode,
+              granularity: briefingGranularity,
               selectedGhItem,
             })
           }
@@ -1156,10 +1372,16 @@ export function App() {
         const entry = tourState.filesByPath[path];
         if (entry) skippedByPath[path] = entry.skipped;
       }
+      const skippedByCommitOid: Record<string, boolean> = {};
+      for (const oid of tourState.commitOrderOids) {
+        const entry = tourState.commitsByOid[oid];
+        if (entry) skippedByCommitOid[oid] = entry.skipped;
+      }
       return (
         <PrOverviewGuidePanel
           overview={tourState.overview}
           skippedByPath={skippedByPath}
+          skippedByCommitOid={skippedByCommitOid}
           onToggleSkipFile={(filePath) =>
             setTourState((prev) => (prev ? toggleTourFileSkip(prev, filePath) : prev))
           }
@@ -1167,7 +1389,46 @@ export function App() {
             const next = selectTourStep(tourState, { kind: "file", filePath });
             syncDiffToTourStep(next);
           }}
+          onToggleSkipCommit={(commitOid) =>
+            setTourState((prev) => (prev ? toggleTourCommitSkip(prev, commitOid) : prev))
+          }
+          onSelectCommit={(commitOid) => {
+            const next = selectTourStep(tourState, { kind: "commit_overview", commitOid });
+            syncDiffToTourStep(next);
+          }}
           onConfirmOverviewAndStart={handleConfirmOverviewAndStart}
+        />
+      );
+    }
+
+    if (tourState.activeStep.kind === "commit_overview") {
+      const { commitOid } = tourState.activeStep;
+      const commitEntry = tourState.commitsByOid[commitOid];
+      if (!commitEntry) return undefined;
+      const commitSkippedByPath: Record<string, boolean> = {};
+      for (const path of commitEntry.fileOrderPaths) {
+        const fileEntry = commitEntry.filesByPath[path];
+        if (fileEntry) commitSkippedByPath[path] = fileEntry.skipped;
+      }
+      return (
+        <CommitOverviewGuidePanel
+          commitStep={commitEntry.step}
+          walkthrough={commitEntry.walkthrough}
+          reviewedCommitsCount={buildReviewedCommitsContext(tourState, commitOid).length}
+          skippedByPath={commitSkippedByPath}
+          loading={commitEntry.loading}
+          error={commitEntry.error}
+          onGenerate={() => void generateWalkthroughForCommit(commitOid)}
+          onRetry={() => void generateWalkthroughForCommit(commitOid)}
+          onSkipCommit={handleSkipCurrentCommit}
+          onToggleSkipFile={(filePath) =>
+            setTourState((prev) => (prev ? toggleTourFileSkip(prev, filePath, commitOid) : prev))
+          }
+          onSelectFile={(filePath) => {
+            const next = selectTourStep(tourState, { kind: "file", filePath, commitOid });
+            syncDiffToTourStep(next);
+          }}
+          onConfirmCommitAndStart={handleConfirmOverviewAndStart}
         />
       );
     }
@@ -1176,8 +1437,10 @@ export function App() {
       return undefined;
     }
 
-    const { filePath } = tourState.activeStep;
-    const entry = tourState.filesByPath[filePath];
+    const { filePath, commitOid } = tourState.activeStep;
+    const entry = commitOid
+      ? tourState.commitsByOid[commitOid]?.filesByPath[filePath]
+      : tourState.filesByPath[filePath];
     if (!entry) return undefined;
 
     if (entry.walkthrough) {
@@ -1187,14 +1450,16 @@ export function App() {
           loadingHunks={entry.loading}
           onRequestHunkGeneration={
             tourState.scope.include_hunk_walkthrough
-              ? () => void generateWalkthroughForFile(filePath, true)
+              ? () =>
+                  void generateWalkthroughForFile(filePath, true, undefined, undefined, commitOid)
               : undefined
           }
         />
       );
     }
 
-    if (diffOnlyFilePaths.has(filePath)) {
+    const skipKey = commitOid ? `${commitOid}::${filePath}` : filePath;
+    if (diffOnlyFilePaths.has(skipKey) || diffOnlyFilePaths.has(filePath)) {
       return undefined;
     }
 
@@ -1202,17 +1467,25 @@ export function App() {
       <OnDemandFilePromptCard
         filePath={filePath}
         reason={entry.step.reason}
-        reviewedCount={buildReviewedContexts(tourState, filePath).length}
+        reviewedCount={buildReviewedContexts(tourState, filePath, commitOid).length}
         loading={entry.loading}
         error={entry.error}
         onGenerateFull={() =>
-          void generateWalkthroughForFile(filePath, tourState.scope.include_hunk_walkthrough)
+          void generateWalkthroughForFile(
+            filePath,
+            tourState.scope.include_hunk_walkthrough,
+            undefined,
+            undefined,
+            commitOid,
+          )
         }
-        onGenerateFileOnly={() => void generateWalkthroughForFile(filePath, false)}
+        onGenerateFileOnly={() =>
+          void generateWalkthroughForFile(filePath, false, undefined, undefined, commitOid)
+        }
         onSkipFile={() =>
           setDiffOnlyFilePaths((prev) => {
             const next = new Set(prev);
-            next.add(filePath);
+            next.add(skipKey);
             return next;
           })
         }
@@ -1224,11 +1497,14 @@ export function App() {
     tourState,
     briefingScope,
     briefingMode,
+    briefingGranularity,
     selectedGhItem,
     diffOnlyFilePaths,
     handleStartWalkthrough,
     syncDiffToTourStep,
     handleConfirmOverviewAndStart,
+    handleSkipCurrentCommit,
+    generateWalkthroughForCommit,
     generateWalkthroughForFile,
   ]);
 
@@ -1569,6 +1845,8 @@ export function App() {
         onChangeScope={setBriefingScope}
         mode={briefingMode}
         onChangeMode={setBriefingMode}
+        granularity={briefingGranularity}
+        onChangeGranularity={setBriefingGranularity}
         loading={prOverviewLoading}
         error={prOverviewError}
         onStartWalkthrough={handleStartWalkthrough}
@@ -1665,9 +1943,14 @@ export function App() {
             onSelectionChange={(nextSelection) => {
               setControlledDiffSelection(nextSelection);
               if (nextSelection.kind === "file" && tourState?.isOpen) {
+                const activeCommitOid =
+                  tourState.activeStep.kind === "overview"
+                    ? null
+                    : (tourState.activeStep.commitOid ?? null);
                 const updated = selectTourStep(tourState, {
                   kind: "file",
                   filePath: nextSelection.filePath,
+                  commitOid: activeCommitOid,
                 });
                 setTourState(updated);
               }
