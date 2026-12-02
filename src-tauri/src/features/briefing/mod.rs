@@ -28,10 +28,12 @@ use self::gh::{
 };
 use self::prompt::{
     briefing_json_schema, build_briefing_prompts, build_file_walkthrough_prompts,
-    build_pr_overview_prompts, build_review_question_prompts, build_send_fix_prompts,
-    build_send_fix_result, default_source_label, extract_file_hunks, file_walkthrough_json_schema,
-    parse_file_walkthrough_response, parse_pr_overview_response, parse_review_briefing_response,
-    parse_voice_review_reply, pr_overview_json_schema, voice_review_json_schema,
+    build_pr_overview_prompts, build_refine_voice_draft_prompts, build_review_question_prompts,
+    build_send_fix_prompts, build_send_fix_result, default_source_label, extract_file_hunks,
+    file_walkthrough_json_schema, parse_file_walkthrough_response, parse_pr_overview_response,
+    parse_review_briefing_response, parse_voice_draft_refinement_response,
+    parse_voice_review_reply, pr_overview_json_schema, voice_draft_refinement_json_schema,
+    voice_review_json_schema,
 };
 
 /// Phase 3: resolve a PR number to a concrete `DiffTarget` via local refs or `gh` CLI.
@@ -343,20 +345,60 @@ pub async fn refine_voice_draft(
 pub(crate) fn refine_voice_draft_sync(
     request: RefineVoiceDraftRequest,
 ) -> Result<RefineVoiceDraftResult, AppError> {
-    let trimmed = request.raw_text.trim();
-    if trimmed.is_empty() {
+    let provider = create_provider(request.provider);
+    refine_voice_draft_with_provider(request, provider.as_ref())
+}
+
+pub(crate) fn refine_voice_draft_with_provider(
+    request: RefineVoiceDraftRequest,
+    provider: &dyn AiProvider,
+) -> Result<RefineVoiceDraftResult, AppError> {
+    let trimmed_raw = request.raw_text.trim();
+    if trimmed_raw.is_empty() {
         return Err(AppError::IoError(
             "整形する音声テキストが空です。".to_string(),
         ));
     }
-    let (_fast_model, _fast_effort) = crate::features::ai_providers::resolve_fast_refinement_model(
+
+    let (used_model_id, used_effort) = crate::features::ai_providers::resolve_fast_refinement_model(
         request.provider,
         &request.model_id,
         &request.available_model_ids,
     );
-    Err(AppError::NotImplemented(
-        "refine_voice_draft pending implementation".to_string(),
-    ))
+
+    let effective_repo_path = if request.repo_path.trim().is_empty() {
+        std::env::current_dir()
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| std::env::temp_dir().to_string_lossy().into_owned())
+    } else {
+        request.repo_path.trim().to_string()
+    };
+
+    let (system_prompt, prompt) = build_refine_voice_draft_prompts(&request);
+    let response = provider.execute_prompt(&ProviderPromptRequest {
+        repo_path: effective_repo_path,
+        model_id: used_model_id.clone(),
+        effort: used_effort,
+        prompt,
+        system_prompt: Some(system_prompt),
+        session_id: None,
+        json_schema: Some(voice_draft_refinement_json_schema()),
+        allow_edits: false,
+    })?;
+
+    let refined_text = parse_voice_draft_refinement_response(&response.text, trimmed_raw);
+
+    let span = tracing::Span::current();
+    span.record("used_model_id", used_model_id.as_str());
+    span.record("refined_chars", refined_text.chars().count());
+
+    Ok(RefineVoiceDraftResult {
+        refined_text,
+        used_model_id,
+        used_effort,
+    })
 }
 
 pub(crate) fn generate_pr_overview_with_deps(

@@ -7,8 +7,9 @@ use crate::contracts::{
     AppError, BriefingGenerationMode, BriefingHighlight, BriefingRequest, CallPathStep, CodeAnchor,
     DiffRowKind, DiffTarget, FileChangeStatus, FileStepPriority, FileWalkthroughBriefing,
     FileWalkthroughRequest, FullFileDiff, GhItemKind, HunkWalkthroughGuide, ModuleDiffStream,
-    PrOverviewBriefing, PrOverviewRequest, RecommendedFileStep, ReviewBriefing, SendFixRequest,
-    SendFixResult, SplitDiffRow, VoiceReviewReply, VoiceReviewRequest,
+    PrOverviewBriefing, PrOverviewRequest, RecommendedFileStep, RefineVoiceDraftRequest,
+    ReviewBriefing, SendFixRequest, SendFixResult, SplitDiffRow, VoiceDraftKind, VoiceReviewReply,
+    VoiceReviewRequest,
 };
 use crate::features::briefing::gh::GhItemDetail;
 
@@ -48,6 +49,12 @@ struct RawVoiceReviewOutput {
     answer: Option<String>,
     #[serde(default)]
     suggested_fix_summary: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawVoiceDraftRefinementOutput {
+    #[serde(default)]
+    refined_text: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -208,6 +215,18 @@ pub(crate) fn voice_review_json_schema() -> String {
         "properties": {
             "answer": { "type": "string" },
             "suggested_fix_summary": { "type": ["string", "null"] }
+        }
+    })
+    .to_string()
+}
+
+pub(crate) fn voice_draft_refinement_json_schema() -> String {
+    serde_json::json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["refined_text"],
+        "properties": {
+            "refined_text": { "type": "string" }
         }
     })
     .to_string()
@@ -1618,6 +1637,238 @@ pub(crate) fn build_send_fix_result(raw_text: &str, session_id: Option<String>) 
         session_id,
         applied: true,
     }
+}
+
+/// Build system and user prompts tailored to `VoiceDraftKind` without logging transcript or path content.
+#[tracing::instrument(
+    skip_all,
+    fields(
+        kind = ?request.kind,
+        has_file_path = request.file_path.as_deref().is_some_and(|p| !p.trim().is_empty()),
+        has_anchor = request.anchor.is_some(),
+        raw_chars = request.raw_text.trim().chars().count(),
+        prompt_chars = tracing::field::Empty
+    )
+)]
+pub(crate) fn build_refine_voice_draft_prompts(
+    request: &RefineVoiceDraftRequest,
+) -> (String, String) {
+    let (kind_label, kind_guidance) = match request.kind {
+        VoiceDraftKind::CodeComment => (
+            "GitHub コードインラインレビューコメント",
+            "音声認識の誤変換やフィラー（「えーと」「あのー」など）を自然な技術表現へ直し、\
+             GitHub のコードインラインレビューコメントとしてそのまま投稿できる簡潔で丁寧な日本語の本文に整えてください。\
+             元の発話に無い事実・仕様・コード例は絶対に捏造しないでください。",
+        ),
+        VoiceDraftKind::PrReply => (
+            "PR レビュー総評・返信コメント",
+            "口語の言い淀みやフィラーを取り除き、Pull Request の総評コメントや返信として\
+             相手が要点をすぐ読み取れる自然な日本語に整えてください。\
+             元の発話に含まれない判断・確認結果・事実は捏造しないでください。",
+        ),
+        VoiceDraftKind::AiQuestion => (
+            "AI アシスタントへの質問・修正指示",
+            "音声の言い淀みやフィラーを取り除き、AI アシスタントへ渡す質問または修正指示として\
+             対象と確認したい要点・依頼内容が明確に伝わる簡潔な文章に整えてください。\
+             元の発話に無い前提や要求を付け足さないでください。",
+        ),
+        VoiceDraftKind::CommitMessage => (
+            "日本語コミットメッセージ",
+            "フィラーや話し言葉を取り除き、日本語の Git コミットメッセージに整えてください。\
+             1行目に変更の要点を簡潔な体言止め／要約文で書き、補足が必要な場合のみ1行空けて本文を続けてください。\
+             元の発話に含まれない変更内容やファイル名は捏造しないでください。",
+        ),
+    };
+
+    let system_prompt = format!(
+        "あなたは音声認識テキストを自然な文章へ整える編集アシスタントです。\n\
+         用途: {kind_label}\n\
+         方針: {kind_guidance}\n\
+         出力は必ず指定の JSON スキーマ {{\"refined_text\": \"...\"}} に従い、\
+         `refined_text` の中に余計な前置き（「はい、〜」「以下が整形結果です」など）や説明を入れないでください。"
+    );
+
+    let mut prompt = String::new();
+    let _ = writeln!(prompt, "# 音声テキスト整形依頼");
+    let _ = writeln!(prompt, "- 用途: {kind_label}");
+
+    if let Some(anchor) = &request.anchor {
+        let line_label = if anchor.start_line < anchor.end_line {
+            format!("L{}-L{}", anchor.start_line, anchor.end_line)
+        } else {
+            format!("L{}", anchor.start_line)
+        };
+        let _ = writeln!(prompt, "- 対象箇所: `{}` ({line_label})", anchor.file_path);
+    }
+    if let Some(file_path) = request
+        .file_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        let same_as_anchor = request
+            .anchor
+            .as_ref()
+            .is_some_and(|a| a.file_path.trim() == file_path);
+        if !same_as_anchor {
+            let _ = writeln!(prompt, "- 対象ファイル: `{file_path}`");
+        }
+    }
+
+    let _ = writeln!(
+        prompt,
+        "\n## 音声認識の生テキスト\n{}",
+        request.raw_text.trim()
+    );
+    let _ = writeln!(
+        prompt,
+        "\n## 出力形式\nJSON オブジェクト {{\"refined_text\": \"整形後の本文\"}} のみを返してください。"
+    );
+
+    tracing::Span::current().record("prompt_chars", prompt.len());
+    (system_prompt, prompt)
+}
+
+/// Extract `refined_text` from JSON or safely strip wrapper fences/AI preambles, falling back to raw text.
+#[tracing::instrument(
+    skip_all,
+    fields(
+        raw_chars = raw.len(),
+        parsed_json = tracing::field::Empty,
+        used_fallback = tracing::field::Empty
+    )
+)]
+pub(crate) fn parse_voice_draft_refinement_response(raw: &str, fallback_raw_text: &str) -> String {
+    let fallback = fallback_raw_text.trim().to_string();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        tracing::Span::current().record("parsed_json", false);
+        tracing::Span::current().record("used_fallback", true);
+        return fallback;
+    }
+
+    if let Some(parsed) = extract_json_candidate(trimmed)
+        .and_then(|json| serde_json::from_str::<RawVoiceDraftRefinementOutput>(&json).ok())
+    {
+        if let Some(refined) = parsed.refined_text.as_deref() {
+            let cleaned = cleanup_refined_draft_text(refined);
+            if !cleaned.is_empty() {
+                tracing::Span::current().record("parsed_json", true);
+                tracing::Span::current().record("used_fallback", false);
+                return cleaned;
+            }
+        }
+    }
+
+    tracing::Span::current().record("parsed_json", false);
+    let cleaned = cleanup_refined_draft_text(trimmed);
+    let looks_like_broken_json = cleaned.starts_with('{') && cleaned.contains("\"refined_text\"");
+    if cleaned.is_empty() || looks_like_broken_json {
+        tracing::Span::current().record("used_fallback", true);
+        fallback
+    } else {
+        tracing::Span::current().record("used_fallback", false);
+        cleaned
+    }
+}
+
+fn cleanup_refined_draft_text(text: &str) -> String {
+    let mut current = strip_outer_prose_fence(text.trim());
+    current = strip_leading_ai_preambles(current);
+    current = strip_outer_prose_fence(current);
+    current = strip_leading_ai_preambles(current);
+    current.trim().to_string()
+}
+
+fn strip_outer_prose_fence(text: &str) -> &str {
+    let trimmed = text.trim();
+    let Some(after_open) = trimmed.strip_prefix("```") else {
+        return trimmed;
+    };
+    let Some(nl_idx) = after_open.find('\n') else {
+        return trimmed;
+    };
+    let lang_tag = after_open[..nl_idx].trim();
+    let is_prose_fence = lang_tag.is_empty()
+        || matches!(
+            lang_tag.to_ascii_lowercase().as_str(),
+            "text" | "txt" | "markdown" | "md" | "plaintext"
+        );
+    if !is_prose_fence {
+        return trimmed;
+    }
+    let body_and_close = &after_open[nl_idx + 1..];
+    if let Some(inner) = body_and_close.strip_suffix("```") {
+        if !inner.contains("```") {
+            return inner.trim();
+        }
+    }
+    trimmed
+}
+
+fn strip_leading_ai_preambles(text: &str) -> &str {
+    let mut current = text.trim();
+    loop {
+        if let Some((first_line, rest)) = current.split_once('\n') {
+            let first = first_line.trim();
+            if first.is_empty() {
+                current = rest.trim_start();
+                continue;
+            }
+            if is_preamble_line(first, !rest.trim().is_empty()) {
+                current = rest.trim_start();
+                continue;
+            }
+        } else if is_preamble_line(current, false) {
+            return "";
+        }
+        break;
+    }
+    current
+}
+
+fn is_preamble_line(line: &str, has_following_content: bool) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if matches!(trimmed, "はい" | "はい。" | "はい、" | "はい:" | "はい：") {
+        return true;
+    }
+    let after_hai = ["はい、", "はい。", "はい:", "はい："]
+        .iter()
+        .find_map(|p| trimmed.strip_prefix(p))
+        .map(str::trim_start)
+        .unwrap_or(trimmed);
+    let lower = after_hai.to_ascii_lowercase();
+    let strong_meta_prefixes = [
+        "承知しました",
+        "承知いたしました",
+        "かしこまりました",
+        "以下が整形",
+        "以下に整形",
+        "以下は整形",
+        "以下の通り",
+        "整形結果",
+        "整形後のテキスト",
+        "整形したテキスト",
+        "sure,",
+        "here is the refined",
+        "here's the refined",
+    ];
+    if strong_meta_prefixes
+        .iter()
+        .any(|p| after_hai.starts_with(p) || lower.starts_with(p))
+    {
+        return true;
+    }
+    if has_following_content {
+        let soft_prefixes = ["はい、", "はい。", "はい:", "はい："];
+        if soft_prefixes.iter().any(|p| trimmed.starts_with(p)) {
+            return true;
+        }
+    }
+    false
 }
 
 fn summarize_file_overview(stream: &ModuleDiffStream) -> String {

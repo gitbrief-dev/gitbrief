@@ -15,7 +15,7 @@ use super::parser::{
 };
 use super::{
     create_provider, create_provider_with_runner, list_ai_providers_with_runner,
-    ProviderPromptRequest,
+    resolve_fast_refinement_model, ProviderPromptRequest,
 };
 
 #[derive(Debug, Clone)]
@@ -615,4 +615,72 @@ fn execute_validates_repo_path_and_handles_missing_cli() {
         .execute_prompt(&req)
         .expect_err("missing CLI must return ProviderUnavailable");
     assert!(matches!(err, AppError::ProviderUnavailable(_)));
+}
+
+#[test]
+fn resolve_fast_refinement_model_picks_lightweight_candidates_and_low_effort() {
+    // Agy: prefers gemini-4-hydrogen-low even when gemini-4-neon-high is selected.
+    let agy_models = vec![
+        "gemini-4-neon-high".to_string(),
+        "gemini-4-hydrogen-medium".to_string(),
+        "gemini-4-hydrogen-low".to_string(),
+    ];
+    let (model, effort) =
+        resolve_fast_refinement_model(AiProviderKind::Agy, "gemini-4-neon-high", &agy_models);
+    assert_eq!(model, "gemini-4-hydrogen-low");
+    assert_eq!(effort, EffortLevel::Low);
+
+    // Agy fallback to flash / default when hydrogen is absent or available list is empty.
+    let (agy_flash, agy_flash_effort) = resolve_fast_refinement_model(
+        AiProviderKind::Agy,
+        "gemini-4-neon-high",
+        &["gemini-4-neon-high".into(), "gemini-2.5-flash".into()],
+    );
+    assert_eq!(agy_flash, "gemini-2.5-flash");
+    assert_eq!(agy_flash_effort, EffortLevel::Low);
+
+    let (agy_empty_default, _) = resolve_fast_refinement_model(AiProviderKind::Agy, "   ", &[]);
+    assert_eq!(agy_empty_default, "gemini-4-hydrogen-low");
+
+    let (agy_fallback, _) = resolve_fast_refinement_model(AiProviderKind::Agy, "custom-model", &[]);
+    assert_eq!(agy_fallback, "custom-model");
+
+    // Claude: prefers haiku over sonnet/opus and defaults to "haiku" when list is empty.
+    let (claude_model, claude_effort) = resolve_fast_refinement_model(
+        AiProviderKind::Claude,
+        "claude-opus-4-5",
+        &[
+            "claude-opus-4-5".into(),
+            "claude-sonnet-4-5".into(),
+            "claude-haiku-4-5".into(),
+        ],
+    );
+    assert_eq!(claude_model, "claude-haiku-4-5");
+    assert_eq!(claude_effort, EffortLevel::Low);
+
+    let (claude_empty, claude_empty_effort) =
+        resolve_fast_refinement_model(AiProviderKind::Claude, "claude-opus-4-5", &[]);
+    assert_eq!(claude_empty, "haiku");
+    assert_eq!(claude_empty_effort, EffortLevel::Low);
+
+    // Codex: prefers mini/nano/codex lightweight candidates and always fixes EffortLevel::Low.
+    let (codex_mini, codex_mini_effort) = resolve_fast_refinement_model(
+        AiProviderKind::Codex,
+        "gpt-5.4",
+        &["gpt-5.4".into(), "gpt-5.4-mini".into()],
+    );
+    assert_eq!(codex_mini, "gpt-5.4-mini");
+    assert_eq!(codex_mini_effort, EffortLevel::Low);
+
+    let (codex_codex, _) = resolve_fast_refinement_model(
+        AiProviderKind::Codex,
+        "gpt-5.4",
+        &["gpt-5.4".into(), "gpt-5.3-codex".into()],
+    );
+    assert_eq!(codex_codex, "gpt-5.3-codex");
+
+    let (codex_empty, codex_empty_effort) =
+        resolve_fast_refinement_model(AiProviderKind::Codex, "", &[]);
+    assert_eq!(codex_empty, "codex");
+    assert_eq!(codex_empty_effort, EffortLevel::Low);
 }
