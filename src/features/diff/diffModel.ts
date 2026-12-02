@@ -1,4 +1,5 @@
 import type {
+  ChangedModuleSummary,
   CodeAnchor,
   DiffRowKind,
   DiffTarget,
@@ -9,9 +10,15 @@ import type {
   ModuleDiffStream,
   SplitDiffRow,
   TokenSpan,
+  WorkingTreeFile,
 } from "../../generated/bindings";
 
 export type DiffLayoutMode = "split" | "unified";
+
+export type ModuleSelection =
+  | { kind: "all" }
+  | { kind: "module"; modulePath: string }
+  | { kind: "file"; filePath: string };
 
 export const FILE_HEADER_HEIGHT = 36;
 export const DIFF_ROW_HEIGHT = 22;
@@ -890,4 +897,137 @@ export function estimateFlattenedItemHeight(item: FlattenedDiffItem): number {
     case "unified-row":
       return DIFF_ROW_HEIGHT;
   }
+}
+
+/**
+ * Splits a repository-relative file path into `(modulePath, fileName)` matching backend rules.
+ */
+export function splitModuleAndName(path: string): { modulePath: string; fileName: string } {
+  const normalized = path.replace(/\\/g, "/");
+  const lastSlash = normalized.lastIndexOf("/");
+  if (lastSlash === -1) {
+    return { modulePath: ".", fileName: normalized };
+  }
+  const parent = normalized.slice(0, lastSlash);
+  const fileName = normalized.slice(lastSlash + 1);
+  return {
+    modulePath: parent.length > 0 ? parent : ".",
+    fileName,
+  };
+}
+
+function compareCatalogFiles(a: FullFileDiff, b: FullFileDiff): number {
+  const modCmp = a.module_path.localeCompare(b.module_path);
+  return modCmp !== 0 ? modCmp : a.path.localeCompare(b.path);
+}
+
+/**
+ * Converts lightweight `WorkingTreeFile` entries into `FullFileDiff` catalog skeletons
+ * so the MODULES sidebar can render without eagerly diffing all files.
+ */
+export function workingTreeFilesToCatalog(files: readonly WorkingTreeFile[]): FullFileDiff[] {
+  return files
+    .map((file): FullFileDiff => {
+      const { modulePath, fileName } = splitModuleAndName(file.path);
+      return {
+        path: file.path,
+        old_path: file.old_path ?? null,
+        module_path: modulePath,
+        file_name: fileName,
+        status: file.status,
+        is_binary: file.is_binary,
+        old_line_count: 0,
+        new_line_count: 0,
+        additions: 0,
+        deletions: 0,
+        hidden_lines: 0,
+        rows: [],
+      };
+    })
+    .sort(compareCatalogFiles);
+}
+
+/**
+ * Flattens lightweight `ChangedModuleSummary[]` from CommitDetail / RangeDetail into
+ * `FullFileDiff` catalog skeletons preserving per-file addition/deletion counts.
+ */
+export function changedModulesToCatalog(modules: readonly ChangedModuleSummary[]): FullFileDiff[] {
+  const files: FullFileDiff[] = [];
+  for (const mod of modules) {
+    for (const file of mod.files) {
+      files.push({
+        path: file.path,
+        old_path: file.old_path ?? null,
+        module_path: file.module_path || mod.module_path || ".",
+        file_name: file.file_name,
+        status: file.status,
+        is_binary: file.is_binary,
+        old_line_count: 0,
+        new_line_count: 0,
+        additions: file.additions,
+        deletions: file.deletions,
+        hidden_lines: 0,
+        rows: [],
+      });
+    }
+  }
+  return files.sort(compareCatalogFiles);
+}
+
+/**
+ * Merges loaded `FullFileDiff` entries (with real additions/deletions/line counts)
+ * into an existing lightweight catalog without dropping unloaded files.
+ */
+export function mergeLoadedFilesIntoCatalog(
+  catalog: readonly FullFileDiff[],
+  loadedFiles: readonly FullFileDiff[],
+): FullFileDiff[] {
+  if (catalog.length === 0) return [...loadedFiles];
+  if (loadedFiles.length === 0) return [...catalog];
+  const byPath = new Map(loadedFiles.map((file) => [file.path, file]));
+  let changed = false;
+  const merged = catalog.map((item) => {
+    const loaded = byPath.get(item.path);
+    if (!loaded) return item;
+    changed = true;
+    return loaded;
+  });
+  return changed ? merged : [...catalog];
+}
+
+/**
+ * Resolves the default initial sidebar selection for a Diff target:
+ * prefers `selectedAnchor.file_path` (file or module), otherwise picks the first single file.
+ */
+export function resolvePreferredInitialSelection(
+  catalog: readonly FullFileDiff[],
+  selectedAnchor?: CodeAnchor | null,
+): ModuleSelection {
+  if (catalog.length === 0) {
+    return { kind: "all" };
+  }
+  const preferredPath = selectedAnchor?.file_path?.trim();
+  if (preferredPath) {
+    if (catalog.some((file) => file.path === preferredPath)) {
+      return { kind: "file", filePath: preferredPath };
+    }
+    if (catalog.some((file) => file.module_path === preferredPath)) {
+      return { kind: "module", modulePath: preferredPath };
+    }
+  }
+  return { kind: "file", filePath: catalog[0].path };
+}
+
+/**
+ * Builds an empty `ModuleDiffStream` for targets with zero changed files.
+ */
+export function createEmptyDiffStream(target: DiffTarget): ModuleDiffStream {
+  return {
+    target,
+    files: [],
+    total_rows: 0,
+    total_additions: 0,
+    total_deletions: 0,
+    minimap: [],
+  };
 }

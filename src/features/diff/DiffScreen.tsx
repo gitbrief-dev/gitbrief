@@ -34,9 +34,11 @@ import {
 } from "../../generated/bindings";
 import { DiffMinimap } from "./DiffMinimap";
 import {
+  changedModulesToCatalog,
   computeMinimapLayout,
   computeUpdatedAnchor,
   computeViewportBand,
+  createEmptyDiffStream,
   type DiffLayoutMode,
   estimateFlattenedItemHeight,
   FILE_HEADER_HEIGHT,
@@ -46,11 +48,14 @@ import {
   formatDiffTargetLabel,
   getFileStatusMeta,
   isLineInAnchor,
+  mergeLoadedFilesIntoCatalog,
   minimapRatioToVirtualIndex,
   resolveNextChangeBlockIndex,
+  resolvePreferredInitialSelection,
   resolveRowLineNumber,
+  workingTreeFilesToCatalog,
 } from "./diffModel";
-import { type ModuleSelection, ModuleSidebar } from "./ModuleSidebar";
+import { type ModuleSelection, ModuleSidebar, type ModuleTourStepMeta } from "./ModuleSidebar";
 import { SplitDiffRowView, UnifiedDiffRowView } from "./TokenizedLine";
 import { WorkingTreePanel } from "./WorkingTreePanel";
 
@@ -82,6 +87,13 @@ export interface DiffScreenProps {
   onDiscardFile?: (path: string) => void | Promise<void>;
   onCommit?: (message: string, amend: boolean) => void | Promise<void>;
   onStashSave?: (message: string | null, includeUntracked: boolean) => void | Promise<void>;
+  tourStepsByPath?: Record<string, ModuleTourStepMeta>;
+  controlledSelection?: ModuleSelection;
+  onSelectionChange?: (next: ModuleSelection) => void;
+  tourBarSlot?: ReactNode;
+  topBannerSlot?: ReactNode;
+  highlightedAnchor?: CodeAnchor | null;
+  renderHunkAfterAnchorSlot?: (filePath: string, row: SplitDiffRow) => ReactNode;
 }
 
 const DEFAULT_TARGET: DiffTarget = { kind: "working_tree" };
@@ -96,6 +108,30 @@ function formatAppError(err: unknown): string {
     return `${appErr.code}: ${appErr.message}`;
   }
   return String(err);
+}
+
+/**
+ * Loads a lightweight file catalog for the given DiffTarget before fetching single-file diffs.
+ */
+export async function loadTargetDiffCatalog(
+  repoPath: string,
+  target: DiffTarget,
+  workingTreeStatus?: WorkingTreeStatus | null,
+  forceReloadWorkingTree = false,
+): Promise<FullFileDiff[]> {
+  if (target.kind === "working_tree") {
+    if (!forceReloadWorkingTree && workingTreeStatus && workingTreeStatus.repo_path === repoPath) {
+      return workingTreeFilesToCatalog(workingTreeStatus.files);
+    }
+    const status = await commands.getWorkingTreeStatus(repoPath);
+    return workingTreeFilesToCatalog(status.files);
+  }
+  if (target.kind === "commit") {
+    const detail = await commands.getCommitDetail(repoPath, target.oid);
+    return changedModulesToCatalog(detail.modules);
+  }
+  const range = await commands.getRangeDetail(repoPath, target.base_oid, target.head_oid);
+  return changedModulesToCatalog(range.modules);
 }
 
 /**
@@ -128,11 +164,20 @@ export function DiffScreen({
   onDiscardFile,
   onCommit,
   onStashSave,
+  tourStepsByPath,
+  controlledSelection,
+  onSelectionChange,
+  tourBarSlot,
+  topBannerSlot,
+  highlightedAnchor,
+  renderHunkAfterAnchorSlot,
 }: DiffScreenProps) {
   const effectiveTarget = target ?? DEFAULT_TARGET;
   const targetKey = JSON.stringify(effectiveTarget);
+  const repoTargetKey = repo ? `${repo.path}::${targetKey}` : "";
 
-  const [selection, setSelection] = useState<ModuleSelection>({ kind: "all" });
+  const [internalSelection, setInternalSelection] = useState<ModuleSelection>({ kind: "all" });
+  const effectiveSelection = controlledSelection ?? internalSelection;
   const [ignoreWhitespace, setIgnoreWhitespace] = useState(false);
   const [hunkOnly, setHunkOnly] = useState(false);
   const [wrapLines, setWrapLines] = useState(initialWrapLines);
@@ -142,15 +187,18 @@ export function DiffScreen({
 
   const [stream, setStream] = useState<ModuleDiffStream | null>(null);
   const [catalogFiles, setCatalogFiles] = useState<FullFileDiff[]>([]);
+  const [readyCatalogKey, setReadyCatalogKey] = useState<string>("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [localReloadCounter, setLocalReloadCounter] = useState(0);
+  const refreshCycleKey = repo ? `${repoTargetKey}::${refreshKey}::${localReloadCounter}` : "";
 
   const [activeFilePath, setActiveFilePath] = useState<string | null>(null);
   const [currentChangeBlock, setCurrentChangeBlock] = useState(0);
   const [viewportBand, setViewportBand] = useState({ topPct: 0, heightPct: 100 });
 
   const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const catalogSeqRef = useRef(0);
   const requestSeqRef = useRef(0);
   const lastJumpNonceRef = useRef<number | null>(null);
   const lastAnchorJumpNonceRef = useRef<number | null>(null);
@@ -161,12 +209,35 @@ export function DiffScreen({
   onChangeBlockStatusRef.current = onChangeBlockStatus;
   const onActiveFileChangeRef = useRef(onActiveFileChange);
   onActiveFileChangeRef.current = onActiveFileChange;
+  const onStreamFilesChangeRef = useRef(onStreamFilesChange);
+  onStreamFilesChangeRef.current = onStreamFilesChange;
+  const onSelectionChangeRef = useRef(onSelectionChange);
+  onSelectionChangeRef.current = onSelectionChange;
   const lastReportedStatusRef = useRef<{ current: number; total: number }>({
     current: -1,
     total: -1,
   });
 
   const activeAnchor = selectedAnchor !== undefined ? selectedAnchor : internalAnchor;
+  const activeAnchorRef = useRef(activeAnchor);
+  activeAnchorRef.current = activeAnchor;
+  const scrollToAnchorRef = useRef<CodeAnchor | null>(scrollToAnchorSignal?.anchor ?? null);
+  scrollToAnchorRef.current = scrollToAnchorSignal?.anchor ?? null;
+  const workingTreeStatusRef = useRef(workingTreeStatus);
+  workingTreeStatusRef.current = workingTreeStatus;
+  const controlledSelectionRef = useRef(controlledSelection);
+  controlledSelectionRef.current = controlledSelection;
+  const internalSelectionRef = useRef(internalSelection);
+  internalSelectionRef.current = internalSelection;
+  const catalogFilesRef = useRef(catalogFiles);
+  catalogFilesRef.current = catalogFiles;
+
+  const updateSelection = useCallback((next: ModuleSelection) => {
+    if (controlledSelectionRef.current === undefined) {
+      setInternalSelection(next);
+    }
+    onSelectionChangeRef.current?.(next);
+  }, []);
 
   const commitAnchor = useCallback(
     (next: CodeAnchor | null) => {
@@ -178,24 +249,16 @@ export function DiffScreen({
     [onSelectAnchor, selectedAnchor],
   );
 
-  // Reset sidebar filter and expanded hunks when repo or target changes.
-  useEffect(() => {
-    const key = `${repo?.path ?? ""}::${targetKey}`;
-    if (prevRepoTargetRef.current !== key) {
-      prevRepoTargetRef.current = key;
-      setSelection({ kind: "all" });
-      setExpandedHunkIds(new Set());
-      setCatalogFiles([]);
-      setStream(null);
-    }
-  }, [repo?.path, targetKey]);
-
-  // Fetch full-module diff from Tauri backend whenever repo/target/filter/whitespace changes.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: targetKey captures effectiveTarget fields without unstable object identity
+  // Resolve lightweight file catalog first and default selection to the first single file.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: targetKey & refreshCycleKey capture target and reload state cleanly
   useEffect(() => {
     if (!repo) {
-      setStream(null);
+      prevRepoTargetRef.current = "";
+      setInternalSelection({ kind: "all" });
+      setExpandedHunkIds(new Set());
       setCatalogFiles([]);
+      setReadyCatalogKey("");
+      setStream(null);
       setError(null);
       setLoading(false);
       return;
@@ -203,6 +266,8 @@ export function DiffScreen({
 
     if (!isTauriEnvironment()) {
       setStream(null);
+      setCatalogFiles([]);
+      setReadyCatalogKey("");
       setLoading(false);
       setError(
         "ローカルリポジトリの Diff 読み込みは Tauri デスクトップ起動時（just dev）に動作します。",
@@ -210,12 +275,95 @@ export function DiffScreen({
       return;
     }
 
+    const catSeq = ++catalogSeqRef.current;
+    const isNewTarget = prevRepoTargetRef.current !== repoTargetKey;
+    if (isNewTarget) {
+      prevRepoTargetRef.current = repoTargetKey;
+      setExpandedHunkIds(new Set());
+      setCatalogFiles([]);
+      setStream(null);
+    }
+
+    setLoading(true);
+    setError(null);
+
+    const applyCatalog = (catalog: FullFileDiff[]) => {
+      if (catalogSeqRef.current !== catSeq) return;
+      setCatalogFiles(catalog);
+
+      if (controlledSelectionRef.current === undefined) {
+        if (isNewTarget) {
+          const initial = resolvePreferredInitialSelection(
+            catalog,
+            scrollToAnchorRef.current ?? activeAnchorRef.current,
+          );
+          setInternalSelection(initial);
+          onSelectionChangeRef.current?.(initial);
+        } else {
+          const cur = internalSelectionRef.current;
+          const stillValid =
+            cur.kind === "all" ||
+            (cur.kind === "file" && catalog.some((f) => f.path === cur.filePath)) ||
+            (cur.kind === "module" && catalog.some((f) => f.module_path === cur.modulePath));
+          if (!stillValid) {
+            const fallback = resolvePreferredInitialSelection(catalog, null);
+            setInternalSelection(fallback);
+            onSelectionChangeRef.current?.(fallback);
+          }
+        }
+      }
+
+      if (catalog.length === 0 && controlledSelectionRef.current === undefined) {
+        setStream(createEmptyDiffStream(effectiveTarget));
+        onStreamFilesChangeRef.current?.([]);
+        setLoading(false);
+      }
+
+      setReadyCatalogKey(refreshCycleKey);
+    };
+
+    void loadTargetDiffCatalog(
+      repo.path,
+      effectiveTarget,
+      workingTreeStatusRef.current,
+      localReloadCounter > 0,
+    )
+      .then((catalog) => {
+        applyCatalog(catalog);
+      })
+      .catch((err) => {
+        if (catalogSeqRef.current !== catSeq) return;
+        setStream(null);
+        setCatalogFiles([]);
+        setReadyCatalogKey("");
+        setError(formatAppError(err));
+        setLoading(false);
+      });
+  }, [repo, targetKey, refreshKey, localReloadCounter]);
+
+  // Fetch diff from Tauri backend after catalog + initial single-file selection are ready.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: targetKey & selectionKey capture fields without unstable object identity
+  useEffect(() => {
+    if (!repo || !isTauriEnvironment()) {
+      return;
+    }
+
+    if (controlledSelection === undefined) {
+      if (readyCatalogKey !== refreshCycleKey) {
+        return;
+      }
+      if (catalogFilesRef.current.length === 0) {
+        return;
+      }
+    }
+
     const reqId = ++requestSeqRef.current;
     setLoading(true);
     setError(null);
 
-    const moduleFilter = selection.kind === "module" ? selection.modulePath : null;
-    const fileFilter = selection.kind === "file" ? selection.filePath : null;
+    const moduleFilter =
+      effectiveSelection.kind === "module" ? effectiveSelection.modulePath : null;
+    const fileFilter = effectiveSelection.kind === "file" ? effectiveSelection.filePath : null;
 
     commands
       .getModuleDiff({
@@ -233,18 +381,12 @@ export function DiffScreen({
         if (scrollContainerRef.current) {
           scrollContainerRef.current.scrollTop = 0;
         }
-        if (selection.kind === "all") {
+        if (effectiveSelection.kind === "all") {
           setCatalogFiles(result.files);
-          onStreamFilesChange?.(result.files);
         } else {
-          setCatalogFiles((prev) => {
-            const next = prev.length === 0 ? result.files : prev;
-            if (prev.length === 0) {
-              onStreamFilesChange?.(result.files);
-            }
-            return next;
-          });
+          setCatalogFiles((prev) => mergeLoadedFilesIntoCatalog(prev, result.files));
         }
+        onStreamFilesChangeRef.current?.(result.files);
         setLoading(false);
       })
       .catch((err) => {
@@ -253,7 +395,16 @@ export function DiffScreen({
         setError(formatAppError(err));
         setLoading(false);
       });
-  }, [repo, targetKey, selection, ignoreWhitespace, refreshKey, localReloadCounter]);
+  }, [
+    repo,
+    targetKey,
+    effectiveSelection,
+    ignoreWhitespace,
+    refreshKey,
+    localReloadCounter,
+    readyCatalogKey,
+    controlledSelection,
+  ]);
 
   const flattened = useMemo(() => {
     if (!stream) {
@@ -392,6 +543,7 @@ export function DiffScreen({
   // Jump to a specific CodeAnchor requested from BriefingOverlay Key Changes chips.
   useEffect(() => {
     if (!scrollToAnchorSignal) return;
+    if (controlledSelection === undefined && readyCatalogKey !== refreshCycleKey) return;
     const { anchor, nonce } = scrollToAnchorSignal;
     if (lastAnchorJumpNonceRef.current === nonce) return;
 
@@ -426,10 +578,37 @@ export function DiffScreen({
       return;
     }
 
-    if (selection.kind !== "all") {
-      setSelection({ kind: "all" });
+    if (catalogFiles.some((f) => f.path === anchor.file_path)) {
+      if (effectiveSelection.kind !== "file" || effectiveSelection.filePath !== anchor.file_path) {
+        updateSelection({ kind: "file", filePath: anchor.file_path });
+      }
+      return;
     }
-  }, [scrollToAnchorSignal, flattened.items, scrollToVirtualIndex, selection.kind]);
+
+    if (catalogFiles.some((f) => f.module_path === anchor.file_path)) {
+      if (
+        effectiveSelection.kind !== "module" ||
+        effectiveSelection.modulePath !== anchor.file_path
+      ) {
+        updateSelection({ kind: "module", modulePath: anchor.file_path });
+      }
+      return;
+    }
+
+    if (effectiveSelection.kind !== "all") {
+      updateSelection({ kind: "all" });
+    }
+  }, [
+    scrollToAnchorSignal,
+    flattened.items,
+    scrollToVirtualIndex,
+    effectiveSelection,
+    catalogFiles,
+    updateSelection,
+    controlledSelection,
+    readyCatalogKey,
+    refreshCycleKey,
+  ]);
 
   const handleMinimapJumpRatio = useCallback(
     (ratio: number) => {
@@ -471,12 +650,16 @@ export function DiffScreen({
         scrollToVirtualIndex(vIdx);
         return;
       }
-      if (selection.kind !== "all") {
-        pendingFileJumpRef.current = filePath;
-        setSelection({ kind: "all" });
+      pendingFileJumpRef.current = filePath;
+      if (effectiveSelection.kind === "file" && effectiveSelection.filePath !== filePath) {
+        updateSelection({ kind: "file", filePath });
+        return;
+      }
+      if (effectiveSelection.kind !== "all") {
+        updateSelection({ kind: "all" });
       }
     },
-    [flattened.fileStartVirtualIndex, scrollToVirtualIndex, selection.kind],
+    [flattened.fileStartVirtualIndex, scrollToVirtualIndex, effectiveSelection, updateSelection],
   );
 
   useEffect(() => {
@@ -520,13 +703,16 @@ export function DiffScreen({
     <div className="flex h-full min-h-0 flex-1 overflow-hidden bg-[var(--gb-bg)]">
       <ModuleSidebar
         files={sidebarFiles}
-        selection={selection}
+        selection={effectiveSelection}
+        controlledSelection={controlledSelection}
+        onSelectionChange={onSelectionChange}
         activeFilePath={activeFilePath}
         sidebarOpen={sidebarOpen}
+        tourStepsByPath={tourStepsByPath}
         onToggleSidebar={onToggleSidebar}
         onSelect={(nextSelection) => {
           programmaticJumpBlockRef.current = null;
-          setSelection(nextSelection);
+          updateSelection(nextSelection);
         }}
       />
 
@@ -678,6 +864,16 @@ export function DiffScreen({
           </div>
         </div>
 
+        {/* Guided Review Tour Bar Slot */}
+        {tourBarSlot && (
+          <div
+            data-testid="diff-tour-bar-slot"
+            className="shrink-0 border-b border-[var(--gb-border)] bg-[var(--gb-surface)]/90"
+          >
+            {tourBarSlot}
+          </div>
+        )}
+
         {/* Optional Working Tree Staging & Commit Panel */}
         {workingTreeStatus && workingTreeOpen && (
           <WorkingTreePanel
@@ -693,6 +889,16 @@ export function DiffScreen({
             onCommit={onCommit}
             onStashSave={onStashSave}
           />
+        )}
+
+        {/* Top Banner Slot (PR Overview Guide / On-Demand Prompt / File Walkthrough Header) */}
+        {topBannerSlot && (
+          <div
+            data-testid="diff-top-banner-slot"
+            className="max-h-[55vh] shrink-0 overflow-y-auto border-b border-[var(--gb-border)] bg-[var(--gb-bg)]"
+          >
+            {topBannerSlot}
+          </div>
         )}
 
         {/* Content Body */}
@@ -735,10 +941,10 @@ export function DiffScreen({
             <p className="text-xs text-[var(--gb-muted)]">
               表示対象の変更差分がありません（{targetLabel}）。
             </p>
-            {selection.kind !== "all" && (
+            {effectiveSelection.kind !== "all" && (
               <button
                 type="button"
-                onClick={() => setSelection({ kind: "all" })}
+                onClick={() => updateSelection({ kind: "all" })}
                 className="rounded-md border border-[var(--gb-border)] bg-[var(--gb-surface)] px-3 py-1.5 text-xs text-[var(--gb-fg)] hover:bg-[var(--gb-elevated)]"
               >
                 All Modules Stream に戻す
@@ -778,7 +984,11 @@ export function DiffScreen({
                       <div
                         key={item.id}
                         data-index={virtualItem.index}
-                        ref={renderInlineSlot || wrapLines ? virtualizer.measureElement : undefined}
+                        ref={
+                          renderInlineSlot || renderHunkAfterAnchorSlot || wrapLines
+                            ? virtualizer.measureElement
+                            : undefined
+                        }
                         style={{
                           position: "absolute",
                           top: 0,
@@ -791,11 +1001,13 @@ export function DiffScreen({
                           item={item}
                           targetLabel={targetLabel}
                           activeAnchor={activeAnchor}
+                          highlightedAnchor={highlightedAnchor}
                           wrapLines={wrapLines}
                           onSelectLine={handleSelectLine}
                           onStartInlineThread={handleStartInlineThread}
                           onExpandHunk={handleExpandHunk}
                           renderInlineSlot={renderInlineSlot}
+                          renderHunkAfterAnchorSlot={renderHunkAfterAnchorSlot}
                         />
                       </div>
                     );
@@ -927,22 +1139,26 @@ interface VirtualizedDiffRowProps {
   item: ReturnType<typeof flattenDiffStream>["items"][number];
   targetLabel: string;
   activeAnchor: CodeAnchor | null | undefined;
+  highlightedAnchor?: CodeAnchor | null;
   wrapLines: boolean;
   onSelectLine: (filePath: string, e: MouseEvent, lineNo: number | null) => void;
   onStartInlineThread: (filePath: string, lineNo: number) => void;
   onExpandHunk: (hunkId: string) => void;
   renderInlineSlot?: (filePath: string, row: SplitDiffRow) => ReactNode;
+  renderHunkAfterAnchorSlot?: (filePath: string, row: SplitDiffRow) => ReactNode;
 }
 
 function VirtualizedDiffRow({
   item,
   targetLabel,
   activeAnchor,
+  highlightedAnchor,
   wrapLines,
   onSelectLine,
   onStartInlineThread,
   onExpandHunk,
   renderInlineSlot,
+  renderHunkAfterAnchorSlot,
 }: VirtualizedDiffRowProps) {
   switch (item.kind) {
     case "file-header":
@@ -951,6 +1167,13 @@ function VirtualizedDiffRow({
     case "split-row": {
       const lineNo = resolveRowLineNumber(item.row);
       const isSelected = isLineInAnchor(item.file.path, lineNo, activeAnchor);
+      const isHighlighted = isLineInAnchor(item.file.path, lineNo, highlightedAnchor);
+      const showHighlightedBadge =
+        isHighlighted &&
+        highlightedAnchor !== null &&
+        highlightedAnchor !== undefined &&
+        lineNo === highlightedAnchor.start_line;
+      const hunkSlot = renderHunkAfterAnchorSlot?.(item.file.path, item.row) ?? null;
       const slot = renderInlineSlot?.(item.file.path, item.row) ?? null;
 
       return (
@@ -958,10 +1181,13 @@ function VirtualizedDiffRow({
           <SplitDiffRowView
             row={item.row}
             isSelected={isSelected}
+            isHighlighted={isHighlighted}
+            showHighlightedBadge={showHighlightedBadge}
             wrapLines={wrapLines}
             onSelectLine={(e, clickedLine) => onSelectLine(item.file.path, e, clickedLine)}
             onStartInlineThread={(targetLine) => onStartInlineThread(item.file.path, targetLine)}
           />
+          {hunkSlot}
           {slot}
         </div>
       );
@@ -970,6 +1196,16 @@ function VirtualizedDiffRow({
     case "unified-row": {
       const lineNo = resolveRowLineNumber(item.row, item.side);
       const isSelected = isLineInAnchor(item.file.path, lineNo, activeAnchor);
+      const isHighlighted = isLineInAnchor(item.file.path, lineNo, highlightedAnchor);
+      const showHighlightedBadge =
+        isHighlighted &&
+        highlightedAnchor !== null &&
+        highlightedAnchor !== undefined &&
+        lineNo === highlightedAnchor.start_line &&
+        (item.side !== "delete" || item.isLastRowOfSplit);
+      const hunkSlot = item.isLastRowOfSplit
+        ? (renderHunkAfterAnchorSlot?.(item.file.path, item.row) ?? null)
+        : null;
       const slot = item.isLastRowOfSplit
         ? (renderInlineSlot?.(item.file.path, item.row) ?? null)
         : null;
@@ -984,10 +1220,13 @@ function VirtualizedDiffRow({
             text={item.text}
             tokens={item.tokens}
             isSelected={isSelected}
+            isHighlighted={isHighlighted}
+            showHighlightedBadge={showHighlightedBadge}
             wrapLines={wrapLines}
             onSelectLine={(e, clickedLine) => onSelectLine(item.file.path, e, clickedLine)}
             onStartInlineThread={(targetLine) => onStartInlineThread(item.file.path, targetLine)}
           />
+          {hunkSlot}
           {slot}
         </div>
       );
