@@ -168,3 +168,179 @@ pub struct VoiceModelStatus {
     pub progress_pct: u32,
     pub message: Option<String>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct BriefingScopeOptions {
+    pub include_pr_overview: bool,
+    pub include_file_guide: bool,
+    pub include_hunk_walkthrough: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum BriefingGenerationMode {
+    OnDemand,
+    EagerAll,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum FileStepPriority {
+    MustReview,
+    Related,
+    SkipRecommended,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct RecommendedFileStep {
+    pub step_index: u32,
+    pub file_path: String,
+    pub priority: FileStepPriority,
+    pub reason: String,
+    pub default_skip: bool,
+    pub additions: u32,
+    pub deletions: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct PrOverviewRequest {
+    pub repo_path: String,
+    pub target: DiffTarget,
+    pub issue_number: Option<u32>,
+    pub pr_number: Option<u32>,
+    pub scope: BriefingScopeOptions,
+    pub mode: BriefingGenerationMode,
+    pub provider: AiProviderKind,
+    pub model_id: String,
+    pub effort: EffortLevel,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct PrOverviewBriefing {
+    pub title: String,
+    pub source_label: String,
+    pub scope_badge: String,
+    pub who_and_problem: String,
+    pub overall_approach: String,
+    pub file_order: Vec<RecommendedFileStep>,
+    pub provider: AiProviderKind,
+    pub model_id: String,
+    pub effort: EffortLevel,
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct CallPathStep {
+    pub label: String,
+    pub kind: String,
+    pub is_current: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct HunkWalkthroughGuide {
+    pub index: u32,
+    pub title: String,
+    pub anchor: CodeAnchor,
+    pub role: String,
+    pub before_behavior: String,
+    pub business_reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct FileWalkthroughContextSummary {
+    pub file_path: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct FileWalkthroughRequest {
+    pub repo_path: String,
+    pub target: DiffTarget,
+    pub file_path: String,
+    pub issue_number: Option<u32>,
+    pub pr_number: Option<u32>,
+    pub include_hunk_walkthrough: bool,
+    pub pr_goal_context: String,
+    pub reviewed_contexts: Vec<FileWalkthroughContextSummary>,
+    pub session_id: Option<String>,
+    pub provider: AiProviderKind,
+    pub model_id: String,
+    pub effort: EffortLevel,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct FileWalkthroughBriefing {
+    pub file_path: String,
+    pub file_role: String,
+    pub call_path: Vec<CallPathStep>,
+    pub hunks: Vec<HunkWalkthroughGuide>,
+    pub context_takeaway: String,
+    pub session_id: Option<String>,
+    pub provider: AiProviderKind,
+    pub model_id: String,
+    pub effort: EffortLevel,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct VoiceRecordingStartResult {
+    pub recording_id: String,
+    pub device_name: Option<String>,
+    pub sample_rate: u32,
+    pub channels: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct VoiceWaveformPayload {
+    pub recording_id: String,
+    pub bars: Vec<u32>,
+    pub elapsed_ms: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum PrReviewVerdict {
+    Approve,
+    RequestChanges,
+    Comment,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct SubmitPrReviewRequest {
+    pub repo_path: String,
+    pub pr_number: u32,
+    pub verdict: PrReviewVerdict,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum MergePrMethod {
+    Merge,
+    Squash,
+    Rebase,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct MergePrRequest {
+    pub repo_path: String,
+    pub pr_number: u32,
+    pub method: MergePrMethod,
+    pub delete_branch: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct ClosePrRequest {
+    pub repo_path: String,
+    pub pr_number: u32,
+    pub comment: Option<String>,
+    pub delete_branch: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct PrActionResult {
+    pub action: String,
+    pub pr_number: u32,
+    pub summary: String,
+    pub head_ref: Option<String>,
+    pub url: Option<String>,
+}
