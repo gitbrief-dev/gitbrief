@@ -1,27 +1,38 @@
+use std::collections::VecDeque;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use git2::{Repository, Signature};
 
 use crate::contracts::{
-    AiProviderKind, AppError, BriefingRequest, CodeAnchor, DiffRowKind, DiffTarget, EffortLevel,
-    FileChangeStatus, FullFileDiff, GhItemKind, MinimapMarker, ModuleDiffStream, ProviderStatus,
-    SendFixRequest, SplitDiffRow, VoiceReviewRequest,
+    AiProviderKind, AppError, BriefingGenerationMode, BriefingRequest, BriefingScopeOptions,
+    ClosePrRequest, CodeAnchor, DiffRowKind, DiffTarget, EffortLevel, FileChangeStatus,
+    FileStepPriority, FileWalkthroughContextSummary, FileWalkthroughRequest, FullFileDiff,
+    GhItemKind, MergePrMethod, MergePrRequest, MinimapMarker, ModuleDiffStream, PrOverviewRequest,
+    PrReviewVerdict, ProviderStatus, SendFixRequest, SplitDiffRow, SubmitPrReviewRequest,
+    VoiceReviewRequest,
 };
 use crate::features::ai_providers::{AiProvider, ProviderPromptRequest, ProviderPromptResponse};
 
 use super::gh::{
     parse_gh_issue_list, parse_gh_item_detail, parse_gh_pr_list, parse_gh_pr_view, GhCliFailure,
-    GhPrView,
+    GhPrView, GhRunner,
 };
 use super::prompt::{
-    briefing_json_schema, build_briefing_prompts, extract_anchor_context,
-    parse_review_briefing_response, parse_voice_review_reply, summarize_module_diff,
+    briefing_json_schema, build_briefing_prompts, build_file_walkthrough_prompts,
+    build_pr_overview_prompts, extract_anchor_context, extract_file_hunks,
+    file_walkthrough_json_schema, is_boilerplate_skip_file, parse_file_walkthrough_response,
+    parse_pr_overview_response, parse_review_briefing_response, parse_voice_review_reply,
+    pr_overview_json_schema, summarize_module_diff,
 };
 use super::{
-    ask_review_question_with_provider, generate_briefing_with_provider,
-    resolve_pr_diff_target_sync, resolve_pr_diff_target_with_gh, send_fix_to_agent_with_provider,
+    ask_review_question_with_provider, close_pull_request, close_pull_request_with_runner,
+    generate_briefing_with_provider, generate_file_walkthrough,
+    generate_file_walkthrough_with_deps, generate_pr_overview, generate_pr_overview_with_deps,
+    merge_pull_request, merge_pull_request_with_runner, resolve_pr_diff_target_sync,
+    resolve_pr_diff_target_with_gh, send_fix_to_agent_with_provider, submit_pr_review,
+    submit_pr_review_with_runner,
 };
 use crate::contracts::DiffRequest;
 use crate::features::diff_engine::get_module_diff_sync;
@@ -776,4 +787,1069 @@ fn resolve_pr_diff_target_returns_clear_japanese_errors_when_unresolvable() {
     )
     .expect_err("missing commit oids error");
     assert!(unresolvable_oid_err.to_string().contains("PR #55"));
+}
+
+#[derive(Debug, Clone)]
+struct RecordedGhCall {
+    repo_path: PathBuf,
+    args: Vec<String>,
+}
+
+struct MockGhRunner {
+    responses: Mutex<VecDeque<Result<String, GhCliFailure>>>,
+    calls: Mutex<Vec<RecordedGhCall>>,
+}
+
+impl MockGhRunner {
+    fn new(responses: Vec<Result<String, GhCliFailure>>) -> Self {
+        Self {
+            responses: Mutex::new(VecDeque::from(responses)),
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn calls(&self) -> Vec<RecordedGhCall> {
+        self.calls
+            .lock()
+            .expect("gh mock calls lock poisoned")
+            .clone()
+    }
+}
+
+impl GhRunner for MockGhRunner {
+    fn run(&self, repo_path: &Path, args: &[&str]) -> Result<String, GhCliFailure> {
+        self.calls
+            .lock()
+            .expect("gh mock calls lock poisoned")
+            .push(RecordedGhCall {
+                repo_path: repo_path.to_path_buf(),
+                args: args.iter().map(|s| (*s).to_string()).collect(),
+            });
+        self.responses
+            .lock()
+            .expect("gh mock responses lock poisoned")
+            .pop_front()
+            .unwrap_or(Err(GhCliFailure::NotFound))
+    }
+}
+
+fn create_temp_repo_with_multi_file_and_multi_hunk_changes() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let root = dir.path();
+    let repo = Repository::init(root).expect("init repo");
+
+    let mut auth_lines: Vec<String> = (1..=30)
+        .map(|i| match i {
+            2 => "    !token.is_empty()".to_string(),
+            25 => "    let fallback_timeout = 30;".to_string(),
+            _ => format!("// line {i}"),
+        })
+        .collect();
+    auth_lines[0] = "pub fn verify_token(token: &str) -> bool {".to_string();
+    auth_lines[29] = "}".to_string();
+
+    let files = [
+        ("src/auth.rs", auth_lines.join("\n") + "\n"),
+        (
+            "src/session.rs",
+            "pub fn start_session() -> bool {\n    true\n}\n".to_string(),
+        ),
+        (
+            "src/other.rs",
+            "pub fn unrelated_helper() -> &'static str {\n    \"BEFORE_OTHER\"\n}\n".to_string(),
+        ),
+        (
+            "Cargo.lock",
+            "version = 3\n[[package]]\nname = \"demo\"\n".to_string(),
+        ),
+        ("pnpm-lock.yaml", "lockfileVersion: '9.0'\n".to_string()),
+        (
+            "tests/fixtures/auth_fixture.json",
+            "{\"ok\":true}\n".to_string(),
+        ),
+        (
+            "src/__snapshots__/auth.snap",
+            "// snapshot v1\n".to_string(),
+        ),
+    ];
+
+    let mut index = repo.index().expect("index");
+    for (rel, content) in &files {
+        let full = root.join(rel);
+        fs::create_dir_all(full.parent().expect("parent")).expect("mkdir");
+        fs::write(&full, content).expect("write initial");
+        index.add_path(Path::new(rel)).expect("stage initial");
+    }
+    index.write().expect("write index");
+    let tree_oid = index.write_tree().expect("write tree");
+    let tree = repo.find_tree(tree_oid).expect("find tree");
+    let sig = Signature::now("Test User", "test@example.com").expect("sig");
+    repo.commit(Some("HEAD"), &sig, &sig, "Initial commit", &tree, &[])
+        .expect("initial commit");
+
+    // Modify files in working tree: auth.rs has two well-separated hunks (around L2-L3 and L25-L26)
+    let mut updated_auth = auth_lines;
+    updated_auth[1] = "    let trimmed = token.trim();".to_string();
+    updated_auth.insert(2, "    trimmed.len() >= 8".to_string());
+    // Index 25 shifted by 1 due to insert -> index 25 is original line 25
+    updated_auth[25] = "    let fallback_timeout = 60;".to_string();
+
+    fs::write(root.join("src/auth.rs"), updated_auth.join("\n") + "\n").expect("update auth.rs");
+    fs::write(
+        root.join("src/session.rs"),
+        "pub fn start_session() -> bool {\n    validate_expiry()\n}\n",
+    )
+    .expect("update session.rs");
+    fs::write(
+        root.join("src/other.rs"),
+        "pub fn unrelated_helper() -> &'static str {\n    \"AFTER_OTHER_SECRET_TOKEN\"\n}\n",
+    )
+    .expect("update other.rs");
+    fs::write(
+        root.join("Cargo.lock"),
+        "version = 3\n[[package]]\nname = \"demo\"\nversion = \"0.2.0\"\n",
+    )
+    .expect("update Cargo.lock");
+    fs::write(
+        root.join("pnpm-lock.yaml"),
+        "lockfileVersion: '9.0'\nimporters: {}\n",
+    )
+    .expect("update pnpm-lock.yaml");
+    fs::write(
+        root.join("tests/fixtures/auth_fixture.json"),
+        "{\"ok\":true,\"minLen\":8}\n",
+    )
+    .expect("update fixture");
+    fs::write(root.join("src/__snapshots__/auth.snap"), "// snapshot v2\n").expect("update snap");
+
+    dir
+}
+
+#[test]
+fn pr_overview_json_schema_is_valid_json_and_defines_required_fields() {
+    let schema: serde_json::Value =
+        serde_json::from_str(&pr_overview_json_schema()).expect("valid pr_overview schema");
+    assert_eq!(schema["type"], "object");
+    let required = schema["required"].as_array().expect("required array");
+    for field in [
+        "title",
+        "source_label",
+        "scope_badge",
+        "who_and_problem",
+        "overall_approach",
+        "file_order",
+    ] {
+        assert!(
+            required.iter().any(|v| v == field),
+            "missing required field {field}"
+        );
+    }
+    let priority_enum = schema["properties"]["file_order"]["items"]["properties"]["priority"]
+        ["enum"]
+        .as_array()
+        .expect("priority enum");
+    assert_eq!(priority_enum.len(), 3);
+}
+
+#[test]
+fn boilerplate_file_detector_identifies_locks_snapshots_and_fixtures() {
+    assert!(is_boilerplate_skip_file("Cargo.lock"));
+    assert!(is_boilerplate_skip_file("pnpm-lock.yaml"));
+    assert!(is_boilerplate_skip_file("src/generated/bindings.ts"));
+    assert!(is_boilerplate_skip_file(
+        "src/__snapshots__/Button.test.tsx.snap"
+    ));
+    assert!(is_boilerplate_skip_file("tests/fixtures/pr_42.json"));
+    assert!(!is_boilerplate_skip_file("src/features/briefing/mod.rs"));
+    assert!(!is_boilerplate_skip_file("src/features/briefing/tests.rs"));
+}
+
+#[test]
+fn pr_overview_merges_incomplete_ai_output_and_steers_boilerplate_to_skip() {
+    let temp = create_temp_repo_with_multi_file_and_multi_hunk_changes();
+    let repo_path = temp.path().to_string_lossy().to_string();
+
+    let gh_runner = MockGhRunner::new(vec![
+        Ok(r#"{
+            "number": 8,
+            "title": "レビュー案内を段階表示にして迷子を防ぐ",
+            "body": "変更ファイルが多いPRでも利用者が順番に確認できるようにしたい。",
+            "comments": []
+        }"#
+        .to_string()),
+        Ok(r#"{
+            "number": 8,
+            "title": "大量ファイルPRのレビュー負荷軽減",
+            "body": "全体から詳細へ順に追いやすくする。",
+            "comments": []
+        }"#
+        .to_string()),
+    ]);
+
+    // AI marks Cargo.lock as must_review (wrong!), omits several files, and hallucinates src/ghost.rs.
+    let ai_response = r#"```json
+{
+  "title": "PR全体の案内と確認順序の整理",
+  "source_label": "PR #8",
+  "scope_badge": "レビュー案内フロー",
+  "who_and_problem": "変更数が多いPRを確認する責任者が、最初から細部に埋もれて判断に時間がかかる困りごとを解決します。",
+  "overall_approach": "最初に利用者の目的と全体方針を示し、重要な業務ファイルから順に案内する流れに整えました。",
+  "file_order": [
+    {
+      "file_path": "Cargo.lock",
+      "priority": "must_review",
+      "reason": "依存情報",
+      "default_skip": false
+    },
+    {
+      "file_path": "src/ghost.rs",
+      "priority": "must_review",
+      "reason": "存在しないファイル",
+      "default_skip": false
+    },
+    {
+      "file_path": "src/auth.rs",
+      "priority": "must_review",
+      "reason": "認証条件の中核ルールを更新しています",
+      "default_skip": false
+    }
+  ]
+}
+```"#;
+    let provider = MockAiProvider::new(ai_response, Some("sess-overview-42"));
+
+    let request = PrOverviewRequest {
+        repo_path,
+        target: DiffTarget::WorkingTree,
+        issue_number: Some(8),
+        pr_number: Some(8),
+        scope: BriefingScopeOptions {
+            include_pr_overview: true,
+            include_file_guide: true,
+            include_hunk_walkthrough: true,
+        },
+        mode: BriefingGenerationMode::OnDemand,
+        provider: AiProviderKind::Agy,
+        model_id: "gemini-2.5-pro".into(),
+        effort: EffortLevel::High,
+    };
+
+    let overview = generate_pr_overview_with_deps(request, &provider, &gh_runner)
+        .expect("pr overview should succeed");
+
+    assert_eq!(overview.title, "PR全体の案内と確認順序の整理");
+    assert_eq!(overview.source_label, "PR #8");
+    assert_eq!(overview.scope_badge, "レビュー案内フロー");
+    assert!(overview.who_and_problem.contains("責任者"));
+    assert_eq!(overview.session_id.as_deref(), Some("sess-overview-42"));
+
+    // Verify hallucinated path removed and all 7 real changed files present with 1-based step_index.
+    assert_eq!(overview.file_order.len(), 7);
+    assert!(!overview
+        .file_order
+        .iter()
+        .any(|s| s.file_path == "src/ghost.rs"));
+    for (idx, step) in overview.file_order.iter().enumerate() {
+        assert_eq!(step.step_index, (idx + 1) as u32);
+    }
+
+    // MustReview file comes first, omitted non-boilerplate files come before skip_recommended.
+    assert_eq!(overview.file_order[0].file_path, "src/auth.rs");
+    assert_eq!(
+        overview.file_order[0].priority,
+        FileStepPriority::MustReview
+    );
+    assert!(!overview.file_order[0].default_skip);
+    assert_eq!(overview.file_order[0].additions, 3);
+    assert_eq!(overview.file_order[0].deletions, 2);
+
+    let session_step = overview
+        .file_order
+        .iter()
+        .find(|s| s.file_path == "src/session.rs")
+        .expect("missing file completed");
+    assert_eq!(session_step.priority, FileStepPriority::Related);
+    assert!(!session_step.default_skip);
+
+    for skip_path in [
+        "Cargo.lock",
+        "pnpm-lock.yaml",
+        "tests/fixtures/auth_fixture.json",
+        "src/__snapshots__/auth.snap",
+    ] {
+        let step = overview
+            .file_order
+            .iter()
+            .find(|s| s.file_path == skip_path)
+            .unwrap_or_else(|| panic!("expected boilerplate file {skip_path}"));
+        assert_eq!(step.priority, FileStepPriority::SkipRecommended);
+        assert!(step.default_skip, "{skip_path} should default_skip=true");
+    }
+
+    // Verify prompt rules: business language only (no raw runtime/engine names) and json_schema set.
+    let captured = provider.captured_requests.lock().expect("lock");
+    assert_eq!(captured.len(), 1);
+    assert!(!captured[0].allow_edits);
+    assert!(captured[0].json_schema.is_some());
+    let sys = captured[0].system_prompt.as_deref().unwrap_or("");
+    for forbidden in ["Whisper", "tokio", "GTK", "IPC"] {
+        assert!(
+            !sys.contains(forbidden) && !captured[0].prompt.contains(forbidden),
+            "prompt must not expose forbidden term {forbidden}"
+        );
+    }
+    assert!(captured[0]
+        .prompt
+        .contains("レビュー案内を段階表示にして迷子を防ぐ"));
+}
+
+#[test]
+fn pr_overview_falls_back_cleanly_on_plain_text_and_rejects_empty_response() {
+    let temp = create_temp_repo_with_multi_file_and_multi_hunk_changes();
+    let diff_stream = get_module_diff_sync(DiffRequest {
+        repo_path: temp.path().to_string_lossy().into_owned(),
+        target: DiffTarget::WorkingTree,
+        module_filter: None,
+        file_filter: None,
+        ignore_whitespace: false,
+    })
+    .expect("diff stream");
+
+    let req = PrOverviewRequest {
+        repo_path: temp.path().to_string_lossy().into_owned(),
+        target: DiffTarget::WorkingTree,
+        issue_number: None,
+        pr_number: Some(8),
+        scope: BriefingScopeOptions {
+            include_pr_overview: true,
+            include_file_guide: true,
+            include_hunk_walkthrough: true,
+        },
+        mode: BriefingGenerationMode::EagerAll,
+        provider: AiProviderKind::Claude,
+        model_id: "sonnet".into(),
+        effort: EffortLevel::Medium,
+    };
+
+    let (sys, user) = build_pr_overview_prompts(&req, None, None, &diff_stream, "PR #8");
+    assert!(!sys.is_empty());
+    assert!(user.contains("一括生成"));
+
+    let fallback = parse_pr_overview_response(
+        "利用者が迷わない順に主要ファイルから確認する構成です。",
+        &req,
+        None,
+        None,
+        &diff_stream,
+        "PR #8",
+        Some("sess-fallback".into()),
+    )
+    .expect("plain fallback succeeds");
+
+    assert_eq!(fallback.session_id.as_deref(), Some("sess-fallback"));
+    assert_eq!(fallback.file_order.len(), 7);
+    assert_eq!(
+        fallback.file_order[0].priority,
+        FileStepPriority::MustReview
+    );
+    assert!(fallback
+        .file_order
+        .iter()
+        .filter(|s| s.file_path == "Cargo.lock" || s.file_path == "pnpm-lock.yaml")
+        .all(|s| s.priority == FileStepPriority::SkipRecommended && s.default_skip));
+
+    let empty_err =
+        parse_pr_overview_response("   ", &req, None, None, &diff_stream, "PR #8", None)
+            .expect_err("empty response must error");
+    assert!(matches!(empty_err, AppError::ProviderUnavailable(_)));
+}
+
+#[test]
+fn generate_pr_overview_async_command_runs_on_background_thread() {
+    let err = tauri::async_runtime::block_on(generate_pr_overview(PrOverviewRequest {
+        repo_path: "/nonexistent/gitbrief/repo".into(),
+        target: DiffTarget::WorkingTree,
+        issue_number: None,
+        pr_number: None,
+        scope: BriefingScopeOptions {
+            include_pr_overview: true,
+            include_file_guide: true,
+            include_hunk_walkthrough: true,
+        },
+        mode: BriefingGenerationMode::OnDemand,
+        provider: AiProviderKind::Agy,
+        model_id: "gemini-2.5-pro".into(),
+        effort: EffortLevel::Low,
+    }))
+    .expect_err("nonexistent repo should fail via run_blocking");
+    assert!(matches!(err, AppError::RepoNotFound(_)));
+}
+
+#[test]
+fn file_walkthrough_json_schema_matches_include_hunks_flag() {
+    let with_hunks: serde_json::Value =
+        serde_json::from_str(&file_walkthrough_json_schema(true)).expect("schema with hunks");
+    assert!(with_hunks["properties"]["hunks"].is_object());
+    assert!(with_hunks["required"]
+        .as_array()
+        .expect("required")
+        .iter()
+        .any(|v| v == "hunks"));
+
+    let without_hunks: serde_json::Value =
+        serde_json::from_str(&file_walkthrough_json_schema(false)).expect("schema without hunks");
+    assert!(without_hunks["properties"].get("hunks").is_none());
+    assert!(!without_hunks["required"]
+        .as_array()
+        .expect("required")
+        .iter()
+        .any(|v| v == "hunks"));
+}
+
+#[test]
+fn file_walkthrough_uses_single_file_filter_inherits_context_and_aligns_hunk_anchors() {
+    let temp = create_temp_repo_with_multi_file_and_multi_hunk_changes();
+    let repo_path = temp.path().to_string_lossy().to_string();
+
+    // Verify extracted hunks on src/auth.rs directly first.
+    let single_stream = get_module_diff_sync(DiffRequest {
+        repo_path: repo_path.clone(),
+        target: DiffTarget::WorkingTree,
+        module_filter: None,
+        file_filter: Some("src/auth.rs".into()),
+        ignore_whitespace: false,
+    })
+    .expect("single file diff");
+    assert_eq!(single_stream.files.len(), 1);
+    let extracted = extract_file_hunks(&single_stream.files[0]);
+    assert_eq!(extracted.len(), 2);
+    assert_eq!(extracted[0].index, 1);
+    assert_eq!(extracted[0].start_line, 2);
+    assert_eq!(extracted[0].end_line, 3);
+    assert_eq!(extracted[1].index, 2);
+    assert_eq!(extracted[1].start_line, 26);
+    assert_eq!(extracted[1].end_line, 26);
+
+    // AI returns an out-of-range anchor (9999) for hunk 2; backend must clamp/realign it to real diff lines.
+    let ai_json = r#"{
+  "file_role": "利用者が入力した合言葉の形式を整え、安全な長さかどうかを判定する役割を担います。",
+  "call_path": [
+    { "label": "ログイン画面の入力送信", "kind": "entry", "is_current": false },
+    { "label": "認証チェック窓口 (auth.rs)", "kind": "current_file", "is_current": true }
+  ],
+  "hunks": [
+    {
+      "index": 1,
+      "title": "入力前後の空白除去と最小文字数チェック",
+      "anchor": { "file_path": "src/auth.rs", "start_line": 2, "end_line": 3 },
+      "role": "余分な空白を取り除き、短い入力を弾きます。",
+      "before_behavior": "空文字でなければ通過していました。",
+      "business_reason": "空白だけの誤送信で不正な状態にならないようにするためです。"
+    },
+    {
+      "index": 2,
+      "title": "待機時間の既定値を延長",
+      "anchor": { "file_path": "wrong/path.rs", "start_line": 9999, "end_line": 10005 },
+      "role": "待機上限時間を安全な長さへ延ばします。",
+      "before_behavior": "30秒でタイムアウトしていました。",
+      "business_reason": "回線が混み合う時間帯でも途中失敗を減らすためです。"
+    }
+  ],
+  "context_takeaway": "auth.rs は空白のみの入力を拒否し、待機時間の上限を引き上げました。"
+}"#;
+
+    let provider = MockAiProvider::new(ai_json, Some("sess-walk-2"));
+    let gh_runner = MockGhRunner::new(vec![]);
+
+    let walkthrough = generate_file_walkthrough_with_deps(
+        FileWalkthroughRequest {
+            repo_path,
+            target: DiffTarget::WorkingTree,
+            file_path: "src/auth.rs".into(),
+            issue_number: Some(8),
+            pr_number: Some(8),
+            include_hunk_walkthrough: true,
+            pr_goal_context: "ログイン時の誤入力防止と安定性向上".into(),
+            reviewed_contexts: vec![FileWalkthroughContextSummary {
+                file_path: "src/session.rs".into(),
+                summary: "有効期限の確認へ切り替わりました。".into(),
+            }],
+            session_id: Some("sess-overview-42".into()),
+            provider: AiProviderKind::Agy,
+            model_id: "gemini-2.5-pro".into(),
+            effort: EffortLevel::High,
+        },
+        &provider,
+        &gh_runner,
+    )
+    .expect("file walkthrough should succeed");
+
+    assert_eq!(walkthrough.file_path, "src/auth.rs");
+    assert_eq!(walkthrough.session_id.as_deref(), Some("sess-walk-2"));
+    assert_eq!(walkthrough.call_path.len(), 2);
+    assert!(walkthrough.call_path[1].is_current);
+    assert_eq!(walkthrough.hunks.len(), 2);
+
+    assert_eq!(walkthrough.hunks[0].index, 1);
+    assert_eq!(walkthrough.hunks[0].anchor.file_path, "src/auth.rs");
+    assert_eq!(walkthrough.hunks[0].anchor.start_line, 2);
+    assert_eq!(walkthrough.hunks[0].anchor.end_line, 3);
+
+    assert_eq!(walkthrough.hunks[1].index, 2);
+    assert_eq!(walkthrough.hunks[1].anchor.file_path, "src/auth.rs");
+    assert_eq!(walkthrough.hunks[1].anchor.start_line, 26);
+    assert_eq!(walkthrough.hunks[1].anchor.end_line, 26);
+
+    // Verify token-saving single-file diff, context inheritance, session_id, and business-language prompt.
+    let captured = provider.captured_requests.lock().expect("lock");
+    assert_eq!(captured.len(), 1);
+    assert!(!captured[0].allow_edits);
+    assert_eq!(captured[0].session_id.as_deref(), Some("sess-overview-42"));
+    assert!(captured[0]
+        .prompt
+        .contains("ログイン時の誤入力防止と安定性向上"));
+    assert!(captured[0]
+        .prompt
+        .contains("有効期限の確認へ切り替わりました。"));
+    assert!(captured[0].prompt.contains("src/auth.rs"));
+    assert!(
+        !captured[0].prompt.contains("AFTER_OTHER_SECRET_TOKEN"),
+        "prompt must only load the requested single file diff"
+    );
+    let sys = captured[0].system_prompt.as_deref().unwrap_or("");
+    for forbidden in ["Whisper", "tokio", "GTK", "IPC"] {
+        assert!(
+            !sys.contains(forbidden) && !captured[0].prompt.contains(forbidden),
+            "walkthrough prompt must not contain {forbidden}"
+        );
+    }
+    // pr_goal_context was provided, so no extra gh CLI call should be needed.
+    assert!(gh_runner.calls().is_empty());
+}
+
+#[test]
+fn file_walkthrough_omits_hunks_when_include_hunk_walkthrough_is_false() {
+    let temp = create_temp_repo_with_multi_file_and_multi_hunk_changes();
+    let repo_path = temp.path().to_string_lossy().to_string();
+
+    let ai_json_with_extra_hunks = r#"{
+  "file_role": "認証ルールを担当します。",
+  "call_path": [{ "label": "入口" }],
+  "hunks": [
+    {
+      "index": 1,
+      "title": "不要なはずのHunk",
+      "anchor": { "file_path": "src/auth.rs", "start_line": 2, "end_line": 3 },
+      "role": "r",
+      "before_behavior": "b",
+      "business_reason": "br"
+    }
+  ],
+  "context_takeaway": "auth.rs の役割を確認しました。"
+}"#;
+
+    let provider = MockAiProvider::new(ai_json_with_extra_hunks, None);
+    let gh_runner = MockGhRunner::new(vec![]);
+
+    let walkthrough = generate_file_walkthrough_with_deps(
+        FileWalkthroughRequest {
+            repo_path,
+            target: DiffTarget::WorkingTree,
+            file_path: "src/auth.rs".into(),
+            issue_number: None,
+            pr_number: None,
+            include_hunk_walkthrough: false,
+            pr_goal_context: "全体概要".into(),
+            reviewed_contexts: vec![],
+            session_id: Some("sess-keep".into()),
+            provider: AiProviderKind::Codex,
+            model_id: "gpt-5.4".into(),
+            effort: EffortLevel::Medium,
+        },
+        &provider,
+        &gh_runner,
+    )
+    .expect("file walkthrough without hunks succeeds");
+
+    assert!(
+        walkthrough.hunks.is_empty(),
+        "hunks must be empty when include_hunk_walkthrough is false"
+    );
+    assert_eq!(walkthrough.session_id.as_deref(), Some("sess-keep"));
+    assert!(walkthrough.call_path.iter().any(|step| step.is_current));
+}
+
+#[test]
+fn file_walkthrough_falls_back_cleanly_on_plain_text_and_validates_inputs() {
+    let temp = create_temp_repo_with_multi_file_and_multi_hunk_changes();
+    let repo_path = temp.path().to_string_lossy().to_string();
+    let stream = get_module_diff_sync(DiffRequest {
+        repo_path: repo_path.clone(),
+        target: DiffTarget::WorkingTree,
+        module_filter: None,
+        file_filter: Some("src/auth.rs".into()),
+        ignore_whitespace: false,
+    })
+    .expect("single diff");
+    let file_diff = &stream.files[0];
+    let hunks = extract_file_hunks(file_diff);
+
+    let req = FileWalkthroughRequest {
+        repo_path: repo_path.clone(),
+        target: DiffTarget::WorkingTree,
+        file_path: "src/auth.rs".into(),
+        issue_number: None,
+        pr_number: None,
+        include_hunk_walkthrough: true,
+        pr_goal_context: String::new(),
+        reviewed_contexts: vec![],
+        session_id: None,
+        provider: AiProviderKind::Agy,
+        model_id: "gemini-2.5-pro".into(),
+        effort: EffortLevel::Medium,
+    };
+
+    let (_sys, prompt) = build_file_walkthrough_prompts(&req, file_diff, &hunks, None);
+    assert!(prompt.contains("Hunk #1"));
+    assert!(prompt.contains("Hunk #2"));
+
+    let fallback = parse_file_walkthrough_response(
+        "利用者の認証入力を安全にチェックするための更新です。",
+        &req,
+        file_diff,
+        &hunks,
+        None,
+    )
+    .expect("fallback succeeds");
+    assert_eq!(fallback.hunks.len(), 2);
+    assert_eq!(fallback.hunks[0].anchor.start_line, 2);
+    assert_eq!(fallback.hunks[1].anchor.start_line, 26);
+    assert!(fallback.call_path.iter().any(|s| s.is_current));
+
+    let provider = MockAiProvider::new("{}", None);
+    let gh_runner = MockGhRunner::new(vec![]);
+    let empty_path_err = generate_file_walkthrough_with_deps(
+        FileWalkthroughRequest {
+            file_path: "   ".into(),
+            ..req.clone()
+        },
+        &provider,
+        &gh_runner,
+    )
+    .expect_err("empty path rejected");
+    assert!(matches!(empty_path_err, AppError::InvalidRevision(_)));
+
+    let missing_file_err = generate_file_walkthrough_with_deps(
+        FileWalkthroughRequest {
+            file_path: "src/does_not_exist.rs".into(),
+            ..req
+        },
+        &provider,
+        &gh_runner,
+    )
+    .expect_err("missing diff file rejected");
+    assert!(matches!(missing_file_err, AppError::InvalidRevision(_)));
+
+    let async_err =
+        tauri::async_runtime::block_on(generate_file_walkthrough(FileWalkthroughRequest {
+            repo_path: "/nonexistent/gitbrief/repo".into(),
+            target: DiffTarget::WorkingTree,
+            file_path: "src/auth.rs".into(),
+            issue_number: None,
+            pr_number: None,
+            include_hunk_walkthrough: false,
+            pr_goal_context: String::new(),
+            reviewed_contexts: vec![],
+            session_id: None,
+            provider: AiProviderKind::Agy,
+            model_id: "gemini-2.5-pro".into(),
+            effort: EffortLevel::Low,
+        }))
+        .expect_err("async error propagates via run_blocking");
+    assert!(matches!(async_err, AppError::RepoNotFound(_)));
+}
+
+#[test]
+fn extract_file_hunks_handles_pure_deletions_and_caps_huge_hunk_counts() {
+    let delete_only_file = FullFileDiff {
+        path: "src/legacy.rs".into(),
+        old_path: None,
+        module_path: "src".into(),
+        file_name: "legacy.rs".into(),
+        status: FileChangeStatus::Modified,
+        is_binary: false,
+        old_line_count: 8,
+        new_line_count: 6,
+        additions: 0,
+        deletions: 2,
+        hidden_lines: 0,
+        rows: vec![
+            SplitDiffRow {
+                row_index: 0,
+                kind: DiffRowKind::Context,
+                left_line_no: Some(4),
+                right_line_no: Some(4),
+                left_text: "// keep".into(),
+                right_text: "// keep".into(),
+                left_tokens: vec![],
+                right_tokens: vec![],
+            },
+            SplitDiffRow {
+                row_index: 1,
+                kind: DiffRowKind::Delete,
+                left_line_no: Some(5),
+                right_line_no: None,
+                left_text: "// removed 1".into(),
+                right_text: String::new(),
+                left_tokens: vec![],
+                right_tokens: vec![],
+            },
+            SplitDiffRow {
+                row_index: 2,
+                kind: DiffRowKind::Delete,
+                left_line_no: Some(6),
+                right_line_no: None,
+                left_text: "// removed 2".into(),
+                right_text: String::new(),
+                left_tokens: vec![],
+                right_tokens: vec![],
+            },
+        ],
+    };
+
+    let delete_hunks = extract_file_hunks(&delete_only_file);
+    assert_eq!(delete_hunks.len(), 1);
+    assert_eq!(delete_hunks[0].start_line, 5);
+    assert_eq!(delete_hunks[0].end_line, 6);
+
+    // 16 separated changes (gap 10 > 7) should be capped to 12 in ascending order.
+    let mut rows = Vec::new();
+    for i in 1..=160_u32 {
+        let is_change = i % 10 == 1;
+        rows.push(SplitDiffRow {
+            row_index: i - 1,
+            kind: if is_change {
+                DiffRowKind::Insert
+            } else {
+                DiffRowKind::Context
+            },
+            left_line_no: None,
+            right_line_no: Some(i),
+            left_text: String::new(),
+            right_text: format!("line {i}"),
+            left_tokens: vec![],
+            right_tokens: vec![],
+        });
+    }
+    let many_hunks_file = FullFileDiff {
+        path: "src/many.rs".into(),
+        old_path: None,
+        module_path: "src".into(),
+        file_name: "many.rs".into(),
+        status: FileChangeStatus::Modified,
+        is_binary: false,
+        old_line_count: 144,
+        new_line_count: 160,
+        additions: 16,
+        deletions: 0,
+        hidden_lines: 0,
+        rows,
+    };
+    let capped = extract_file_hunks(&many_hunks_file);
+    assert_eq!(capped.len(), 12);
+    assert!(capped
+        .windows(2)
+        .all(|w| w[0].index + 1 == w[1].index && w[0].start_line < w[1].start_line));
+}
+
+#[test]
+fn submit_pr_review_builds_expected_gh_args_and_validates_body() {
+    let temp = create_temp_repo_with_working_change();
+    let repo_path = temp.path().to_string_lossy().to_string();
+
+    // 1. Approve with empty body -> --approve without --body, resolved meta returned.
+    let approve_runner = MockGhRunner::new(vec![
+        Ok("✓ Approved pull request #42\n".into()),
+        Ok(
+            r#"{"headRefName":"feat/review-flow","url":"https://github.com/org/repo/pull/42"}"#
+                .into(),
+        ),
+    ]);
+    let approve_res = submit_pr_review_with_runner(
+        SubmitPrReviewRequest {
+            repo_path: repo_path.clone(),
+            pr_number: 42,
+            verdict: PrReviewVerdict::Approve,
+            body: "   ".into(),
+        },
+        &approve_runner,
+    )
+    .expect("approve with empty body succeeds");
+
+    assert_eq!(approve_res.action, "approve");
+    assert_eq!(approve_res.pr_number, 42);
+    assert_eq!(approve_res.head_ref.as_deref(), Some("feat/review-flow"));
+    assert_eq!(
+        approve_res.url.as_deref(),
+        Some("https://github.com/org/repo/pull/42")
+    );
+    let approve_calls = approve_runner.calls();
+    assert_eq!(
+        approve_calls[0].repo_path,
+        fs::canonicalize(temp.path()).expect("canonical temp path")
+    );
+    assert_eq!(
+        approve_calls[0].args,
+        vec!["pr", "review", "42", "--approve"]
+    );
+
+    // 2. RequestChanges with empty body -> rejected before invoking gh.
+    let rc_empty_runner = MockGhRunner::new(vec![]);
+    let rc_err = submit_pr_review_with_runner(
+        SubmitPrReviewRequest {
+            repo_path: repo_path.clone(),
+            pr_number: 42,
+            verdict: PrReviewVerdict::RequestChanges,
+            body: "   ".into(),
+        },
+        &rc_empty_runner,
+    )
+    .expect_err("empty request changes body must be rejected");
+    assert!(matches!(rc_err, AppError::GitError(msg) if msg.contains("Request Changes")));
+    assert!(rc_empty_runner.calls().is_empty());
+
+    // 3. RequestChanges with body -> --request-changes --body ...
+    let rc_runner = MockGhRunner::new(vec![
+        Ok("https://github.com/org/repo/pull/42#pullrequestreview-1\n".into()),
+        Err(GhCliFailure::NotFound),
+    ]);
+    let rc_res = submit_pr_review_with_runner(
+        SubmitPrReviewRequest {
+            repo_path: repo_path.clone(),
+            pr_number: 42,
+            verdict: PrReviewVerdict::RequestChanges,
+            body: "テストを追加してください".into(),
+        },
+        &rc_runner,
+    )
+    .expect("request changes succeeds");
+    assert_eq!(rc_res.action, "request_changes");
+    assert_eq!(
+        rc_res.url.as_deref(),
+        Some("https://github.com/org/repo/pull/42#pullrequestreview-1")
+    );
+    assert_eq!(
+        rc_runner.calls()[0].args,
+        vec![
+            "pr",
+            "review",
+            "42",
+            "--request-changes",
+            "--body",
+            "テストを追加してください"
+        ]
+    );
+
+    // 4. Comment with empty body rejected, with body -> --comment --body ...
+    let comment_empty = submit_pr_review_with_runner(
+        SubmitPrReviewRequest {
+            repo_path: repo_path.clone(),
+            pr_number: 42,
+            verdict: PrReviewVerdict::Comment,
+            body: "".into(),
+        },
+        &rc_empty_runner,
+    )
+    .expect_err("empty comment rejected");
+    assert!(matches!(comment_empty, AppError::GitError(_)));
+
+    let comment_runner = MockGhRunner::new(vec![Ok(String::new()), Err(GhCliFailure::NotFound)]);
+    let comment_res = submit_pr_review_with_runner(
+        SubmitPrReviewRequest {
+            repo_path,
+            pr_number: 42,
+            verdict: PrReviewVerdict::Comment,
+            body: "確認しました".into(),
+        },
+        &comment_runner,
+    )
+    .expect("comment succeeds");
+    assert_eq!(comment_res.action, "comment");
+    assert_eq!(
+        comment_runner.calls()[0].args,
+        vec!["pr", "review", "42", "--comment", "--body", "確認しました"]
+    );
+}
+
+#[test]
+fn merge_pull_request_supports_all_methods_delete_branch_and_head_ref() {
+    let temp = create_temp_repo_with_working_change();
+    let repo_path = temp.path().to_string_lossy().to_string();
+
+    for (method, expected_flag, expected_action, delete_branch) in [
+        (MergePrMethod::Merge, "--merge", "merge", false),
+        (MergePrMethod::Squash, "--squash", "squash", true),
+        (MergePrMethod::Rebase, "--rebase", "rebase", false),
+    ] {
+        let runner = MockGhRunner::new(vec![
+            Ok("✓ Merged pull request #15\n".into()),
+            Ok(
+                r#"{"headRefName":"feat/pr-15","url":"https://github.com/org/repo/pull/15"}"#
+                    .into(),
+            ),
+        ]);
+        let res = merge_pull_request_with_runner(
+            MergePrRequest {
+                repo_path: repo_path.clone(),
+                pr_number: 15,
+                method,
+                delete_branch,
+            },
+            &runner,
+        )
+        .expect("merge succeeds");
+
+        assert_eq!(res.action, expected_action);
+        assert_eq!(res.pr_number, 15);
+        assert_eq!(res.head_ref.as_deref(), Some("feat/pr-15"));
+        assert_eq!(
+            res.url.as_deref(),
+            Some("https://github.com/org/repo/pull/15")
+        );
+
+        let mut expected_args = vec!["pr", "merge", "15", expected_flag];
+        if delete_branch {
+            expected_args.push("--delete-branch");
+        }
+        assert_eq!(runner.calls()[0].args, expected_args);
+    }
+}
+
+#[test]
+fn close_pull_request_passes_optional_comment_and_delete_branch() {
+    let temp = create_temp_repo_with_working_change();
+    let repo_path = temp.path().to_string_lossy().to_string();
+
+    let runner_with_opts = MockGhRunner::new(vec![
+        Ok("✓ Closed pull request #21\n".into()),
+        Ok(r#"{"headRefName":"feat/old-21","url":"https://github.com/org/repo/pull/21"}"#.into()),
+    ]);
+    let res = close_pull_request_with_runner(
+        ClosePrRequest {
+            repo_path: repo_path.clone(),
+            pr_number: 21,
+            comment: Some("別PRで対応するためクローズします".into()),
+            delete_branch: true,
+        },
+        &runner_with_opts,
+    )
+    .expect("close with comment succeeds");
+
+    assert_eq!(res.action, "close");
+    assert_eq!(res.head_ref.as_deref(), Some("feat/old-21"));
+    assert_eq!(
+        runner_with_opts.calls()[0].args,
+        vec![
+            "pr",
+            "close",
+            "21",
+            "--comment",
+            "別PRで対応するためクローズします",
+            "--delete-branch"
+        ]
+    );
+
+    let runner_minimal = MockGhRunner::new(vec![Ok(String::new()), Err(GhCliFailure::NotFound)]);
+    let min_res = close_pull_request_with_runner(
+        ClosePrRequest {
+            repo_path,
+            pr_number: 22,
+            comment: Some("   ".into()),
+            delete_branch: false,
+        },
+        &runner_minimal,
+    )
+    .expect("close without comment succeeds");
+    assert_eq!(min_res.action, "close");
+    assert_eq!(runner_minimal.calls()[0].args, vec!["pr", "close", "22"]);
+}
+
+#[test]
+fn pr_actions_return_clear_japanese_errors_and_async_wrappers_validate_inputs() {
+    let temp = create_temp_repo_with_working_change();
+    let repo_path = temp.path().to_string_lossy().to_string();
+
+    let unauth_runner = MockGhRunner::new(vec![Err(GhCliFailure::NotAuthenticated)]);
+    let err = merge_pull_request_with_runner(
+        MergePrRequest {
+            repo_path: repo_path.clone(),
+            pr_number: 77,
+            method: MergePrMethod::Squash,
+            delete_branch: false,
+        },
+        &unauth_runner,
+    )
+    .expect_err("unauth error");
+    assert!(err.to_string().contains("gh auth login"));
+
+    let not_found_runner = MockGhRunner::new(vec![Err(GhCliFailure::PrNotFound)]);
+    let err_nf = close_pull_request_with_runner(
+        ClosePrRequest {
+            repo_path: repo_path.clone(),
+            pr_number: 88,
+            comment: None,
+            delete_branch: false,
+        },
+        &not_found_runner,
+    )
+    .expect_err("pr not found");
+    assert!(err_nf.to_string().contains("PR #88"));
+
+    let cmd_fail_runner = MockGhRunner::new(vec![Err(GhCliFailure::CommandFailed {
+        exit_code: Some(1),
+        reason: "required status check pending".into(),
+    })]);
+    let err_cmd = submit_pr_review_with_runner(
+        SubmitPrReviewRequest {
+            repo_path,
+            pr_number: 99,
+            verdict: PrReviewVerdict::Approve,
+            body: String::new(),
+        },
+        &cmd_fail_runner,
+    )
+    .expect_err("command failed");
+    assert!(err_cmd.to_string().contains("PR #99"));
+    assert!(err_cmd
+        .to_string()
+        .contains("required status check pending"));
+
+    // Async wrappers through crate::run_blocking reject pr_number = 0 cleanly.
+    let async_review_err =
+        tauri::async_runtime::block_on(submit_pr_review(SubmitPrReviewRequest {
+            repo_path: "/nonexistent".into(),
+            pr_number: 0,
+            verdict: PrReviewVerdict::Approve,
+            body: String::new(),
+        }))
+        .expect_err("pr 0 rejected");
+    assert!(matches!(async_review_err, AppError::InvalidRevision(_)));
+
+    let async_merge_err = tauri::async_runtime::block_on(merge_pull_request(MergePrRequest {
+        repo_path: "/nonexistent".into(),
+        pr_number: 0,
+        method: MergePrMethod::Merge,
+        delete_branch: false,
+    }))
+    .expect_err("pr 0 rejected");
+    assert!(matches!(async_merge_err, AppError::InvalidRevision(_)));
+
+    let async_close_err = tauri::async_runtime::block_on(close_pull_request(ClosePrRequest {
+        repo_path: "/nonexistent".into(),
+        pr_number: 0,
+        comment: None,
+        delete_branch: false,
+    }))
+    .expect_err("pr 0 rejected");
+    assert!(matches!(async_close_err, AppError::InvalidRevision(_)));
 }

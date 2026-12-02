@@ -19,12 +19,17 @@ use crate::features::ai_providers::{create_provider, AiProvider, ProviderPromptR
 use crate::features::diff_engine::get_module_diff_sync;
 
 use self::gh::{
-    fetch_issue_detail, fetch_pr_and_issues, fetch_pr_detail, fetch_pr_view, GhCliFailure, GhPrView,
+    execute_close_pull_request, execute_merge_pull_request, execute_submit_pr_review,
+    fetch_issue_detail, fetch_issue_detail_with_runner, fetch_pr_and_issues, fetch_pr_detail,
+    fetch_pr_detail_with_runner, fetch_pr_view, validate_pr_number, GhCliFailure, GhPrView,
+    GhRunner, SystemGhRunner,
 };
 use self::prompt::{
-    briefing_json_schema, build_briefing_prompts, build_review_question_prompts,
-    build_send_fix_prompts, build_send_fix_result, default_source_label,
-    parse_review_briefing_response, parse_voice_review_reply, voice_review_json_schema,
+    briefing_json_schema, build_briefing_prompts, build_file_walkthrough_prompts,
+    build_pr_overview_prompts, build_review_question_prompts, build_send_fix_prompts,
+    build_send_fix_result, default_source_label, extract_file_hunks, file_walkthrough_json_schema,
+    parse_file_walkthrough_response, parse_pr_overview_response, parse_review_briefing_response,
+    parse_voice_review_reply, pr_overview_json_schema, voice_review_json_schema,
 };
 
 /// Phase 3: resolve a PR number to a concrete `DiffTarget` via local refs or `gh` CLI.
@@ -149,16 +154,23 @@ pub(crate) fn send_fix_to_agent_sync(request: SendFixRequest) -> Result<SendFixR
         provider = ?request.provider,
         has_pr = request.pr_number.is_some(),
         has_issue = request.issue_number.is_some(),
-        mode = ?request.mode
+        mode = ?request.mode,
+        diff_files = tracing::field::Empty,
+        prompt_chars = tracing::field::Empty,
+        file_order_count = tracing::field::Empty
     )
 )]
 pub async fn generate_pr_overview(
     request: PrOverviewRequest,
 ) -> Result<PrOverviewBriefing, AppError> {
-    let _ = request;
-    Err(AppError::NotImplemented(
-        "generate_pr_overview is not implemented yet".to_string(),
-    ))
+    crate::run_blocking(move || generate_pr_overview_sync(request)).await
+}
+
+pub(crate) fn generate_pr_overview_sync(
+    request: PrOverviewRequest,
+) -> Result<PrOverviewBriefing, AppError> {
+    let provider = create_provider(request.provider);
+    generate_pr_overview_with_deps(request, provider.as_ref(), &SystemGhRunner)
 }
 
 #[tauri::command]
@@ -169,16 +181,24 @@ pub async fn generate_pr_overview(
         provider = ?request.provider,
         has_pr = request.pr_number.is_some(),
         has_issue = request.issue_number.is_some(),
-        include_hunk_walkthrough = request.include_hunk_walkthrough
+        include_hunk_walkthrough = request.include_hunk_walkthrough,
+        reviewed_contexts_count = request.reviewed_contexts.len(),
+        has_session_id = request.session_id.is_some(),
+        prompt_chars = tracing::field::Empty,
+        hunks_count = tracing::field::Empty
     )
 )]
 pub async fn generate_file_walkthrough(
     request: FileWalkthroughRequest,
 ) -> Result<FileWalkthroughBriefing, AppError> {
-    let _ = request;
-    Err(AppError::NotImplemented(
-        "generate_file_walkthrough is not implemented yet".to_string(),
-    ))
+    crate::run_blocking(move || generate_file_walkthrough_sync(request)).await
+}
+
+pub(crate) fn generate_file_walkthrough_sync(
+    request: FileWalkthroughRequest,
+) -> Result<FileWalkthroughBriefing, AppError> {
+    let provider = create_provider(request.provider);
+    generate_file_walkthrough_with_deps(request, provider.as_ref(), &SystemGhRunner)
 }
 
 #[tauri::command]
@@ -187,14 +207,27 @@ pub async fn generate_file_walkthrough(
     skip_all,
     fields(
         pr_number = request.pr_number,
-        verdict = ?request.verdict
+        verdict = ?request.verdict,
+        body_chars = request.body.trim().chars().count()
     )
 )]
 pub async fn submit_pr_review(request: SubmitPrReviewRequest) -> Result<PrActionResult, AppError> {
-    let _ = request;
-    Err(AppError::NotImplemented(
-        "submit_pr_review is not implemented yet".to_string(),
-    ))
+    crate::run_blocking(move || submit_pr_review_sync(request)).await
+}
+
+pub(crate) fn submit_pr_review_sync(
+    request: SubmitPrReviewRequest,
+) -> Result<PrActionResult, AppError> {
+    submit_pr_review_with_runner(request, &SystemGhRunner)
+}
+
+pub(crate) fn submit_pr_review_with_runner(
+    request: SubmitPrReviewRequest,
+    gh_runner: &dyn GhRunner,
+) -> Result<PrActionResult, AppError> {
+    validate_pr_number(request.pr_number)?;
+    let repo_root = resolve_repo_root(&request.repo_path)?;
+    execute_submit_pr_review(&repo_root, &request, gh_runner)
 }
 
 #[tauri::command]
@@ -208,10 +241,20 @@ pub async fn submit_pr_review(request: SubmitPrReviewRequest) -> Result<PrAction
     )
 )]
 pub async fn merge_pull_request(request: MergePrRequest) -> Result<PrActionResult, AppError> {
-    let _ = request;
-    Err(AppError::NotImplemented(
-        "merge_pull_request is not implemented yet".to_string(),
-    ))
+    crate::run_blocking(move || merge_pull_request_sync(request)).await
+}
+
+pub(crate) fn merge_pull_request_sync(request: MergePrRequest) -> Result<PrActionResult, AppError> {
+    merge_pull_request_with_runner(request, &SystemGhRunner)
+}
+
+pub(crate) fn merge_pull_request_with_runner(
+    request: MergePrRequest,
+    gh_runner: &dyn GhRunner,
+) -> Result<PrActionResult, AppError> {
+    validate_pr_number(request.pr_number)?;
+    let repo_root = resolve_repo_root(&request.repo_path)?;
+    execute_merge_pull_request(&repo_root, &request, gh_runner)
 }
 
 #[tauri::command]
@@ -220,14 +263,163 @@ pub async fn merge_pull_request(request: MergePrRequest) -> Result<PrActionResul
     skip_all,
     fields(
         pr_number = request.pr_number,
+        has_comment = request.comment.as_deref().is_some_and(|c| !c.trim().is_empty()),
         delete_branch = request.delete_branch
     )
 )]
 pub async fn close_pull_request(request: ClosePrRequest) -> Result<PrActionResult, AppError> {
-    let _ = request;
-    Err(AppError::NotImplemented(
-        "close_pull_request is not implemented yet".to_string(),
-    ))
+    crate::run_blocking(move || close_pull_request_sync(request)).await
+}
+
+pub(crate) fn close_pull_request_sync(request: ClosePrRequest) -> Result<PrActionResult, AppError> {
+    close_pull_request_with_runner(request, &SystemGhRunner)
+}
+
+pub(crate) fn close_pull_request_with_runner(
+    request: ClosePrRequest,
+    gh_runner: &dyn GhRunner,
+) -> Result<PrActionResult, AppError> {
+    validate_pr_number(request.pr_number)?;
+    let repo_root = resolve_repo_root(&request.repo_path)?;
+    execute_close_pull_request(&repo_root, &request, gh_runner)
+}
+
+pub(crate) fn generate_pr_overview_with_deps(
+    request: PrOverviewRequest,
+    provider: &dyn AiProvider,
+    gh_runner: &dyn GhRunner,
+) -> Result<PrOverviewBriefing, AppError> {
+    let repo_root = resolve_repo_root(&request.repo_path)?;
+    let diff_stream = load_target_diff(&request.repo_path, &request.target, None)?;
+
+    let pr_detail = request
+        .pr_number
+        .and_then(|num| fetch_pr_detail_with_runner(&repo_root, num, gh_runner));
+    let issue_detail = request
+        .issue_number
+        .and_then(|num| fetch_issue_detail_with_runner(&repo_root, num, gh_runner));
+
+    let source_label =
+        default_source_label(&request.target, pr_detail.as_ref(), issue_detail.as_ref());
+
+    let (system_prompt, prompt) = build_pr_overview_prompts(
+        &request,
+        pr_detail.as_ref(),
+        issue_detail.as_ref(),
+        &diff_stream,
+        &source_label,
+    );
+
+    let span = tracing::Span::current();
+    span.record("diff_files", diff_stream.files.len());
+    span.record("prompt_chars", prompt.len());
+
+    let response = provider.execute_prompt(&ProviderPromptRequest {
+        repo_path: request.repo_path.clone(),
+        model_id: request.model_id.clone(),
+        effort: request.effort,
+        prompt,
+        system_prompt: Some(system_prompt),
+        session_id: None,
+        json_schema: Some(pr_overview_json_schema()),
+        allow_edits: false,
+    })?;
+
+    let overview = parse_pr_overview_response(
+        &response.text,
+        &request,
+        pr_detail.as_ref(),
+        issue_detail.as_ref(),
+        &diff_stream,
+        &source_label,
+        response.session_id,
+    )?;
+    span.record("file_order_count", overview.file_order.len());
+    Ok(overview)
+}
+
+pub(crate) fn generate_file_walkthrough_with_deps(
+    request: FileWalkthroughRequest,
+    provider: &dyn AiProvider,
+    gh_runner: &dyn GhRunner,
+) -> Result<FileWalkthroughBriefing, AppError> {
+    let normalized_file_path = request.file_path.trim().trim_start_matches("./");
+    if normalized_file_path.is_empty() {
+        return Err(AppError::InvalidRevision(
+            "案内対象のファイルパスを指定してください。".to_string(),
+        ));
+    }
+
+    let repo_root = resolve_repo_root(&request.repo_path)?;
+    let diff_stream = load_target_diff(
+        &request.repo_path,
+        &request.target,
+        Some(normalized_file_path),
+    )?;
+
+    let file_diff = diff_stream
+        .files
+        .iter()
+        .find(|f| f.path == normalized_file_path)
+        .or_else(|| diff_stream.files.first())
+        .ok_or_else(|| {
+            AppError::InvalidRevision(format!(
+                "指定されたファイル `{normalized_file_path}` の変更差分が見つかりませんでした。"
+            ))
+        })?;
+
+    let extracted_hunks = if request.include_hunk_walkthrough {
+        extract_file_hunks(file_diff)
+    } else {
+        Vec::new()
+    };
+
+    let fallback_gh_detail = if request.pr_goal_context.trim().is_empty() {
+        request
+            .pr_number
+            .and_then(|num| fetch_pr_detail_with_runner(&repo_root, num, gh_runner))
+            .or_else(|| {
+                request
+                    .issue_number
+                    .and_then(|num| fetch_issue_detail_with_runner(&repo_root, num, gh_runner))
+            })
+    } else {
+        None
+    };
+
+    let (system_prompt, prompt) = build_file_walkthrough_prompts(
+        &request,
+        file_diff,
+        &extracted_hunks,
+        fallback_gh_detail.as_ref(),
+    );
+
+    let span = tracing::Span::current();
+    span.record("prompt_chars", prompt.len());
+
+    let response = provider.execute_prompt(&ProviderPromptRequest {
+        repo_path: request.repo_path.clone(),
+        model_id: request.model_id.clone(),
+        effort: request.effort,
+        prompt,
+        system_prompt: Some(system_prompt),
+        session_id: request.session_id.clone(),
+        json_schema: Some(file_walkthrough_json_schema(
+            request.include_hunk_walkthrough,
+        )),
+        allow_edits: false,
+    })?;
+
+    let merged_session_id = response.session_id.or_else(|| request.session_id.clone());
+    let walkthrough = parse_file_walkthrough_response(
+        &response.text,
+        &request,
+        file_diff,
+        &extracted_hunks,
+        merged_session_id,
+    )?;
+    span.record("hunks_count", walkthrough.hunks.len());
+    Ok(walkthrough)
 }
 
 pub(crate) fn generate_briefing_with_provider(
