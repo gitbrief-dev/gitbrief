@@ -1,3 +1,4 @@
+import { Children, isValidElement, type ReactElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -8,6 +9,7 @@ import {
   type WorkingTreeStatus_Serialize,
   type WorktreeStatusEntry_Serialize,
 } from "../../generated/bindings";
+import { WorkingTreeBotActions, WorkingTreePanel } from "../diff/WorkingTreePanel";
 import {
   checkoutRef,
   cleanupWorktrees,
@@ -37,13 +39,14 @@ import { CommitInspector } from "./CommitInspector";
 import {
   dispatchGraphMutationRefresh,
   dispatchGraphRangeBriefMe,
+  executeGraphBotPush,
   GraphScreen,
   resolveCommitClickTransition,
   resolveInitialSelectedCommitOid,
   resolveRangeToHeadTransition,
   resolveSelectionAfterOrientationSwitch,
 } from "./GraphScreen";
-import { GraphToolbar } from "./GraphToolbar";
+import { GraphToolbar, GraphToolbarBotControls } from "./GraphToolbar";
 import {
   buildGraphRangeBriefingContext,
   normalizeCommitRange,
@@ -1314,5 +1317,323 @@ describe("GraphScreen & subcomponents", () => {
     const combinedHtml = `${horizontalReleaseHtml}${verticalCatchUpHtml}${inspectorHtml}${toolbarStep1Html}${toolbarStep2Html}`;
     expect(combinedHtml).not.toMatch(/whisper/i);
     expect(combinedHtml).not.toMatch(/\p{Extended_Pictographic}/u);
+  });
+
+  it("renders Agent Bot Push / PR / setup entry points across GraphScreen, GraphToolbar, and WorkingTreePanel (configured & unconfigured)", async () => {
+    function findByTestId(
+      node: unknown,
+      testId: string,
+    ): ReactElement<Record<string, unknown>> | null {
+      if (!isValidElement(node)) {
+        return null;
+      }
+      const props = node.props as Record<string, unknown>;
+      if (props["data-testid"] === testId) {
+        return node as ReactElement<Record<string, unknown>>;
+      }
+      for (const child of Children.toArray(props.children as never)) {
+        const match = findByTestId(child, testId);
+        if (match) return match;
+      }
+      return null;
+    }
+
+    const headCommit = PREVIEW_GRAPH_SNAPSHOT.commits[0];
+    const detail = buildPreviewCommitDetail(headCommit);
+    const sampleWtStatus: WorkingTreeStatus_Serialize = {
+      repo_path: PREVIEW_GRAPH_SNAPSHOT.repo.path,
+      head_branch: "feat/agent-bot-workflow",
+      ahead: 2,
+      behind: 0,
+      remote_name: "origin",
+      remote_url: "https://github.com/gitbrief-dev/gitbrief.git",
+      files: [],
+      staged_count: 0,
+      unstaged_count: 0,
+    };
+
+    // 1. Unconfigured GraphScreen & GraphToolbar
+    const onOpenSetupToolbar = vi.fn();
+    const graphUnconfiguredHtml = renderToStaticMarkup(
+      <GraphScreen
+        repo={PREVIEW_GRAPH_SNAPSHOT.repo}
+        orientation="vertical"
+        sidebarOpen={true}
+        onToggleSidebar={vi.fn()}
+        onOpenDiff={vi.fn()}
+        snapshotOverride={PREVIEW_GRAPH_SNAPSHOT}
+        detailOverride={detail}
+        workingTreeStatus={sampleWtStatus}
+        agentBotConfigured={false}
+        onOpenAgentBotSetup={onOpenSetupToolbar}
+      />,
+    );
+
+    expect(graphUnconfiguredHtml).toContain('data-testid="graph-bot-setup-btn"');
+    expect(graphUnconfiguredHtml).toContain("Bot連携");
+    expect(graphUnconfiguredHtml).not.toContain('data-testid="graph-bot-push-btn"');
+    expect(graphUnconfiguredHtml).not.toContain('data-testid="graph-bot-pr-btn"');
+
+    const unconfiguredControls = GraphToolbarBotControls({
+      agentBotConfigured: false,
+      isBotPushBusy: false,
+      disabled: false,
+      onOpenAgentBotSetup: onOpenSetupToolbar,
+    });
+    const setupBtn = findByTestId(unconfiguredControls, "graph-bot-setup-btn");
+    expect(setupBtn).not.toBeNull();
+    expect(setupBtn?.props.disabled).toBe(false);
+    (setupBtn?.props.onClick as (() => void) | undefined)?.();
+    expect(onOpenSetupToolbar).toHaveBeenCalledTimes(1);
+
+    // Omitting onOpenAgentBotSetup keeps unconfigured button safely disabled
+    const disabledControls = GraphToolbarBotControls({
+      agentBotConfigured: false,
+      isBotPushBusy: false,
+      disabled: false,
+    });
+    expect(findByTestId(disabledControls, "graph-bot-setup-btn")?.props.disabled).toBe(true);
+
+    // 2. Configured GraphScreen & GraphToolbar
+    const onPushAsBotToolbar = vi.fn();
+    const onCreateBotPrToolbar = vi.fn();
+    const graphConfiguredHtml = renderToStaticMarkup(
+      <GraphScreen
+        repo={PREVIEW_GRAPH_SNAPSHOT.repo}
+        orientation="horizontal"
+        sidebarOpen={true}
+        onToggleSidebar={vi.fn()}
+        onOpenDiff={vi.fn()}
+        snapshotOverride={PREVIEW_GRAPH_SNAPSHOT}
+        workingTreeStatus={sampleWtStatus}
+        agentBotConfigured={true}
+        botActorLogin="gitbrief-agent[bot]"
+        onGitPushAsBot={onPushAsBotToolbar}
+        onOpenCreateBotPr={onCreateBotPrToolbar}
+      />,
+    );
+
+    expect(graphConfiguredHtml).toContain('data-testid="graph-bot-push-btn"');
+    expect(graphConfiguredHtml).toContain("Bot Push");
+    expect(graphConfiguredHtml).toContain('data-testid="graph-bot-pr-btn"');
+    expect(graphConfiguredHtml).toContain("Bot PR作成");
+    expect(graphConfiguredHtml).toContain("gitbrief-agent[bot]");
+    expect(graphConfiguredHtml).not.toContain('data-testid="graph-bot-setup-btn"');
+
+    // Responsive 1024px-1440px checks: Row 1 & Row 2 wrap cleanly and buttons prevent internal wrapping
+    expect(graphConfiguredHtml).toContain("flex min-w-0 flex-1 flex-wrap items-center gap-2");
+    expect(graphConfiguredHtml).toContain("min-w-[120px]");
+    expect(graphConfiguredHtml).toContain("shrink-0 items-center gap-1 whitespace-nowrap");
+    expect(graphConfiguredHtml).toContain("xl:inline-flex");
+
+    const configuredControls = GraphToolbarBotControls({
+      agentBotConfigured: true,
+      botActorLogin: "gitbrief-agent[bot]",
+      isBotPushBusy: false,
+      disabled: false,
+      onGitPushAsBot: onPushAsBotToolbar,
+      onOpenCreateBotPr: onCreateBotPrToolbar,
+    });
+    const botPushBtn = findByTestId(configuredControls, "graph-bot-push-btn");
+    const botPrBtn = findByTestId(configuredControls, "graph-bot-pr-btn");
+    (botPushBtn?.props.onClick as (() => void) | undefined)?.();
+    (botPrBtn?.props.onClick as (() => void) | undefined)?.();
+    expect(onPushAsBotToolbar).toHaveBeenCalledTimes(1);
+    expect(onCreateBotPrToolbar).toHaveBeenCalledTimes(1);
+
+    // 3. Busy states via syncBusyAction="push_bot" and botSyncBusy=true
+    const toolbarBusyHtml = renderToStaticMarkup(
+      <GraphToolbar
+        headBranch="feat/agent-bot-workflow"
+        orientation="vertical"
+        onChangeOrientation={vi.fn()}
+        searchQuery=""
+        onChangeSearchQuery={vi.fn()}
+        totalCommitCount={10}
+        filteredCommitCount={10}
+        hasHeadCommit={true}
+        onJumpToHead={vi.fn()}
+        isDirty={false}
+        stagedCount={0}
+        unstagedCount={0}
+        ahead={2}
+        behind={0}
+        remoteName="origin"
+        syncBusyAction="push_bot"
+        agentBotConfigured={true}
+        botActorLogin="gitbrief-agent[bot]"
+        syncStatusMessage={null}
+        syncErrorMessage={null}
+        onDismissSyncMessage={vi.fn()}
+        onGitFetch={vi.fn()}
+        onGitPull={vi.fn()}
+        onGitPush={vi.fn()}
+        onGitPushAsBot={vi.fn()}
+        onOpenCreateBotPr={vi.fn()}
+        onOpenWorkingTreeDiff={vi.fn()}
+        onCreateBranch={vi.fn(async () => true)}
+        onCreateTag={vi.fn(async () => true)}
+        defaultTargetOid={null}
+        defaultTargetLabel={null}
+        activeInlineForm={null}
+        onChangeActiveInlineForm={vi.fn()}
+        mutationBusy={false}
+      />,
+    );
+    expect(toolbarBusyHtml).toContain("animate-spin");
+    expect(toolbarBusyHtml).toContain('data-testid="graph-bot-push-btn"');
+    expect(toolbarBusyHtml).toContain('disabled=""');
+
+    // 4. executeGraphBotPush custom callback & Tauri command fallback
+    const busyStates: Array<string | null> = [];
+    const customPushSpy = vi.fn(async () => {});
+    const setStatusSpy = vi.fn();
+    const setErrorSpy = vi.fn();
+    const countsSpy = vi.fn();
+    const refreshSpy = vi.fn(async () => {});
+
+    await executeGraphBotPush({
+      activeRepoPath: "/repo/gitbrief",
+      tauriActive: false,
+      onGitPushAsBot: customPushSpy,
+      setSyncBusyAction: (a) => busyStates.push(a),
+      setSyncStatusMessage: setStatusSpy,
+      setSyncErrorMessage: setErrorSpy,
+      onSyncCountsUpdated: countsSpy,
+      refreshAfterMutation: refreshSpy,
+    });
+    expect(customPushSpy).toHaveBeenCalledTimes(1);
+    expect(busyStates).toEqual(["push_bot", null]);
+
+    const tauriPushSpy = vi.fn(async () => ({
+      action: "push_bot",
+      summary: "gitbrief-agent[bot] 名義で push 完了",
+      ahead: 0,
+      behind: 0,
+    }));
+    await executeGraphBotPush({
+      activeRepoPath: "/repo/gitbrief",
+      tauriActive: true,
+      pushBranchAsBot: tauriPushSpy,
+      setSyncBusyAction: (a) => busyStates.push(a),
+      setSyncStatusMessage: setStatusSpy,
+      setSyncErrorMessage: setErrorSpy,
+      onSyncCountsUpdated: countsSpy,
+      refreshAfterMutation: refreshSpy,
+    });
+    expect(tauriPushSpy).toHaveBeenCalledWith("/repo/gitbrief");
+    expect(countsSpy).toHaveBeenCalledWith(0, 0);
+    expect(setStatusSpy).toHaveBeenCalledWith("gitbrief-agent[bot] 名義で push 完了");
+    expect(refreshSpy).toHaveBeenCalledTimes(1);
+
+    await executeGraphBotPush({
+      activeRepoPath: "/repo/gitbrief",
+      tauriActive: false,
+      setSyncBusyAction: (a) => busyStates.push(a),
+      setSyncStatusMessage: setStatusSpy,
+      setSyncErrorMessage: setErrorSpy,
+      onSyncCountsUpdated: countsSpy,
+      refreshAfterMutation: refreshSpy,
+    });
+    expect(setErrorSpy).toHaveBeenCalledWith(
+      "Bot 名義の Push 操作は Tauri デスクトップ起動時に動作します。",
+    );
+
+    // 5. WorkingTreePanel Bot action strip (unconfigured & configured, sidebar & top)
+    const onWtPushAsBot = vi.fn();
+    const onWtCreateBotPr = vi.fn();
+    const onWtSetup = vi.fn();
+
+    const wtUnconfiguredHtml = renderToStaticMarkup(
+      <WorkingTreePanel
+        variant="sidebar"
+        status={sampleWtStatus}
+        agentBotConfigured={false}
+        onOpenAgentBotSetup={onWtSetup}
+      />,
+    );
+    expect(wtUnconfiguredHtml).toContain('data-testid="wt-bot-actions"');
+    expect(wtUnconfiguredHtml).toContain('data-testid="wt-bot-setup-btn"');
+    expect(wtUnconfiguredHtml).toContain("Agent Bot 設定（自己PR回避）");
+    expect(wtUnconfiguredHtml).toContain("未設定");
+    expect(wtUnconfiguredHtml).not.toContain('data-testid="wt-bot-push-btn"');
+
+    const wtUnconfiguredActions = WorkingTreeBotActions({
+      agentBotConfigured: false,
+      isBusy: false,
+      isBotPushBusy: false,
+      onOpenAgentBotSetup: onWtSetup,
+    });
+    (
+      findByTestId(wtUnconfiguredActions, "wt-bot-setup-btn")?.props.onClick as
+        | (() => void)
+        | undefined
+    )?.();
+    expect(onWtSetup).toHaveBeenCalledTimes(1);
+
+    const wtConfiguredHtml = renderToStaticMarkup(
+      <WorkingTreePanel
+        variant="sidebar"
+        status={sampleWtStatus}
+        agentBotConfigured={true}
+        botActorLogin="gitbrief-agent[bot]"
+        onPushAsBot={onWtPushAsBot}
+        onOpenCreateBotPr={onWtCreateBotPr}
+        onOpenAgentBotSetup={onWtSetup}
+      />,
+    );
+    expect(wtConfiguredHtml).toContain("Bot 名義公開");
+    expect(wtConfiguredHtml).toContain("gitbrief-agent[bot]");
+    expect(wtConfiguredHtml).toContain('data-testid="wt-bot-push-btn"');
+    expect(wtConfiguredHtml).toContain("Bot として Push");
+    expect(wtConfiguredHtml).toContain("↑2");
+    expect(wtConfiguredHtml).toContain('data-testid="wt-bot-pr-btn"');
+    expect(wtConfiguredHtml).toContain("Bot として PR 作成");
+    expect(wtConfiguredHtml).toContain('data-testid="wt-bot-settings-link"');
+
+    const wtConfiguredBusyHtml = renderToStaticMarkup(
+      <WorkingTreePanel
+        variant="top"
+        status={sampleWtStatus}
+        agentBotConfigured={true}
+        botActorLogin="gitbrief-agent[bot]"
+        botActionBusy={true}
+        onPushAsBot={onWtPushAsBot}
+        onOpenCreateBotPr={onWtCreateBotPr}
+      />,
+    );
+    expect(wtConfiguredBusyHtml).toContain("animate-spin");
+    expect(wtConfiguredBusyHtml).toContain('disabled=""');
+
+    const wtConfiguredActions = WorkingTreeBotActions({
+      agentBotConfigured: true,
+      botActorLogin: "gitbrief-agent[bot]",
+      ahead: 2,
+      isBusy: false,
+      isBotPushBusy: false,
+      onPushAsBot: onWtPushAsBot,
+      onOpenCreateBotPr: onWtCreateBotPr,
+      onOpenAgentBotSetup: onWtSetup,
+    });
+    (
+      findByTestId(wtConfiguredActions, "wt-bot-push-btn")?.props.onClick as
+        | (() => void)
+        | undefined
+    )?.();
+    (
+      findByTestId(wtConfiguredActions, "wt-bot-pr-btn")?.props.onClick as (() => void) | undefined
+    )?.();
+    (
+      findByTestId(wtConfiguredActions, "wt-bot-settings-link")?.props.onClick as
+        | (() => void)
+        | undefined
+    )?.();
+    expect(onWtPushAsBot).toHaveBeenCalledTimes(1);
+    expect(onWtCreateBotPr).toHaveBeenCalledTimes(1);
+    expect(onWtSetup).toHaveBeenCalledTimes(2);
+
+    const allBotHtml = `${graphUnconfiguredHtml}${graphConfiguredHtml}${toolbarBusyHtml}${wtUnconfiguredHtml}${wtConfiguredHtml}${wtConfiguredBusyHtml}`;
+    expect(allBotHtml).not.toMatch(/whisper/i);
+    expect(allBotHtml).not.toMatch(/\p{Extended_Pictographic}/u);
   });
 });
