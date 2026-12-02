@@ -183,6 +183,14 @@ pub enum BriefingGenerationMode {
     EagerAll,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum BriefingGranularity {
+    #[default]
+    ByFile,
+    ByCommit,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "snake_case")]
 pub enum FileStepPriority {
@@ -203,6 +211,20 @@ pub struct RecommendedFileStep {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct RecommendedCommitStep {
+    pub step_index: u32,
+    pub oid: String,
+    pub short_oid: String,
+    pub message_subject: String,
+    pub priority: FileStepPriority,
+    pub reason: String,
+    pub default_skip: bool,
+    pub changed_files_count: u32,
+    pub additions: u32,
+    pub deletions: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub struct PrOverviewRequest {
     pub repo_path: String,
     pub target: DiffTarget,
@@ -210,6 +232,7 @@ pub struct PrOverviewRequest {
     pub pr_number: Option<u32>,
     pub scope: BriefingScopeOptions,
     pub mode: BriefingGenerationMode,
+    pub granularity: BriefingGranularity,
     pub provider: AiProviderKind,
     pub model_id: String,
     pub effort: EffortLevel,
@@ -222,7 +245,9 @@ pub struct PrOverviewBriefing {
     pub scope_badge: String,
     pub who_and_problem: String,
     pub overall_approach: String,
+    pub granularity: BriefingGranularity,
     pub file_order: Vec<RecommendedFileStep>,
+    pub commit_order: Vec<RecommendedCommitStep>,
     pub provider: AiProviderKind,
     pub model_id: String,
     pub effort: EffortLevel,
@@ -397,4 +422,36 @@ pub struct RefineVoiceDraftResult {
     pub refined_text: String,
     pub used_model_id: String,
     pub used_effort: EffortLevel,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct CommitWalkthroughRequest {
+    pub repo_path: String,
+    pub target: DiffTarget,
+    pub commit_oid: String,
+    pub pr_number: Option<u32>,
+    pub issue_number: Option<u32>,
+    pub include_file_guide: bool,
+    pub include_hunk_walkthrough: bool,
+    pub pr_goal_context: String,
+    pub reviewed_commits: Vec<String>,
+    pub session_id: Option<String>,
+    pub provider: AiProviderKind,
+    pub model_id: String,
+    pub effort: EffortLevel,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct CommitWalkthroughBriefing {
+    pub commit_oid: String,
+    pub short_oid: String,
+    pub message_subject: String,
+    pub why_this_commit: String,
+    pub what_changed: String,
+    pub file_order: Vec<RecommendedFileStep>,
+    pub context_takeaway: String,
+    pub provider: AiProviderKind,
+    pub model_id: String,
+    pub effort: EffortLevel,
+    pub session_id: Option<String>,
 }

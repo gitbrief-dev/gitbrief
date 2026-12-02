@@ -45,6 +45,7 @@ export const commands = {
 	/**  Phase 2 (Worker F): gather Issue/PR context and generate a structured reviewer briefing. */
 	generateBriefing: (request: BriefingRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<ReviewBriefing_Serialize>("generate_briefing", { request }, options),
 	generatePrOverview: (request: PrOverviewRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<PrOverviewBriefing_Serialize>("generate_pr_overview", { request }, options),
+	generateCommitWalkthrough: (request: CommitWalkthroughRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<CommitWalkthroughBriefing_Serialize>("generate_commit_walkthrough", { request }, options),
 	generateFileWalkthrough: (request: FileWalkthroughRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<FileWalkthroughBriefing_Serialize>("generate_file_walkthrough", { request }, options),
 	/**  Phase 2 (Worker F): answer an anchored review question or turn spoken feedback into an actionable fix plan. */
 	askReviewQuestion: (request: VoiceReviewRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<VoiceReviewReply_Serialize>("ask_review_question", { request }, options),
@@ -80,6 +81,8 @@ export type AiProviderKind =
 export type AppError = { code: "repo_not_found"; message: string } | { code: "git_error"; message: string } | { code: "invalid_revision"; message: string } | { code: "provider_unavailable"; message: string } | { code: "not_implemented"; message: string } | { code: "io_error"; message: string };
 
 export type BriefingGenerationMode = "on_demand" | "eager_all";
+
+export type BriefingGranularity = "by_file" | "by_commit";
 
 export type BriefingHighlight = BriefingHighlight_Serialize | BriefingHighlight_Deserialize;
 
@@ -265,6 +268,70 @@ export type CommitNode_Serialize = {
 	additions: number,
 	deletions: number,
 	changed_files_count: number,
+};
+
+export type CommitWalkthroughBriefing = CommitWalkthroughBriefing_Serialize | CommitWalkthroughBriefing_Deserialize;
+
+export type CommitWalkthroughBriefing_Deserialize = {
+	commit_oid: string,
+	short_oid: string,
+	message_subject: string,
+	why_this_commit: string,
+	what_changed: string,
+	file_order: RecommendedFileStep[],
+	context_takeaway: string,
+	provider: AiProviderKind,
+	model_id: string,
+	effort: EffortLevel,
+	session_id?: string | null,
+};
+
+export type CommitWalkthroughBriefing_Serialize = {
+	commit_oid: string,
+	short_oid: string,
+	message_subject: string,
+	why_this_commit: string,
+	what_changed: string,
+	file_order: RecommendedFileStep[],
+	context_takeaway: string,
+	provider: AiProviderKind,
+	model_id: string,
+	effort: EffortLevel,
+	session_id: string | null,
+};
+
+export type CommitWalkthroughRequest = CommitWalkthroughRequest_Serialize | CommitWalkthroughRequest_Deserialize;
+
+export type CommitWalkthroughRequest_Deserialize = {
+	repo_path: string,
+	target: DiffTarget,
+	commit_oid: string,
+	pr_number?: number | null,
+	issue_number?: number | null,
+	include_file_guide: boolean,
+	include_hunk_walkthrough: boolean,
+	pr_goal_context: string,
+	reviewed_commits: string[],
+	session_id?: string | null,
+	provider: AiProviderKind,
+	model_id: string,
+	effort: EffortLevel,
+};
+
+export type CommitWalkthroughRequest_Serialize = {
+	repo_path: string,
+	target: DiffTarget,
+	commit_oid: string,
+	pr_number: number | null,
+	issue_number: number | null,
+	include_file_guide: boolean,
+	include_hunk_walkthrough: boolean,
+	pr_goal_context: string,
+	reviewed_commits: string[],
+	session_id: string | null,
+	provider: AiProviderKind,
+	model_id: string,
+	effort: EffortLevel,
 };
 
 export type DiffRequest = DiffRequest_Serialize | DiffRequest_Deserialize;
@@ -546,7 +613,9 @@ export type PrOverviewBriefing_Deserialize = {
 	scope_badge: string,
 	who_and_problem: string,
 	overall_approach: string,
+	granularity: BriefingGranularity,
 	file_order: RecommendedFileStep[],
+	commit_order: RecommendedCommitStep[],
 	provider: AiProviderKind,
 	model_id: string,
 	effort: EffortLevel,
@@ -559,7 +628,9 @@ export type PrOverviewBriefing_Serialize = {
 	scope_badge: string,
 	who_and_problem: string,
 	overall_approach: string,
+	granularity: BriefingGranularity,
 	file_order: RecommendedFileStep[],
+	commit_order: RecommendedCommitStep[],
 	provider: AiProviderKind,
 	model_id: string,
 	effort: EffortLevel,
@@ -575,6 +646,7 @@ export type PrOverviewRequest_Deserialize = {
 	pr_number?: number | null,
 	scope: BriefingScopeOptions,
 	mode: BriefingGenerationMode,
+	granularity: BriefingGranularity,
 	provider: AiProviderKind,
 	model_id: string,
 	effort: EffortLevel,
@@ -587,6 +659,7 @@ export type PrOverviewRequest_Serialize = {
 	pr_number: number | null,
 	scope: BriefingScopeOptions,
 	mode: BriefingGenerationMode,
+	granularity: BriefingGranularity,
 	provider: AiProviderKind,
 	model_id: string,
 	effort: EffortLevel,
@@ -632,6 +705,19 @@ export type RangeDetail_Serialize = {
 	additions: number,
 	deletions: number,
 	changed_files_count: number,
+};
+
+export type RecommendedCommitStep = {
+	step_index: number,
+	oid: string,
+	short_oid: string,
+	message_subject: string,
+	priority: FileStepPriority,
+	reason: string,
+	default_skip: boolean,
+	changed_files_count: number,
+	additions: number,
+	deletions: number,
 };
 
 export type RecommendedFileStep = {

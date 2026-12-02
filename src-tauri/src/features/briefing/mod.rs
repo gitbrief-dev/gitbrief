@@ -10,11 +10,12 @@ use std::process::Command;
 use git2::{Oid, Repository};
 
 use crate::contracts::{
-    AppError, BriefingRequest, ClosePrRequest, DiffRequest, DiffTarget, FileWalkthroughBriefing,
-    FileWalkthroughRequest, GhContextItem, MergePrRequest, ModuleDiffStream,
-    PostPrInlineCommentRequest, PostPrInlineCommentResult, PrActionResult, PrOverviewBriefing,
-    PrOverviewRequest, RefineVoiceDraftRequest, RefineVoiceDraftResult, ReviewBriefing,
-    SendFixRequest, SendFixResult, SubmitPrReviewRequest, VoiceReviewReply, VoiceReviewRequest,
+    AppError, BriefingRequest, ClosePrRequest, CommitWalkthroughBriefing, CommitWalkthroughRequest,
+    DiffRequest, DiffTarget, FileWalkthroughBriefing, FileWalkthroughRequest, GhContextItem,
+    MergePrRequest, ModuleDiffStream, PostPrInlineCommentRequest, PostPrInlineCommentResult,
+    PrActionResult, PrOverviewBriefing, PrOverviewRequest, RefineVoiceDraftRequest,
+    RefineVoiceDraftResult, ReviewBriefing, SendFixRequest, SendFixResult, SubmitPrReviewRequest,
+    VoiceReviewReply, VoiceReviewRequest,
 };
 use crate::features::ai_providers::{create_provider, AiProvider, ProviderPromptRequest};
 use crate::features::diff_engine::get_module_diff_sync;
@@ -175,6 +176,41 @@ pub(crate) fn generate_pr_overview_sync(
 ) -> Result<PrOverviewBriefing, AppError> {
     let provider = create_provider(request.provider);
     generate_pr_overview_with_deps(request, provider.as_ref(), &SystemGhRunner)
+}
+
+#[tauri::command]
+#[specta::specta]
+#[tracing::instrument(
+    skip_all,
+    fields(
+        provider = ?request.provider,
+        commit_oid = %request.commit_oid,
+        prompt_chars = tracing::field::Empty,
+        file_order_count = tracing::field::Empty
+    )
+)]
+pub async fn generate_commit_walkthrough(
+    request: CommitWalkthroughRequest,
+) -> Result<CommitWalkthroughBriefing, AppError> {
+    crate::run_blocking(move || generate_commit_walkthrough_sync(request)).await
+}
+
+pub(crate) fn generate_commit_walkthrough_sync(
+    request: CommitWalkthroughRequest,
+) -> Result<CommitWalkthroughBriefing, AppError> {
+    let provider = create_provider(request.provider);
+    generate_commit_walkthrough_with_deps(request, provider.as_ref(), &SystemGhRunner)
+}
+
+pub(crate) fn generate_commit_walkthrough_with_deps(
+    request: CommitWalkthroughRequest,
+    _provider: &dyn AiProvider,
+    _gh_runner: &dyn GhRunner,
+) -> Result<CommitWalkthroughBriefing, AppError> {
+    let _repo_root = resolve_repo_root(&request.repo_path)?;
+    Err(AppError::NotImplemented(
+        "コミット単位のウォークスルー生成はまだ実装されていません。".into(),
+    ))
 }
 
 #[tauri::command]

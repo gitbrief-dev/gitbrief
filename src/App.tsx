@@ -759,6 +759,7 @@ export function App() {
             params.selectedGhItem?.kind === "pull_request" ? params.selectedGhItem.number : null,
           scope: params.scope,
           mode: params.mode,
+          granularity: "by_file",
           provider,
           model_id: modelId,
           effort,

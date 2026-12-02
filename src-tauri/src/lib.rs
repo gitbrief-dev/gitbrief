@@ -9,9 +9,10 @@ use crate::contracts::{AppError, VoiceWaveformPayload};
 use crate::features::{
     ai_providers::list_ai_providers,
     briefing::{
-        ask_review_question, close_pull_request, generate_briefing, generate_file_walkthrough,
-        generate_pr_overview, list_pr_issues, merge_pull_request, post_pr_inline_comment,
-        refine_voice_draft, resolve_pr_diff_target, send_fix_to_agent, submit_pr_review,
+        ask_review_question, close_pull_request, generate_briefing, generate_commit_walkthrough,
+        generate_file_walkthrough, generate_pr_overview, list_pr_issues, merge_pull_request,
+        post_pr_inline_comment, refine_voice_draft, resolve_pr_diff_target, send_fix_to_agent,
+        submit_pr_review,
     },
     diff_engine::get_module_diff,
     repo_graph::{
@@ -76,6 +77,7 @@ pub fn build_specta_builder() -> Builder<tauri::Wry> {
             resolve_pr_diff_target,
             generate_briefing,
             generate_pr_overview,
+            generate_commit_walkthrough,
             generate_file_walkthrough,
             ask_review_question,
             send_fix_to_agent,

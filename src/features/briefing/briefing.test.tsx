@@ -164,6 +164,8 @@ const SAMPLE_OVERVIEW: PrOverviewBriefing_Serialize = {
     "レビューを始めた利用者が、音声準備や生成待ちで画面が止まらず、大きなPRでも迷わず確認できるようにします。",
   overall_approach:
     "重い処理を裏側へ切り離しつつ、まずPR全体と追う順番を案内し、各ファイルは必要な時だけ説明を生成します。",
+  granularity: "by_file",
+  commit_order: [],
   file_order: [
     {
       step_index: 1,
@@ -369,6 +371,7 @@ describe("briefingModel: provider sorting, auth badges, models & anchors", () =>
       pr_number: 42,
       scope: DEFAULT_BRIEFING_SCOPE,
       mode: DEFAULT_BRIEFING_MODE,
+      granularity: "by_file",
       provider: "agy",
       model_id: "gemini-2.5-pro",
       effort: "high",

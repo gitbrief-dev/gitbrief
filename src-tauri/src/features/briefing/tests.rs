@@ -6,13 +6,13 @@ use std::sync::{Arc, Mutex};
 use git2::{Repository, Signature};
 
 use crate::contracts::{
-    AiProviderKind, AppError, BriefingGenerationMode, BriefingRequest, BriefingScopeOptions,
-    ClosePrRequest, CodeAnchor, DiffRowKind, DiffTarget, EffortLevel, FileChangeStatus,
-    FileStepPriority, FileWalkthroughContextSummary, FileWalkthroughRequest, FullFileDiff,
-    GhDiffSide, GhItemKind, MergePrMethod, MergePrRequest, MinimapMarker, ModuleDiffStream,
-    PostPrInlineCommentRequest, PrOverviewRequest, PrReviewVerdict, ProviderStatus,
-    RefineVoiceDraftRequest, SendFixRequest, SplitDiffRow, SubmitPrReviewRequest, VoiceDraftKind,
-    VoiceReviewRequest,
+    AiProviderKind, AppError, BriefingGenerationMode, BriefingGranularity, BriefingRequest,
+    BriefingScopeOptions, ClosePrRequest, CodeAnchor, DiffRowKind, DiffTarget, EffortLevel,
+    FileChangeStatus, FileStepPriority, FileWalkthroughContextSummary, FileWalkthroughRequest,
+    FullFileDiff, GhDiffSide, GhItemKind, MergePrMethod, MergePrRequest, MinimapMarker,
+    ModuleDiffStream, PostPrInlineCommentRequest, PrOverviewRequest, PrReviewVerdict,
+    ProviderStatus, RefineVoiceDraftRequest, SendFixRequest, SplitDiffRow, SubmitPrReviewRequest,
+    VoiceDraftKind, VoiceReviewRequest,
 };
 use crate::features::ai_providers::{AiProvider, ProviderPromptRequest, ProviderPromptResponse};
 
@@ -1052,6 +1052,7 @@ fn pr_overview_merges_incomplete_ai_output_and_steers_boilerplate_to_skip() {
             include_hunk_walkthrough: true,
         },
         mode: BriefingGenerationMode::OnDemand,
+        granularity: BriefingGranularity::ByFile,
         provider: AiProviderKind::Agy,
         model_id: "gemini-2.5-pro".into(),
         effort: EffortLevel::High,
@@ -1149,6 +1150,7 @@ fn pr_overview_falls_back_cleanly_on_plain_text_and_rejects_empty_response() {
             include_hunk_walkthrough: true,
         },
         mode: BriefingGenerationMode::EagerAll,
+        granularity: BriefingGranularity::ByFile,
         provider: AiProviderKind::Claude,
         model_id: "sonnet".into(),
         effort: EffortLevel::Medium,
@@ -1200,6 +1202,7 @@ fn generate_pr_overview_async_command_runs_on_background_thread() {
             include_hunk_walkthrough: true,
         },
         mode: BriefingGenerationMode::OnDemand,
+        granularity: BriefingGranularity::ByFile,
         provider: AiProviderKind::Agy,
         model_id: "gemini-2.5-pro".into(),
         effort: EffortLevel::Low,
