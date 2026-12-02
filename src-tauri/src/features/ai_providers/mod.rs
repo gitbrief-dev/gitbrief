@@ -75,16 +75,39 @@ pub(crate) fn list_ai_providers_sync() -> Result<Vec<ProviderStatus>, AppError> 
 pub(crate) fn list_ai_providers_with_runner(
     runner: Arc<dyn CommandRunner>,
 ) -> Result<Vec<ProviderStatus>, AppError> {
-    let kinds = [
-        AiProviderKind::Agy,
-        AiProviderKind::Claude,
-        AiProviderKind::Codex,
-    ];
-    let mut statuses = Vec::with_capacity(kinds.len());
-    for kind in kinds {
-        let provider = create_provider_with_runner(kind, Arc::clone(&runner));
-        statuses.push(provider.check_status()?);
-    }
+    let parent_span = tracing::Span::current();
+    let (agy_res, claude_res, codex_res) = std::thread::scope(|scope| {
+        let agy_span = parent_span.clone();
+        let agy_runner = Arc::clone(&runner);
+        let agy_handle = scope.spawn(move || {
+            let _entered = agy_span.enter();
+            create_provider_with_runner(AiProviderKind::Agy, agy_runner).check_status()
+        });
+
+        let claude_span = parent_span.clone();
+        let claude_runner = Arc::clone(&runner);
+        let claude_handle = scope.spawn(move || {
+            let _entered = claude_span.enter();
+            create_provider_with_runner(AiProviderKind::Claude, claude_runner).check_status()
+        });
+
+        let codex_res = create_provider_with_runner(AiProviderKind::Codex, runner).check_status();
+
+        let agy_res = agy_handle.join().unwrap_or_else(|_| {
+            Err(AppError::IoError(
+                "agy provider status thread panicked".to_string(),
+            ))
+        });
+        let claude_res = claude_handle.join().unwrap_or_else(|_| {
+            Err(AppError::IoError(
+                "claude provider status thread panicked".to_string(),
+            ))
+        });
+
+        (agy_res, claude_res, codex_res)
+    });
+
+    let statuses = vec![agy_res?, claude_res?, codex_res?];
     tracing::Span::current().record("providers_count", statuses.len());
     Ok(statuses)
 }
