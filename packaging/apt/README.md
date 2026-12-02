@@ -98,3 +98,11 @@ GPG_KEY_ID="<YOUR_GPG_KEY_FINGERPRINT>" \
 # 3) クリーンな ubuntu:24.04 および ubuntu:26.04 両コンテナで apt-get update && apt-get install -y gitbrief + ldd を検証
 ./packaging/apt/verify-apt-install-docker.sh
 ```
+
+### リリースパイプラインと GitHub Pages 公開要件 (`.github/workflows/release.yml`)
+
+`v*` タグの push により、Linux `.deb` / macOS `.dmg` ビルド、APT リポジトリ生成・Docker スモークテスト、GitHub Release 公開、GitHub Pages デプロイが自動実行されます。リポジトリ設定として以下が必要です：
+
+- **Environments (`github-pages`)**: Deployment branches and tags を `Selected branches and tags` にし、Branch `main`（手動 `workflow_dispatch` 用）および Tag `v*`（タグ起点リリース用）の両方を許可する
+- **Rulesets (`release-tag-protection`)**: `refs/tags/v*` に対するタグの作成・更新・削除を管理者のみに制限し、未承認のタグ作成による Pages 書き換えを防ぐ
+- **Secrets（任意）**: `APT_GPG_PRIVATE_KEY` / `APT_GPG_PASSPHRASE` を登録すると署名付きリポジトリ（`InRelease` / `Release.gpg` / `gitbrief-archive-keyring.gpg`）を配信する

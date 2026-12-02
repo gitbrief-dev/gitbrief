@@ -1,5 +1,9 @@
 name: Release
 
+# Tag-triggered releases (`v*`) deploy the APT repository to the `github-pages`
+# environment. Repository prerequisites:
+#   1. Environment `github-pages` allows both `main` (branch) and `v*` (tag).
+#   2. Tag ruleset protects `refs/tags/v*` (creation/update/deletion) for admins only.
 on:
   push:
     tags:
@@ -39,10 +43,10 @@ jobs:
         include:
           - name: Ubuntu 24.04 (amd64)
             os: ubuntu-24.04
-            artifact_name: deb-amd64
+            artifact_name: release-deb-amd64
           - name: Ubuntu 24.04 (arm64)
             os: ubuntu-24.04-arm
-            artifact_name: deb-arm64
+            artifact_name: release-deb-arm64
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
@@ -162,7 +166,7 @@ jobs:
       - name: Upload macOS build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: macos-bundles
+          name: release-macos-bundles
           path: dist-artifacts/*
           if-no-files-found: warn
 
@@ -184,7 +188,7 @@ jobs:
       - name: Download Linux .deb artifacts
         uses: actions/download-artifact@v4
         with:
-          pattern: deb-*
+          pattern: release-deb-*
           path: dist-deb
           merge-multiple: true
 
@@ -257,7 +261,7 @@ jobs:
       - name: Upload apt-repo archive artifact
         uses: actions/upload-artifact@v4
         with:
-          name: apt-repo-archive
+          name: release-apt-repo-archive
           path: apt-release-assets/*
           if-no-files-found: error
 
@@ -287,9 +291,10 @@ jobs:
             echo "value=v${version}" >> "${GITHUB_OUTPUT}"
           fi
 
-      - name: Download all release artifacts
+      - name: Download release artifacts
         uses: actions/download-artifact@v4
         with:
+          pattern: release-*
           path: release-assets
           merge-multiple: true
 
@@ -309,6 +314,9 @@ jobs:
     needs: apt-repo
     if: startsWith(github.ref, 'refs/tags/v') || inputs.deploy_pages == true
     runs-on: ubuntu-24.04
+    concurrency:
+      group: github-pages-deploy
+      cancel-in-progress: false
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
