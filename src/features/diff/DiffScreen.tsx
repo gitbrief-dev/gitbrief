@@ -35,31 +35,40 @@ import {
 import { DiffMinimap } from "./DiffMinimap";
 import {
   changedModulesToCatalog,
+  computeDraggedAnchor,
   computeMinimapLayout,
   computeUpdatedAnchor,
   computeViewportBand,
   createEmptyDiffStream,
   type DiffLayoutMode,
+  type DiffSelectionMode,
+  type DiffSelectionSide,
   estimateFlattenedItemHeight,
   FILE_HEADER_HEIGHT,
   findActiveChangeBlock,
   findActiveFileAtVirtualIndex,
   flattenDiffStream,
+  formatAnchorLineRangeLabel,
   formatDiffTargetLabel,
   getFileStatusMeta,
+  getLineSelectionState,
+  inferAnchorSideForFile,
   isLineInAnchor,
+  isMultiLineAnchor,
+  isSameAnchor,
   mergeLoadedFilesIntoCatalog,
   minimapRatioToVirtualIndex,
   resolveNextChangeBlockIndex,
   resolvePreferredInitialSelection,
   resolveRowLineNumber,
+  resolveRowLineNumberForSide,
   workingTreeFilesToCatalog,
 } from "./diffModel";
 import { type ModuleSelection, ModuleSidebar, type ModuleTourStepMeta } from "./ModuleSidebar";
 import { SplitDiffRowView, UnifiedDiffRowView } from "./TokenizedLine";
 import { WorkingTreePanel } from "./WorkingTreePanel";
 
-export type { DiffLayoutMode };
+export type { DiffLayoutMode, DiffSelectionSide };
 
 export interface DiffScreenProps {
   repo: RepoSummary | null;
@@ -71,14 +80,15 @@ export interface DiffScreenProps {
   jumpSignal?: { direction: "prev" | "next"; nonce: number };
   onChangeBlockStatus?: (status: { current: number; total: number }) => void;
   selectedAnchor?: CodeAnchor | null;
-  onSelectAnchor?: (anchor: CodeAnchor | null) => void;
+  selectedSide?: DiffSelectionSide;
+  onSelectAnchor?: (anchor: CodeAnchor | null, side?: DiffSelectionSide) => void;
   scrollToAnchorSignal?: { anchor: CodeAnchor; nonce: number };
   onStreamFilesChange?: (files: FullFileDiff[]) => void;
   onActiveFileChange?: (filePath: string | null) => void;
   renderInlineSlot?: (filePath: string, row: SplitDiffRow) => ReactNode;
   refreshKey?: number;
   initialWrapLines?: boolean;
-  onStartInlineThread?: (anchor: CodeAnchor) => void;
+  onStartInlineThread?: (anchor: CodeAnchor, side?: DiffSelectionSide) => void;
   workingTreeStatus?: WorkingTreeStatus | null;
   onStageFile?: (path: string) => void | Promise<void>;
   onUnstageFile?: (path: string) => void | Promise<void>;
@@ -148,6 +158,7 @@ export function DiffScreen({
   jumpSignal,
   onChangeBlockStatus,
   selectedAnchor,
+  selectedSide,
   onSelectAnchor,
   scrollToAnchorSignal,
   onStreamFilesChange,
@@ -184,6 +195,11 @@ export function DiffScreen({
   const [workingTreeOpen, setWorkingTreeOpen] = useState(true);
   const [expandedHunkIds, setExpandedHunkIds] = useState<ReadonlySet<string>>(() => new Set());
   const [internalAnchor, setInternalAnchor] = useState<CodeAnchor | null>(null);
+  const [internalAnchorSide, setInternalAnchorSide] = useState<{
+    anchorKey: string;
+    side: DiffSelectionSide;
+  } | null>(null);
+  const [isDraggingSelection, setIsDraggingSelection] = useState(false);
 
   const [stream, setStream] = useState<ModuleDiffStream | null>(null);
   const [catalogFiles, setCatalogFiles] = useState<FullFileDiff[]>([]);
@@ -221,6 +237,32 @@ export function DiffScreen({
   const activeAnchor = selectedAnchor !== undefined ? selectedAnchor : internalAnchor;
   const activeAnchorRef = useRef(activeAnchor);
   activeAnchorRef.current = activeAnchor;
+  const activeAnchorKey = activeAnchor
+    ? `${activeAnchor.file_path}:${activeAnchor.start_line}-${activeAnchor.end_line}`
+    : null;
+  const activeSide: DiffSelectionSide = useMemo(() => {
+    if (selectedSide !== undefined) return selectedSide;
+    if (!activeAnchor) return "right";
+    if (internalAnchorSide && internalAnchorSide.anchorKey === activeAnchorKey) {
+      return internalAnchorSide.side;
+    }
+    const ownerFile = stream?.files.find((f) => f.path === activeAnchor.file_path);
+    return inferAnchorSideForFile(ownerFile, activeAnchor);
+  }, [selectedSide, activeAnchor, internalAnchorSide, activeAnchorKey, stream]);
+  const activeSideRef = useRef<DiffSelectionSide>(activeSide);
+  activeSideRef.current = activeSide;
+  const onStartInlineThreadRef = useRef(onStartInlineThread);
+  onStartInlineThreadRef.current = onStartInlineThread;
+  const dragSelectionRef = useRef<{
+    kind: "gutter" | "plus";
+    filePath: string;
+    side: DiffSelectionSide;
+    originLine: number;
+    currentLine: number;
+    moved: boolean;
+  } | null>(null);
+  const suppressNextLineClickRef = useRef(false);
+  const suppressNextPlusClickRef = useRef(false);
   const scrollToAnchorRef = useRef<CodeAnchor | null>(scrollToAnchorSignal?.anchor ?? null);
   scrollToAnchorRef.current = scrollToAnchorSignal?.anchor ?? null;
   const workingTreeStatusRef = useRef(workingTreeStatus);
@@ -240,11 +282,20 @@ export function DiffScreen({
   }, []);
 
   const commitAnchor = useCallback(
-    (next: CodeAnchor | null) => {
+    (next: CodeAnchor | null, side?: DiffSelectionSide) => {
+      const resolvedSide: DiffSelectionSide = side ?? activeSideRef.current;
+      if (next) {
+        setInternalAnchorSide({
+          anchorKey: `${next.file_path}:${next.start_line}-${next.end_line}`,
+          side: resolvedSide,
+        });
+      } else {
+        setInternalAnchorSide(null);
+      }
       if (selectedAnchor === undefined) {
         setInternalAnchor(next);
       }
-      onSelectAnchor?.(next);
+      onSelectAnchor?.(next, resolvedSide);
     },
     [onSelectAnchor, selectedAnchor],
   );
@@ -624,26 +675,189 @@ export function DiffScreen({
   );
 
   const handleSelectLine = useCallback(
-    (filePath: string, e: MouseEvent, lineNo: number | null) => {
+    (filePath: string, e: MouseEvent, lineNo: number | null, side?: DiffSelectionSide) => {
+      if (suppressNextLineClickRef.current) {
+        suppressNextLineClickRef.current = false;
+        return;
+      }
       if (lineNo === null) return;
-      const next = computeUpdatedAnchor(filePath, lineNo, e.shiftKey, activeAnchor);
-      commitAnchor(next);
+      const resolvedSide: DiffSelectionSide = side ?? "right";
+      const sameSide = activeSideRef.current === resolvedSide;
+      const next = sameSide
+        ? computeUpdatedAnchor(filePath, lineNo, e.shiftKey, activeAnchor)
+        : { file_path: filePath, start_line: lineNo, end_line: lineNo };
+      commitAnchor(next, resolvedSide);
     },
     [activeAnchor, commitAnchor],
   );
 
-  const handleStartInlineThread = useCallback(
-    (filePath: string, lineNo: number) => {
+  const startInlineThreadFromLine = useCallback(
+    (filePath: string, lineNo: number, side: DiffSelectionSide = "right") => {
+      const current = activeAnchorRef.current;
+      const currentSide = activeSideRef.current;
+      if (
+        current &&
+        current.file_path === filePath &&
+        currentSide === side &&
+        isLineInAnchor(filePath, lineNo, current)
+      ) {
+        commitAnchor(current, side);
+        onStartInlineThreadRef.current?.(current, side);
+        return;
+      }
       const anchor: CodeAnchor = {
         file_path: filePath,
         start_line: lineNo,
         end_line: lineNo,
       };
-      commitAnchor(anchor);
-      onStartInlineThread?.(anchor);
+      commitAnchor(anchor, side);
+      onStartInlineThreadRef.current?.(anchor, side);
     },
-    [commitAnchor, onStartInlineThread],
+    [commitAnchor],
   );
+
+  const handleStartInlineThread = useCallback(
+    (filePath: string, lineNo: number, side?: DiffSelectionSide) => {
+      if (suppressNextPlusClickRef.current) {
+        suppressNextPlusClickRef.current = false;
+        return;
+      }
+      startInlineThreadFromLine(filePath, lineNo, side ?? "right");
+    },
+    [startInlineThreadFromLine],
+  );
+
+  const handleStartRangeInlineThread = useCallback(() => {
+    const current = activeAnchorRef.current;
+    if (!current) return;
+    onStartInlineThreadRef.current?.(current, activeSideRef.current);
+  }, []);
+
+  const handleLineGutterMouseDown = useCallback(
+    (filePath: string, _e: MouseEvent, lineNo: number | null, side?: DiffSelectionSide) => {
+      if (lineNo === null) return;
+      dragSelectionRef.current = {
+        kind: "gutter",
+        filePath,
+        side: side ?? "right",
+        originLine: lineNo,
+        currentLine: lineNo,
+        moved: false,
+      };
+      setIsDraggingSelection(true);
+    },
+    [],
+  );
+
+  const handlePlusDragStart = useCallback(
+    (filePath: string, _e: MouseEvent, lineNo: number, side?: DiffSelectionSide) => {
+      dragSelectionRef.current = {
+        kind: "plus",
+        filePath,
+        side: side ?? "right",
+        originLine: lineNo,
+        currentLine: lineNo,
+        moved: false,
+      };
+      setIsDraggingSelection(true);
+    },
+    [],
+  );
+
+  const updateDragSelectionLine = useCallback(
+    (filePath: string, lineNo: number | null) => {
+      const drag = dragSelectionRef.current;
+      if (!drag || drag.filePath !== filePath || lineNo === null) return;
+      if (!drag.moved && lineNo === drag.originLine) return;
+      drag.moved = true;
+      drag.currentLine = lineNo;
+      const nextAnchor = computeDraggedAnchor(filePath, drag.originLine, lineNo);
+      if (
+        isSameAnchor(activeAnchorRef.current, nextAnchor) &&
+        activeSideRef.current === drag.side
+      ) {
+        return;
+      }
+      commitAnchor(nextAnchor, drag.side);
+    },
+    [commitAnchor],
+  );
+
+  const handleSplitRowMouseEnter = useCallback(
+    (filePath: string, row: SplitDiffRow) => {
+      const drag = dragSelectionRef.current;
+      if (!drag || drag.filePath !== filePath) return;
+      const lineNo = resolveRowLineNumberForSide(row, drag.side);
+      updateDragSelectionLine(filePath, lineNo);
+    },
+    [updateDragSelectionLine],
+  );
+
+  const handleUnifiedRowMouseEnter = useCallback(
+    (
+      filePath: string,
+      rowSide: "context" | "delete" | "insert",
+      lineNoOld: number | null,
+      lineNoNew: number | null,
+    ) => {
+      const drag = dragSelectionRef.current;
+      if (!drag || drag.filePath !== filePath) return;
+      if (drag.side === "left") {
+        if (rowSide === "insert") return;
+        updateDragSelectionLine(filePath, lineNoOld);
+        return;
+      }
+      if (rowSide === "delete") return;
+      updateDragSelectionLine(filePath, lineNoNew);
+    },
+    [updateDragSelectionLine],
+  );
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const finalizeDragSelection = () => {
+      const drag = dragSelectionRef.current;
+      if (!drag) return;
+      dragSelectionRef.current = null;
+      setIsDraggingSelection(false);
+
+      if (drag.kind === "gutter") {
+        if (drag.moved) {
+          suppressNextLineClickRef.current = true;
+          setTimeout(() => {
+            suppressNextLineClickRef.current = false;
+          }, 0);
+          const finalAnchor = computeDraggedAnchor(
+            drag.filePath,
+            drag.originLine,
+            drag.currentLine,
+          );
+          commitAnchor(finalAnchor, drag.side);
+        }
+        return;
+      }
+
+      suppressNextPlusClickRef.current = true;
+      setTimeout(() => {
+        suppressNextPlusClickRef.current = false;
+      }, 0);
+
+      if (drag.moved) {
+        const finalAnchor = computeDraggedAnchor(drag.filePath, drag.originLine, drag.currentLine);
+        commitAnchor(finalAnchor, drag.side);
+        onStartInlineThreadRef.current?.(finalAnchor, drag.side);
+      } else {
+        startInlineThreadFromLine(drag.filePath, drag.originLine, drag.side);
+      }
+    };
+
+    window.addEventListener("mouseup", finalizeDragSelection);
+    window.addEventListener("blur", finalizeDragSelection);
+    return () => {
+      window.removeEventListener("mouseup", finalizeDragSelection);
+      window.removeEventListener("blur", finalizeDragSelection);
+    };
+  }, [commitAnchor, startInlineThreadFromLine]);
 
   const handleJumpToFile = useCallback(
     (filePath: string) => {
@@ -749,14 +963,11 @@ export function DiffScreen({
               <button
                 type="button"
                 onClick={() => commitAnchor(null)}
-                className="rounded border border-[var(--gb-primary)]/40 bg-[var(--gb-primary)]/15 px-2 py-0.5 font-mono text-[10px] text-[var(--gb-fg)] hover:bg-[var(--gb-primary)]/25"
+                className="rounded border border-amber-400/45 bg-amber-400/15 px-2 py-0.5 font-mono text-[10px] text-amber-100 hover:bg-amber-400/25"
                 title="クリックでアンカー選択を解除"
               >
-                {activeAnchor.file_path.split("/").pop()}:L{activeAnchor.start_line}
-                {activeAnchor.end_line !== activeAnchor.start_line
-                  ? `–L${activeAnchor.end_line}`
-                  : ""}{" "}
-                ×
+                {activeAnchor.file_path.split("/").pop()}:{formatAnchorLineRangeLabel(activeAnchor)}{" "}
+                ({activeSide === "left" ? "LEFT" : "RIGHT"}) ×
               </button>
             )}
 
@@ -1005,10 +1216,17 @@ export function DiffScreen({
                           item={item}
                           targetLabel={targetLabel}
                           activeAnchor={activeAnchor}
+                          activeSide={activeSide}
+                          isDraggingSelection={isDraggingSelection}
                           highlightedAnchor={highlightedAnchor}
                           wrapLines={wrapLines}
                           onSelectLine={handleSelectLine}
                           onStartInlineThread={handleStartInlineThread}
+                          onStartRangeInlineThread={handleStartRangeInlineThread}
+                          onLineGutterMouseDown={handleLineGutterMouseDown}
+                          onPlusDragStart={handlePlusDragStart}
+                          onSplitRowMouseEnter={handleSplitRowMouseEnter}
+                          onUnifiedRowMouseEnter={handleUnifiedRowMouseEnter}
                           onExpandHunk={handleExpandHunk}
                           renderInlineSlot={renderInlineSlot}
                           renderHunkAfterAnchorSlot={renderHunkAfterAnchorSlot}
@@ -1143,10 +1361,37 @@ interface VirtualizedDiffRowProps {
   item: ReturnType<typeof flattenDiffStream>["items"][number];
   targetLabel: string;
   activeAnchor: CodeAnchor | null | undefined;
+  activeSide: DiffSelectionSide;
+  isDraggingSelection: boolean;
   highlightedAnchor?: CodeAnchor | null;
   wrapLines: boolean;
-  onSelectLine: (filePath: string, e: MouseEvent, lineNo: number | null) => void;
-  onStartInlineThread: (filePath: string, lineNo: number) => void;
+  onSelectLine: (
+    filePath: string,
+    e: MouseEvent,
+    lineNo: number | null,
+    side?: DiffSelectionSide,
+  ) => void;
+  onStartInlineThread: (filePath: string, lineNo: number, side?: DiffSelectionSide) => void;
+  onStartRangeInlineThread: () => void;
+  onLineGutterMouseDown: (
+    filePath: string,
+    e: MouseEvent,
+    lineNo: number | null,
+    side?: DiffSelectionSide,
+  ) => void;
+  onPlusDragStart: (
+    filePath: string,
+    e: MouseEvent,
+    lineNo: number,
+    side?: DiffSelectionSide,
+  ) => void;
+  onSplitRowMouseEnter: (filePath: string, row: SplitDiffRow) => void;
+  onUnifiedRowMouseEnter: (
+    filePath: string,
+    rowSide: "context" | "delete" | "insert",
+    lineNoOld: number | null,
+    lineNoNew: number | null,
+  ) => void;
   onExpandHunk: (hunkId: string) => void;
   renderInlineSlot?: (filePath: string, row: SplitDiffRow) => ReactNode;
   renderHunkAfterAnchorSlot?: (filePath: string, row: SplitDiffRow) => ReactNode;
@@ -1156,10 +1401,17 @@ function VirtualizedDiffRow({
   item,
   targetLabel,
   activeAnchor,
+  activeSide,
+  isDraggingSelection,
   highlightedAnchor,
   wrapLines,
   onSelectLine,
   onStartInlineThread,
+  onStartRangeInlineThread,
+  onLineGutterMouseDown,
+  onPlusDragStart,
+  onSplitRowMouseEnter,
+  onUnifiedRowMouseEnter,
   onExpandHunk,
   renderInlineSlot,
   renderHunkAfterAnchorSlot,
@@ -1169,14 +1421,28 @@ function VirtualizedDiffRow({
       return <FileStreamHeader file={item.file} targetLabel={targetLabel} />;
 
     case "split-row": {
-      const lineNo = resolveRowLineNumber(item.row);
-      const isSelected = isLineInAnchor(item.file.path, lineNo, activeAnchor);
-      const isHighlighted = isLineInAnchor(item.file.path, lineNo, highlightedAnchor);
+      const activeFileMatch = activeAnchor?.file_path === item.file.path;
+      const selectionLineNo = activeFileMatch
+        ? resolveRowLineNumberForSide(item.row, activeSide)
+        : null;
+      const selState = activeFileMatch
+        ? getLineSelectionState(item.file.path, selectionLineNo, activeAnchor)
+        : { mode: "none" as DiffSelectionMode, isStart: false, isEnd: false };
+      const highlightLineNo = resolveRowLineNumber(item.row);
+      const isHighlighted = isLineInAnchor(item.file.path, highlightLineNo, highlightedAnchor);
       const showHighlightedBadge =
         isHighlighted &&
         highlightedAnchor !== null &&
         highlightedAnchor !== undefined &&
-        lineNo === highlightedAnchor.start_line;
+        highlightLineNo === highlightedAnchor.start_line;
+      const rangeActionLabel =
+        selState.mode === "range" &&
+        selState.isEnd &&
+        activeAnchor &&
+        isMultiLineAnchor(activeAnchor) &&
+        !isDraggingSelection
+          ? `${formatAnchorLineRangeLabel(activeAnchor)} にコメント / AI質問`
+          : undefined;
       const hunkSlot = renderHunkAfterAnchorSlot?.(item.file.path, item.row) ?? null;
       const slot = renderInlineSlot?.(item.file.path, item.row) ?? null;
 
@@ -1184,12 +1450,29 @@ function VirtualizedDiffRow({
         <div>
           <SplitDiffRowView
             row={item.row}
-            isSelected={isSelected}
+            isSelected={selState.mode !== "none"}
+            selectionMode={selState.mode}
+            selectionSide={selState.mode !== "none" ? activeSide : undefined}
+            isSelectionStart={selState.isStart}
+            isSelectionEnd={selState.isEnd}
             isHighlighted={isHighlighted}
             showHighlightedBadge={showHighlightedBadge}
+            rangeActionLabel={rangeActionLabel}
+            onRangeActionClick={onStartRangeInlineThread}
             wrapLines={wrapLines}
-            onSelectLine={(e, clickedLine) => onSelectLine(item.file.path, e, clickedLine)}
-            onStartInlineThread={(targetLine) => onStartInlineThread(item.file.path, targetLine)}
+            onSelectLine={(e, clickedLine, side) =>
+              onSelectLine(item.file.path, e, clickedLine, side)
+            }
+            onStartInlineThread={(targetLine, side) =>
+              onStartInlineThread(item.file.path, targetLine, side)
+            }
+            onLineGutterMouseDown={(e, targetLine, side) =>
+              onLineGutterMouseDown(item.file.path, e, targetLine, side)
+            }
+            onPlusDragStart={(e, targetLine, side) =>
+              onPlusDragStart(item.file.path, e, targetLine, side)
+            }
+            onRowMouseEnter={() => onSplitRowMouseEnter(item.file.path, item.row)}
           />
           {hunkSlot}
           {slot}
@@ -1198,15 +1481,36 @@ function VirtualizedDiffRow({
     }
 
     case "unified-row": {
-      const lineNo = resolveRowLineNumber(item.row, item.side);
-      const isSelected = isLineInAnchor(item.file.path, lineNo, activeAnchor);
-      const isHighlighted = isLineInAnchor(item.file.path, lineNo, highlightedAnchor);
+      const rowMatchesActiveSide =
+        (item.side === "delete" && activeSide === "left") ||
+        (item.side === "insert" && activeSide === "right") ||
+        item.side === "context";
+      const selectionLineNo = rowMatchesActiveSide
+        ? activeSide === "left"
+          ? item.lineNoOld
+          : item.lineNoNew
+        : null;
+      const selState =
+        activeAnchor && activeAnchor.file_path === item.file.path && rowMatchesActiveSide
+          ? getLineSelectionState(item.file.path, selectionLineNo, activeAnchor)
+          : { mode: "none" as DiffSelectionMode, isStart: false, isEnd: false };
+
+      const highlightLineNo = resolveRowLineNumber(item.row, item.side);
+      const isHighlighted = isLineInAnchor(item.file.path, highlightLineNo, highlightedAnchor);
       const showHighlightedBadge =
         isHighlighted &&
         highlightedAnchor !== null &&
         highlightedAnchor !== undefined &&
-        lineNo === highlightedAnchor.start_line &&
+        highlightLineNo === highlightedAnchor.start_line &&
         (item.side !== "delete" || item.isLastRowOfSplit);
+      const rangeActionLabel =
+        selState.mode === "range" &&
+        selState.isEnd &&
+        activeAnchor &&
+        isMultiLineAnchor(activeAnchor) &&
+        !isDraggingSelection
+          ? `${formatAnchorLineRangeLabel(activeAnchor)} にコメント / AI質問`
+          : undefined;
       const hunkSlot = item.isLastRowOfSplit
         ? (renderHunkAfterAnchorSlot?.(item.file.path, item.row) ?? null)
         : null;
@@ -1223,12 +1527,44 @@ function VirtualizedDiffRow({
             marker={item.marker}
             text={item.text}
             tokens={item.tokens}
-            isSelected={isSelected}
+            isSelected={selState.mode !== "none"}
+            selectionMode={selState.mode}
+            selectionSide={selState.mode !== "none" ? activeSide : undefined}
+            isSelectionStart={selState.isStart}
+            isSelectionEnd={selState.isEnd}
             isHighlighted={isHighlighted}
             showHighlightedBadge={showHighlightedBadge}
+            rangeActionLabel={rangeActionLabel}
+            onRangeActionClick={onStartRangeInlineThread}
             wrapLines={wrapLines}
-            onSelectLine={(e, clickedLine) => onSelectLine(item.file.path, e, clickedLine)}
-            onStartInlineThread={(targetLine) => onStartInlineThread(item.file.path, targetLine)}
+            onSelectLine={(e, clickedLine, side) => {
+              if (item.side === "context") {
+                const extendingLeft =
+                  e.shiftKey &&
+                  activeAnchor?.file_path === item.file.path &&
+                  activeSide === "left" &&
+                  item.lineNoOld !== null;
+                if (extendingLeft) {
+                  onSelectLine(item.file.path, e, item.lineNoOld, "left");
+                } else {
+                  onSelectLine(item.file.path, e, item.lineNoNew ?? item.lineNoOld, "right");
+                }
+                return;
+              }
+              onSelectLine(item.file.path, e, clickedLine, side);
+            }}
+            onStartInlineThread={(targetLine, side) =>
+              onStartInlineThread(item.file.path, targetLine, side)
+            }
+            onLineGutterMouseDown={(e, targetLine, side) =>
+              onLineGutterMouseDown(item.file.path, e, targetLine, side)
+            }
+            onPlusDragStart={(e, targetLine, side) =>
+              onPlusDragStart(item.file.path, e, targetLine, side)
+            }
+            onRowMouseEnter={() =>
+              onUnifiedRowMouseEnter(item.file.path, item.side, item.lineNoOld, item.lineNoNew)
+            }
           />
           {hunkSlot}
           {slot}

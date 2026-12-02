@@ -15,20 +15,29 @@ import { DiffScreen, FileStreamHeader, loadTargetDiffCatalog } from "./DiffScree
 import {
   buildModuleTree,
   changedModulesToCatalog,
+  computeDraggedAnchor,
   computeMinimapLayout,
   computeUpdatedAnchor,
   computeViewportBand,
   createEmptyDiffStream,
+  type DiffSelectionSide,
+  extractSelectedLinesText,
   findActiveChangeBlock,
   flattenDiffStream,
+  formatAnchorLineRangeLabel,
   formatDiffTargetLabel,
   getFileStatusMeta,
+  getLineSelectionState,
   getSplitRowCells,
+  inferAnchorSideForFile,
   isLineInAnchor,
+  isMultiLineAnchor,
+  isSameAnchor,
   mergeLoadedFilesIntoCatalog,
   minimapRatioToVirtualIndex,
   resolveNextChangeBlockIndex,
   resolvePreferredInitialSelection,
+  resolveRowLineNumberForSide,
   splitModuleAndName,
   workingTreeFilesToCatalog,
 } from "./diffModel";
@@ -1019,5 +1028,261 @@ describe("Diff default single-file catalog & Plan 2-4 slots", () => {
     expect(unifiedHighlightHtml).toContain("指差し確認中");
 
     expect(`${sidebarHtml}${screenWithSlotsHtml}${splitHighlightHtml}`).not.toMatch(/whisper/i);
+  });
+
+  it("extracts selected lines text by side, computes drag ranges, and resolves selection states", () => {
+    const stream = makeSampleStream();
+    const file = stream.files[0];
+
+    const rightRangeAnchor = computeDraggedAnchor(file.path, 8, 5);
+    expect(rightRangeAnchor).toEqual({
+      file_path: file.path,
+      start_line: 5,
+      end_line: 8,
+    });
+    expect(isMultiLineAnchor(rightRangeAnchor)).toBe(true);
+    expect(isMultiLineAnchor({ file_path: file.path, start_line: 5, end_line: 5 })).toBe(false);
+    expect(
+      isSameAnchor(rightRangeAnchor, { file_path: file.path, start_line: 5, end_line: 8 }),
+    ).toBe(true);
+    expect(
+      isSameAnchor(rightRangeAnchor, { file_path: file.path, start_line: 5, end_line: 7 }),
+    ).toBe(false);
+    expect(formatAnchorLineRangeLabel(rightRangeAnchor)).toBe("L5–L8");
+    expect(formatAnchorLineRangeLabel({ file_path: file.path, start_line: 5, end_line: 5 })).toBe(
+      "L5",
+    );
+
+    const rightSide: DiffSelectionSide = "right";
+    expect(
+      extractSelectedLinesText(
+        file,
+        { file_path: file.path, start_line: 5, end_line: 8 },
+        rightSide,
+      ),
+    ).toBe(
+      ["  // ready", "  const prevLine = row.leftText;", "  const visible = lines;"].join("\n"),
+    );
+
+    const leftSide: DiffSelectionSide = "left";
+    expect(
+      extractSelectedLinesText(
+        file,
+        { file_path: file.path, start_line: 6, end_line: 8 },
+        leftSide,
+      ),
+    ).toBe(
+      [
+        "  const oldText = row.before;",
+        "  const deprecated = true;",
+        "  const visible = lines;",
+      ].join("\n"),
+    );
+
+    expect(
+      extractSelectedLinesText(
+        file,
+        { file_path: "other.ts", start_line: 1, end_line: 2 },
+        "right",
+      ),
+    ).toBe("");
+    expect(
+      extractSelectedLinesText(
+        stream.files[2],
+        { file_path: stream.files[2].path, start_line: 1, end_line: 1 },
+        "right",
+      ),
+    ).toBe("");
+
+    expect(getLineSelectionState(file.path, 5, rightRangeAnchor)).toEqual({
+      mode: "range",
+      isStart: true,
+      isEnd: false,
+    });
+    expect(getLineSelectionState(file.path, 6, rightRangeAnchor)).toEqual({
+      mode: "range",
+      isStart: false,
+      isEnd: false,
+    });
+    expect(getLineSelectionState(file.path, 8, rightRangeAnchor)).toEqual({
+      mode: "range",
+      isStart: false,
+      isEnd: true,
+    });
+    expect(
+      getLineSelectionState(file.path, 6, { file_path: file.path, start_line: 6, end_line: 6 }),
+    ).toEqual({
+      mode: "focus",
+      isStart: true,
+      isEnd: true,
+    });
+
+    const deleteRow = file.rows[6];
+    expect(resolveRowLineNumberForSide(deleteRow, "left")).toBe(7);
+    expect(resolveRowLineNumberForSide(deleteRow, "right")).toBeNull();
+    expect(inferAnchorSideForFile(file, { file_path: file.path, start_line: 6, end_line: 6 })).toBe(
+      "right",
+    );
+    expect(
+      inferAnchorSideForFile(file, { file_path: file.path, start_line: 16, end_line: 16 }),
+    ).toBe("right");
+    expect(inferAnchorSideForFile(file, { file_path: file.path, start_line: 7, end_line: 7 })).toBe(
+      "left",
+    );
+  });
+
+  it("renders yellow focus and amber range highlights while preserving emerald/red diff colors and range action trigger", () => {
+    const stream = makeSampleStream();
+    const contextRow = stream.files[0].rows[0];
+    const modifyRow = stream.files[0].rows[5];
+    const insertRow = stream.files[0].rows[16];
+    const deleteRow = stream.files[0].rows[6];
+
+    // Backward-compatible focus mode via isSelected only
+    const legacyFocusSplitHtml = renderToStaticMarkup(
+      createElement(SplitDiffRowView, {
+        row: contextRow,
+        isSelected: true,
+        onSelectLine: vi.fn(),
+      }),
+    );
+    expect(legacyFocusSplitHtml).toContain('data-selection-mode="focus"');
+    expect(legacyFocusSplitHtml).toContain("bg-yellow-300/20");
+    expect(legacyFocusSplitHtml).toContain("text-yellow-100");
+    expect(legacyFocusSplitHtml).toContain("border-l-yellow-300/90");
+    expect(legacyFocusSplitHtml).toContain("ring-yellow-300/60");
+    expect(legacyFocusSplitHtml).toContain("bg-yellow-300/[0.08]");
+
+    // Focus on modify/insert/delete must preserve emerald & red backgrounds
+    const focusInsertSplitHtml = renderToStaticMarkup(
+      createElement(SplitDiffRowView, {
+        row: insertRow,
+        isSelected: true,
+        selectionMode: "focus",
+        selectionSide: "right",
+        onSelectLine: vi.fn(),
+      }),
+    );
+    expect(focusInsertSplitHtml).toContain("bg-emerald-500/18");
+    expect(focusInsertSplitHtml).toContain("text-emerald-400");
+    expect(focusInsertSplitHtml).toContain("bg-yellow-300/20");
+    expect(focusInsertSplitHtml).toContain("border-l-yellow-300/90");
+    expect(focusInsertSplitHtml).not.toContain("bg-yellow-300/[0.08]");
+
+    const focusDeleteUnifiedHtml = renderToStaticMarkup(
+      createElement(UnifiedDiffRowView, {
+        side: "delete",
+        lineNoOld: deleteRow.left_line_no ?? null,
+        lineNoNew: null,
+        marker: "-",
+        text: deleteRow.left_text,
+        tokens: deleteRow.left_tokens,
+        isSelected: true,
+        selectionMode: "focus",
+        selectionSide: "left",
+        onSelectLine: vi.fn(),
+      }),
+    );
+    expect(focusDeleteUnifiedHtml).toContain("bg-red-500/18");
+    expect(focusDeleteUnifiedHtml).toContain("text-red-400");
+    expect(focusDeleteUnifiedHtml).toContain("bg-yellow-300/20");
+    expect(focusDeleteUnifiedHtml).not.toContain("bg-yellow-300/[0.08]");
+
+    // Multi-line range selection: start, end with compact action trigger, and green/red preserved
+    const rangeStartSplitHtml = renderToStaticMarkup(
+      createElement(SplitDiffRowView, {
+        row: contextRow,
+        isSelected: true,
+        selectionMode: "range",
+        selectionSide: "right",
+        isSelectionStart: true,
+        isSelectionEnd: false,
+        onSelectLine: vi.fn(),
+      }),
+    );
+    expect(rangeStartSplitHtml).toContain('data-selection-mode="range"');
+    expect(rangeStartSplitHtml).toContain("bg-amber-400/35");
+    expect(rangeStartSplitHtml).toContain("text-amber-50");
+    expect(rangeStartSplitHtml).toContain("border-l-amber-400");
+    expect(rangeStartSplitHtml).toContain("border-t-amber-400/85");
+    expect(rangeStartSplitHtml).toContain("ring-amber-400/55");
+    expect(rangeStartSplitHtml).toContain("bg-amber-400/18");
+
+    const rangeEndModifySplitHtml = renderToStaticMarkup(
+      createElement(SplitDiffRowView, {
+        row: modifyRow,
+        isSelected: true,
+        selectionMode: "range",
+        selectionSide: "right",
+        isSelectionStart: false,
+        isSelectionEnd: true,
+        rangeActionLabel: "L1–L6 にコメント / AI質問",
+        onRangeActionClick: vi.fn(),
+        onSelectLine: vi.fn(),
+      }),
+    );
+    expect(rangeEndModifySplitHtml).toContain("bg-emerald-500/18");
+    expect(rangeEndModifySplitHtml).toContain("bg-red-500/18");
+    expect(rangeEndModifySplitHtml).toContain("border-b-amber-400/85");
+    expect(rangeEndModifySplitHtml).toContain('data-testid="range-selection-action-btn"');
+    expect(rangeEndModifySplitHtml).toContain("L1–L6 にコメント / AI質問");
+
+    const rangeUnifiedInsertHtml = renderToStaticMarkup(
+      createElement(UnifiedDiffRowView, {
+        side: "insert",
+        lineNoOld: null,
+        lineNoNew: 16,
+        marker: "+",
+        text: insertRow.right_text,
+        tokens: insertRow.right_tokens,
+        isSelected: true,
+        selectionMode: "range",
+        selectionSide: "right",
+        isSelectionStart: false,
+        isSelectionEnd: true,
+        rangeActionLabel: "L14–L16 にコメント / AI質問",
+        onRangeActionClick: vi.fn(),
+        onSelectLine: vi.fn(),
+      }),
+    );
+    expect(rangeUnifiedInsertHtml).toContain("bg-emerald-500/18");
+    expect(rangeUnifiedInsertHtml).toContain("bg-amber-400/35");
+    expect(rangeUnifiedInsertHtml).toContain("border-b-amber-400/85");
+    expect(rangeUnifiedInsertHtml).toContain("L14–L16 にコメント / AI質問");
+    expect(rangeUnifiedInsertHtml).not.toContain("bg-amber-400/18");
+
+    // Highlighted insert row must keep emerald background and subtle cyan overlay
+    const highlightedInsertSplitHtml = renderToStaticMarkup(
+      createElement(SplitDiffRowView, {
+        row: insertRow,
+        isSelected: false,
+        isHighlighted: true,
+        showHighlightedBadge: true,
+        onSelectLine: vi.fn(),
+      }),
+    );
+    expect(highlightedInsertSplitHtml).toContain("bg-cyan-500/[0.06]");
+    expect(highlightedInsertSplitHtml).toContain("bg-emerald-500/18");
+
+    // DiffScreen selectedAnchor chip shows line span and side
+    const screenAnchorChipHtml = renderToStaticMarkup(
+      createElement(DiffScreen, {
+        repo: null,
+        layoutMode: "split",
+        sidebarOpen: true,
+        onToggleSidebar: vi.fn(),
+        onBackToGraph: vi.fn(),
+        selectedAnchor: {
+          file_path: "src/diff-engine/fullFileRenderer.ts",
+          start_line: 71,
+          end_line: 75,
+        },
+        selectedSide: "left",
+      }),
+    );
+    expect(screenAnchorChipHtml).toContain("fullFileRenderer.ts:L71–L75 (LEFT)");
+    expect(
+      `${legacyFocusSplitHtml}${focusInsertSplitHtml}${focusDeleteUnifiedHtml}${rangeStartSplitHtml}${rangeEndModifySplitHtml}${rangeUnifiedInsertHtml}${screenAnchorChipHtml}`,
+    ).not.toMatch(/whisper/i);
   });
 });
