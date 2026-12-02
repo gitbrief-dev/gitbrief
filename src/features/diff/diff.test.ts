@@ -471,7 +471,7 @@ describe("Diff UI component rendering", () => {
     expect(minimapHtml).toContain("top:10%");
 
     const repo: RepoSummary | null = null;
-    const screenHtml = renderToStaticMarkup(
+    const standaloneScreenHtml = renderToStaticMarkup(
       createElement(DiffScreen, {
         repo,
         layoutMode: "split",
@@ -480,7 +480,20 @@ describe("Diff UI component rendering", () => {
         onBackToGraph: vi.fn(),
       }),
     );
-    expect(screenHtml).toContain("Full Module");
-    expect(screenHtml).toContain("0 / 0");
+    expect(standaloneScreenHtml).toContain("Full Module");
+    expect(standaloneScreenHtml).toContain("0 / 0");
+
+    const topbarIntegratedHtml = renderToStaticMarkup(
+      createElement(DiffScreen, {
+        repo,
+        layoutMode: "split",
+        sidebarOpen: true,
+        onToggleSidebar: vi.fn(),
+        onBackToGraph: vi.fn(),
+        onChangeBlockStatus: vi.fn(),
+      }),
+    );
+    expect(topbarIntegratedHtml).toContain("Full Module");
+    expect(topbarIntegratedHtml).not.toContain('data-testid="change-block-counter"');
   });
 });

@@ -463,33 +463,49 @@ export function DiffScreen({
               {hunkOnly ? "Hunks Only" : "Full Module"}
             </button>
 
-            {/* Change block navigation (N / M ↑ ↓) */}
-            <div className="flex items-center gap-1 rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-1.5 py-0.5">
-              <span
-                className="min-w-[3.2rem] text-center font-mono text-[11px] text-[var(--gb-fg)] tabular-nums"
-                data-testid="change-block-counter"
-              >
-                {totalBlocks > 0 ? `${currentChangeBlock || 1} / ${totalBlocks}` : "0 / 0"}
-              </span>
+            {/* Reload button */}
+            {repo && (
               <button
                 type="button"
-                disabled={totalBlocks === 0}
-                onClick={() => jumpToChangeBlock("prev")}
-                aria-label="前の変更ブロックへ"
-                className="rounded p-0.5 text-[var(--gb-muted)] hover:bg-[var(--gb-border)]/50 hover:text-[var(--gb-fg)] disabled:opacity-40"
+                onClick={() => setLocalReloadCounter((n) => n + 1)}
+                disabled={loading}
+                aria-label="差分を再読み込み"
+                title="差分を再読み込み"
+                className="rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] p-1 text-[var(--gb-muted)] transition-colors hover:text-[var(--gb-fg)] disabled:opacity-40"
               >
-                <ArrowUp className="h-3 w-3" />
+                <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
               </button>
-              <button
-                type="button"
-                disabled={totalBlocks === 0}
-                onClick={() => jumpToChangeBlock("next")}
-                aria-label="次の変更ブロックへ"
-                className="rounded p-0.5 text-[var(--gb-muted)] hover:bg-[var(--gb-border)]/50 hover:text-[var(--gb-fg)] disabled:opacity-40"
-              >
-                <ArrowDown className="h-3 w-3" />
-              </button>
-            </div>
+            )}
+
+            {/* Standalone fallback change block navigation (omitted when topbar handles N / M ↑ ↓) */}
+            {!onChangeBlockStatus && (
+              <div className="flex items-center gap-1 rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-1.5 py-0.5">
+                <span
+                  className="min-w-[3.2rem] text-center font-mono text-[11px] text-[var(--gb-fg)] tabular-nums"
+                  data-testid="change-block-counter"
+                >
+                  {totalBlocks > 0 ? `${currentChangeBlock || 1} / ${totalBlocks}` : "0 / 0"}
+                </span>
+                <button
+                  type="button"
+                  disabled={totalBlocks === 0}
+                  onClick={() => jumpToChangeBlock("prev")}
+                  aria-label="前の変更ブロックへ"
+                  className="rounded p-0.5 text-[var(--gb-muted)] hover:bg-[var(--gb-border)]/50 hover:text-[var(--gb-fg)] disabled:opacity-40"
+                >
+                  <ArrowUp className="h-3 w-3" />
+                </button>
+                <button
+                  type="button"
+                  disabled={totalBlocks === 0}
+                  onClick={() => jumpToChangeBlock("next")}
+                  aria-label="次の変更ブロックへ"
+                  className="rounded p-0.5 text-[var(--gb-muted)] hover:bg-[var(--gb-border)]/50 hover:text-[var(--gb-fg)] disabled:opacity-40"
+                >
+                  <ArrowDown className="h-3 w-3" />
+                </button>
+              </div>
+            )}
           </div>
         </div>
 
