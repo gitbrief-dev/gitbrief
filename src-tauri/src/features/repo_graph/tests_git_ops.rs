@@ -1,6 +1,5 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use git2::Repository;
@@ -8,6 +7,7 @@ use git2::Repository;
 use super::*;
 use crate::contracts::{AppError, CloneRequest, FileChangeStatus, RefKind};
 use crate::features::repo_graph::git_cmd::redact_url_credentials;
+use crate::git_env::git_command;
 
 static OPS_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -49,7 +49,7 @@ fn configure_repo_identity(repo_path: &Path) {
 
 fn init_bare_remote(path: &Path) {
     Repository::init_bare(path).expect("init bare repo");
-    let status = Command::new("git")
+    let status = git_command()
         .args(["symbolic-ref", "HEAD", "refs/heads/main"])
         .current_dir(path)
         .status()
@@ -59,7 +59,7 @@ fn init_bare_remote(path: &Path) {
 
 fn init_unborn_repo(path: &Path) {
     Repository::init(path).expect("init repo");
-    let status = Command::new("git")
+    let status = git_command()
         .args(["symbolic-ref", "HEAD", "refs/heads/main"])
         .current_dir(path)
         .status()
@@ -96,7 +96,7 @@ fn clone_repository_validates_inputs_and_clones_bare_remote() {
         false,
     )
     .unwrap();
-    let status = Command::new("git")
+    let status = git_command()
         .args(["remote", "add", "origin", &bare_path.to_string_lossy()])
         .current_dir(&seed_path)
         .status()
@@ -449,7 +449,7 @@ fn remote_fetch_pull_push_and_remote_branch_checkout_with_ahead_behind() {
     let repo_a_path = ws.path.join("repo-a");
     init_unborn_repo(&repo_a_path);
     let repo_a = repo_a_path.to_string_lossy().into_owned();
-    let status = Command::new("git")
+    let status = git_command()
         .args(["remote", "add", "origin", &bare_path.to_string_lossy()])
         .current_dir(&repo_a_path)
         .status()
@@ -577,7 +577,7 @@ fn worktree_list_safety_guards_remove_and_cleanup_work_end_to_end() {
         (&prunable_wt_path, "feat/wt-prunable"),
         (&current_wt_path, "feat/wt-current"),
     ] {
-        let status = Command::new("git")
+        let status = git_command()
             .args([
                 "worktree",
                 "add",

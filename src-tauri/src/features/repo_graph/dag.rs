@@ -1,12 +1,13 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use git2::{Commit, Oid, Repository, Sort};
 
 use crate::contracts::{AppError, CommitNode, RefItem};
 use crate::features::repo_graph::stats::{compute_commit_stats_fast, CommitDeltaStats};
+use crate::git_env::git_command;
 
 const GUARANTEED_STATS_COMMITS: usize = 32;
 const STATS_TIME_BUDGET: Duration = Duration::from_millis(50);
@@ -96,7 +97,7 @@ pub(crate) fn walk_dag_commits_via_git_log(
         return Ok(Some((Vec::new(), false, 0, 0, 0, 0)));
     }
 
-    let mut cmd = Command::new("git");
+    let mut cmd = git_command();
     cmd.arg("--git-dir")
         .arg(repo.path())
         .args([

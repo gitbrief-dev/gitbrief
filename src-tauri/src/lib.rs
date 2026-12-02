@@ -1,5 +1,6 @@
 pub mod contracts;
 pub mod features;
+pub(crate) mod git_env;
 pub mod observability;
 
 use tauri::Manager;
