@@ -1,6 +1,6 @@
 use std::io::Read;
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::contracts::AppError;
@@ -32,8 +32,46 @@ pub(crate) fn run_git(
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
-    cmd.args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
+    cmd.args(args);
+    run_command(cmd, timeout, action)
+}
+
+pub(super) fn run_background_fetch(
+    cwd: &Path,
+    excluded: &[&str],
+    timeout: Duration,
+) -> Result<GitCmdOutput, AppError> {
+    let mut cmd = git_command();
+    for name in excluded {
+        cmd.args([
+            "-c",
+            &format!("remote.{name}.skipDefaultUpdate=true"),
+            "-c",
+            &format!("remote.{name}.skipFetchAll=true"),
+        ]);
+    }
+    cmd.current_dir(cwd)
+        .args([
+            "-c",
+            "credential.interactive=false",
+            "fetch",
+            "--all",
+            "--no-recurse-submodules",
+            "--no-write-fetch-head",
+        ])
+        .env("GIT_ASKPASS", "")
+        .env("SSH_ASKPASS", "")
+        .env("SSH_ASKPASS_REQUIRE", "never")
+        .env("GCM_INTERACTIVE", "never");
+    run_command(cmd, timeout, "auto-fetch")
+}
+
+fn run_command(
+    mut cmd: Command,
+    timeout: Duration,
+    action: &str,
+) -> Result<GitCmdOutput, AppError> {
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

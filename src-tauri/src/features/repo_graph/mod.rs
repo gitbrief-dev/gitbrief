@@ -1,3 +1,6 @@
+mod auto_fetch;
+pub use auto_fetch::auto_fetch_repository;
+pub(crate) use auto_fetch::sync_lock;
 mod branch_sync;
 mod cleanup;
 mod clone;

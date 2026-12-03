@@ -288,6 +288,8 @@ pub(crate) fn create_tag_impl(
 )]
 pub(crate) fn git_fetch_impl(repo_path: &str) -> Result<GitSyncResult, AppError> {
     let (repo, root) = discover_repository(repo_path)?;
+    let sync = crate::features::repo_graph::sync_lock(&repo)?;
+    let _guard = sync.lock().unwrap_or_else(|e| e.into_inner());
     if resolve_remote_info(&repo).0.is_none() {
         return Err(AppError::GitError("no git remote configured".into()));
     }
@@ -326,6 +328,8 @@ pub(crate) fn git_fetch_impl(repo_path: &str) -> Result<GitSyncResult, AppError>
 )]
 pub(crate) fn git_pull_impl(repo_path: &str) -> Result<GitSyncResult, AppError> {
     let (repo, root) = discover_repository(repo_path)?;
+    let sync = crate::features::repo_graph::sync_lock(&repo)?;
+    let _guard = sync.lock().unwrap_or_else(|e| e.into_inner());
     ensure_not_bare(&repo)?;
     if resolve_remote_info(&repo).0.is_none() {
         return Err(AppError::GitError("no git remote configured".into()));
@@ -366,6 +370,8 @@ pub(crate) fn git_pull_impl(repo_path: &str) -> Result<GitSyncResult, AppError> 
 )]
 pub(crate) fn git_push_impl(repo_path: &str) -> Result<GitSyncResult, AppError> {
     let (repo, root) = discover_repository(repo_path)?;
+    let sync = crate::features::repo_graph::sync_lock(&repo)?;
+    let _guard = sync.lock().unwrap_or_else(|e| e.into_inner());
     ensure_not_bare(&repo)?;
 
     let head = repo.head().map_err(|err| {

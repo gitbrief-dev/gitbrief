@@ -25,6 +25,7 @@ export const commands = {
 	createBranch: (repoPath: string, branchName: string, startPoint: string | null, checkout: boolean, options?: InvokeOptions) => __TAURI_INVOKE<RepoSummary_Serialize>("create_branch", { repoPath, branchName, startPoint, checkout }, options),
 	deleteBranch: (repoPath: string, branchName: string, force: boolean, options?: InvokeOptions) => __TAURI_INVOKE<RepoSummary_Serialize>("delete_branch", { repoPath, branchName, force }, options),
 	createTag: (repoPath: string, tagName: string, targetOid: string | null, message: string | null, options?: InvokeOptions) => __TAURI_INVOKE<RepoSummary_Serialize>("create_tag", { repoPath, tagName, targetOid, message }, options),
+	autoFetchRepository: (repoPath: string, options?: InvokeOptions) => __TAURI_INVOKE<AutoFetchResult | null>("auto_fetch_repository", { repoPath }, options),
 	gitFetch: (repoPath: string, options?: InvokeOptions) => __TAURI_INVOKE<GitSyncResult>("git_fetch", { repoPath }, options),
 	gitPull: (repoPath: string, options?: InvokeOptions) => __TAURI_INVOKE<GitSyncResult>("git_pull", { repoPath }, options),
 	gitPush: (repoPath: string, options?: InvokeOptions) => __TAURI_INVOKE<GitSyncResult>("git_push", { repoPath }, options),
@@ -164,6 +165,12 @@ export type AiProviderKind =
 "codex";
 
 export type AppError = { code: "repo_not_found"; message: string } | { code: "git_error"; message: string } | { code: "invalid_revision"; message: string } | { code: "provider_unavailable"; message: string } | { code: "not_implemented"; message: string } | { code: "io_error"; message: string };
+
+export type AutoFetchResult = {
+	ahead: number,
+	behind: number,
+	refs_fingerprint: string,
+};
 
 export type BotAccounts = BotAccounts_Serialize | BotAccounts_Deserialize;
 

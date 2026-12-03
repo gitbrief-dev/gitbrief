@@ -1268,3 +1268,88 @@ fn delete_local_branches_deletes_default_merged_branch_while_checked_out_on_olde
         .find_branch("main", git2::BranchType::Local)
         .is_ok());
 }
+
+#[test]
+fn auto_fetch_updates_remote_refs_only_and_respects_exclusions_and_busy_sync() {
+    use super::auto_fetch::{auto_fetch_sync, sync_lock};
+    let ws = TempDirGuard::new("auto-fetch");
+    let remote = ws.path.join("shared.git");
+    init_bare_remote(&remote);
+    let writer = ws.path.join("writer");
+    init_unborn_repo(&writer);
+    let git = |dir: &Path, args: &[&str]| {
+        let out = git_command().current_dir(dir).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    assert!(auto_fetch_sync(writer.to_str().unwrap()).unwrap().is_none());
+    fs::write(writer.join("tracked"), "initial").unwrap();
+    git(&writer, &["add", "tracked"]);
+    git(&writer, &["commit", "-m", "initial"]);
+    git(&writer, &["push", remote.to_str().unwrap(), "main"]);
+    let reader = ws.path.join("reader");
+    git(&ws.path, &["clone", remote.to_str().unwrap(), "reader"]);
+    let path = reader.to_str().unwrap();
+    git(
+        &reader,
+        &["remote", "add", "second", remote.to_str().unwrap()],
+    );
+    git(
+        &reader,
+        &["remote", "add", "excluded", remote.to_str().unwrap()],
+    );
+    git(
+        &reader,
+        &["config", "remote.excluded.skipDefaultUpdate", "true"],
+    );
+    git(
+        &reader,
+        &["remote", "add", "custom", remote.to_str().unwrap()],
+    );
+    git(
+        &reader,
+        &[
+            "config",
+            "remote.custom.fetch",
+            "+refs/heads/main:refs/heads/local-only",
+        ],
+    );
+    fs::write(reader.join("tracked"), "staged").unwrap();
+    git(&reader, &["add", "tracked"]);
+    fs::write(reader.join("tracked"), "in progress").unwrap();
+    let head = git(&reader, &["rev-parse", "HEAD"]);
+    let index = git(&reader, &["write-tree"]);
+    fs::write(writer.join("new"), "incoming").unwrap();
+    git(&writer, &["add", "new"]);
+    git(&writer, &["commit", "-m", "incoming"]);
+    git(&writer, &["push", remote.to_str().unwrap(), "main"]);
+    let lock = sync_lock(&git2::Repository::open(&reader).unwrap()).unwrap();
+    let guard = lock.lock().unwrap();
+    assert!(auto_fetch_sync(path).unwrap().is_none());
+    drop(guard);
+    let result = auto_fetch_sync(path).unwrap().unwrap();
+    assert_eq!((result.ahead, result.behind), (0, 1));
+    let incoming = git(&writer, &["rev-parse", "HEAD"]);
+    for name in ["origin/main", "second/main"] {
+        assert_eq!(git(&reader, &["rev-parse", name]), incoming);
+    }
+    assert!(git(&reader, &["branch", "-r", "--list", "excluded/*"]).is_empty());
+    assert!(git(&reader, &["branch", "--list", "local-only"]).is_empty());
+    assert_eq!(git(&reader, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&reader, &["write-tree"]), index);
+    assert_eq!(
+        fs::read_to_string(reader.join("tracked")).unwrap(),
+        "in progress"
+    );
+    assert!(!reader.join("new").exists());
+    let snapshot = get_graph_snapshot_sync(path.into(), 100).unwrap();
+    assert!(snapshot.commits.iter().any(|c| c.oid == incoming));
+    assert_eq!(
+        auto_fetch_sync(path).unwrap().unwrap().refs_fingerprint,
+        result.refs_fingerprint
+    );
+}

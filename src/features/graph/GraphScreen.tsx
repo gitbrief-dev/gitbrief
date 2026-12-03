@@ -82,7 +82,8 @@ export interface GraphScreenBotProps {
   onOpenAgentBotSetup?: () => void;
 }
 
-export type GraphScreenProps = BaseGraphScreenProps & GraphScreenBotProps;
+export type GraphScreenProps = BaseGraphScreenProps &
+  GraphScreenBotProps & { remoteRevision?: number };
 export type { TreeOrientation } from "./types";
 
 const DEFAULT_SNAPSHOT_LIMIT = 500;
@@ -369,6 +370,7 @@ export const INITIAL_COLLAPSED_SECTIONS: Record<SidebarSectionKey, boolean> = {
 };
 
 export function GraphScreen({
+  remoteRevision = 0,
   repo,
   orientation,
   sidebarOpen,
@@ -576,9 +578,12 @@ export function GraphScreen({
     setCleanupModalOpen(true);
   }, [worktreeCleanupRequest]);
 
+  const previousRemoteRevision = useRef(remoteRevision);
   // Sync snapshot from override or live Tauri command (never inject dummy commits!)
   useEffect(() => {
     void reloadNonce;
+    const background = previousRemoteRevision.current !== remoteRevision;
+    previousRemoteRevision.current = remoteRevision;
     if (snapshotOverride) {
       setSnapshot(snapshotOverride);
       setSnapshotLoading(false);
@@ -608,7 +613,7 @@ export function GraphScreen({
     }
 
     let cancelled = false;
-    setSnapshotLoading(true);
+    if (!background) setSnapshotLoading(true);
     setSnapshotError(null);
 
     void fetchGraphSnapshot(activeRepo.path, limit)
@@ -616,6 +621,7 @@ export function GraphScreen({
         if (cancelled) return;
         setSnapshot(nextSnapshot);
         setSelectedCommitOid((prev) => {
+          if (background && (prev || userHasSelectedRef.current)) return prev;
           if (prev && nextSnapshot.commits.some((c) => c.oid === prev)) {
             return prev;
           }
@@ -630,7 +636,7 @@ export function GraphScreen({
         });
       })
       .catch((err) => {
-        if (cancelled) return;
+        if (cancelled || background) return;
         setSnapshot(null);
         setSnapshotError(formatGraphError(err));
       })
@@ -643,7 +649,7 @@ export function GraphScreen({
     return () => {
       cancelled = true;
     };
-  }, [activeRepo, tauriActive, snapshotOverride, limit, reloadNonce]);
+  }, [activeRepo, tauriActive, snapshotOverride, limit, reloadNonce, remoteRevision]);
 
   // Fetch WorkingTreeStatus when live and not overridden by parent
   useEffect(() => {

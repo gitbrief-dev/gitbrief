@@ -640,6 +640,8 @@ pub(crate) fn push_branch_as_bot_with_deps(
     target_branch: Option<&str>,
 ) -> Result<GitSyncResult, AppError> {
     let (repo, root) = discover_repository(repo_path)?;
+    let sync = crate::features::repo_graph::sync_lock(&repo)?;
+    let _guard = sync.lock().unwrap_or_else(|e| e.into_inner());
     if repo.is_bare() {
         return Err(AppError::GitError(
             "bare リポジトリでは Bot Push を実行できません。".to_string(),
