@@ -1,22 +1,81 @@
-import { invoke } from "@tauri-apps/api/core";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { isTauriRuntime } from "../features/graph/api";
 import { commands } from "../generated/bindings";
 
-type ReleaseIdleMemoryFn = (reason: string | null) => Promise<null>;
-
 export const DEFAULT_IDLE_RELEASE_DEBOUNCE_MS = 500;
+const HIDDEN_POST_PAINT_FALLBACK_MS = 16;
 
 let pendingRaf: number | null = null;
 let pendingTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingReason: string | null = null;
 
-function resolveReleaseIdleMemoryInvoker(): ReleaseIdleMemoryFn {
-  const generated = (commands as Partial<{ releaseIdleMemory: ReleaseIdleMemoryFn }>)
-    .releaseIdleMemory;
-  if (typeof generated === "function") {
-    return generated;
+function canUseAnimationFrame(): boolean {
+  return (
+    typeof requestAnimationFrame === "function" &&
+    (typeof document === "undefined" || !document.hidden)
+  );
+}
+
+/**
+ * Runs `task` once after the next paint frame when visible, or after a short timer
+ * fallback when the document is hidden (where browsers pause `requestAnimationFrame`).
+ * Returns a cancellation function.
+ */
+export function schedulePostPaintTask(task: () => void): () => void {
+  let active = true;
+  let rafId: number | null = null;
+  let timerId: ReturnType<typeof setTimeout> | null = null;
+
+  const run = () => {
+    rafId = null;
+    timerId = null;
+    if (!active) return;
+    active = false;
+    task();
+  };
+
+  if (canUseAnimationFrame()) {
+    rafId = requestAnimationFrame(run);
+  } else {
+    timerId = setTimeout(run, HIDDEN_POST_PAINT_FALLBACK_MS);
   }
-  return (reason: string | null) => invoke<null>("release_idle_memory", { reason });
+
+  return () => {
+    active = false;
+    if (rafId !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(rafId);
+    }
+    rafId = null;
+    if (timerId !== null) {
+      clearTimeout(timerId);
+    }
+    timerId = null;
+  };
+}
+
+/**
+ * Schedules a single no-op re-render on the next frame after leaving a heavy view so
+ * React's double-buffered `alternate` Fiber overwrites stale `memoizedState` / child
+ * references immediately instead of retaining them until the next user interaction.
+ */
+export function useAlternateFiberFlush(): () => void {
+  const [, setFlushNonce] = useState(0);
+  const cancelRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      cancelRef.current?.();
+      cancelRef.current = null;
+    };
+  }, []);
+
+  return useCallback(() => {
+    cancelRef.current?.();
+    cancelRef.current = schedulePostPaintTask(() => {
+      cancelRef.current = null;
+      setFlushNonce((n) => (n + 1) & 0x7fffffff);
+    });
+  }, []);
 }
 
 /**
@@ -27,8 +86,7 @@ function resolveReleaseIdleMemoryInvoker(): ReleaseIdleMemoryFn {
 export async function triggerIdleMemoryReleaseNow(reason: string | null): Promise<void> {
   if (!isTauriRuntime()) return;
   try {
-    const release = resolveReleaseIdleMemoryInvoker();
-    await release(reason);
+    await commands.releaseIdleMemory(reason);
   } catch {
     // Best-effort memory reclamation; ignore transient IPC/shutdown failures.
   }
@@ -60,10 +118,7 @@ export function scheduleIdleMemoryRelease(
     );
   };
 
-  const canWaitForPaint =
-    typeof requestAnimationFrame === "function" &&
-    (typeof document === "undefined" || !document.hidden);
-  if (canWaitForPaint) {
+  if (canUseAnimationFrame()) {
     pendingRaf = requestAnimationFrame(armTimer);
   } else {
     armTimer();

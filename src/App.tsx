@@ -11,7 +11,11 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { GitBriefLogo } from "./app/GitBriefLogo";
-import { cancelPendingIdleMemoryRelease, scheduleIdleMemoryRelease } from "./app/idleMemory";
+import {
+  cancelPendingIdleMemoryRelease,
+  scheduleIdleMemoryRelease,
+  useAlternateFiberFlush,
+} from "./app/idleMemory";
 import {
   type AnchorThreadState,
   closeInlineThread,
@@ -225,6 +229,7 @@ export function App() {
   const repoOpenSeqRef = useRef(0);
   const prevScreenRef = useRef(screen);
   const prevHeavyOverlayOpenRef = useRef(false);
+  const flushAlternateFiber = useAlternateFiberFlush();
 
   // Release Diff-only data immediately whenever leaving the Diff screen and ask the backend
   // to trim caches/allocator pages when leaving heavy views.
@@ -240,9 +245,10 @@ export function App() {
       setActivateVoiceSignal(undefined);
     }
     if (prevScreen === "diff" && screen !== "diff") {
+      flushAlternateFiber();
       scheduleIdleMemoryRelease(`leave:diff->${screen}`);
     }
-  }, [screen]);
+  }, [screen, flushAlternateFiber]);
 
   // Trigger backend idle memory release when heavy modals/overlays finish closing.
   const anyHeavyOverlayOpen =
@@ -251,9 +257,10 @@ export function App() {
     const wasOpen = prevHeavyOverlayOpenRef.current;
     prevHeavyOverlayOpenRef.current = anyHeavyOverlayOpen;
     if (wasOpen && !anyHeavyOverlayOpen) {
+      flushAlternateFiber();
       scheduleIdleMemoryRelease("modal_close");
     }
-  }, [anyHeavyOverlayOpen]);
+  }, [anyHeavyOverlayOpen, flushAlternateFiber]);
 
   // Trim caches when window becomes hidden/minimized, and clear pending timers on unmount.
   useEffect(() => {
@@ -405,39 +412,43 @@ export function App() {
       });
   }, []);
 
-  const resetReviewStateForRepo = useCallback((summary: RepoSummary) => {
-    tourRunIdRef.current += 1;
-    prReqSeqRef.current += 1;
-    repoPathRef.current = summary.path;
-    setRepo(summary);
-    setRepoPathInput(summary.path);
-    setRecentRepos(recordRecentRepo(summary));
-    setWorkingTreeStatus(null);
-    setGhItems([]);
-    setPrIssuesLoading(false);
-    setPrIssuesError(null);
-    setDiffTarget({ kind: "working_tree" });
-    setControlledDiffSelection(undefined);
-    setBlockStatus({ current: 0, total: 0 });
-    setJumpSignal(undefined);
-    setScrollToAnchorSignal(undefined);
-    setActivateVoiceSignal(undefined);
-    setStreamFiles([]);
-    setActiveFilePath(null);
-    setSelectedGhItem(null);
-    setSelectedAnchor(null);
-    setThreadsByKey({});
-    setTourState(null);
-    setPrOverviewLoading(false);
-    setPrOverviewError(null);
-    setDiffOnlyFilePaths(new Set());
-    setPrCompletionOpen(false);
-    setPrCompletionTargetPr(null);
-    setWorktrees(undefined);
-    setWorktreeCleanupRequest(null);
-    setRepoPickerOpen(false);
-    scheduleIdleMemoryRelease("repo_switch");
-  }, []);
+  const resetReviewStateForRepo = useCallback(
+    (summary: RepoSummary) => {
+      tourRunIdRef.current += 1;
+      prReqSeqRef.current += 1;
+      repoPathRef.current = summary.path;
+      setRepo(summary);
+      setRepoPathInput(summary.path);
+      setRecentRepos(recordRecentRepo(summary));
+      setWorkingTreeStatus(null);
+      setGhItems([]);
+      setPrIssuesLoading(false);
+      setPrIssuesError(null);
+      setDiffTarget({ kind: "working_tree" });
+      setControlledDiffSelection(undefined);
+      setBlockStatus({ current: 0, total: 0 });
+      setJumpSignal(undefined);
+      setScrollToAnchorSignal(undefined);
+      setActivateVoiceSignal(undefined);
+      setStreamFiles([]);
+      setActiveFilePath(null);
+      setSelectedGhItem(null);
+      setSelectedAnchor(null);
+      setThreadsByKey({});
+      setTourState(null);
+      setPrOverviewLoading(false);
+      setPrOverviewError(null);
+      setDiffOnlyFilePaths(new Set());
+      setPrCompletionOpen(false);
+      setPrCompletionTargetPr(null);
+      setWorktrees(undefined);
+      setWorktreeCleanupRequest(null);
+      setRepoPickerOpen(false);
+      flushAlternateFiber();
+      scheduleIdleMemoryRelease("repo_switch");
+    },
+    [flushAlternateFiber],
+  );
 
   const handleReturnToWelcome = useCallback(() => {
     repoOpenSeqRef.current += 1;
@@ -478,8 +489,9 @@ export function App() {
     setErrorMessage(null);
     setRepoPickerOpen(false);
     setScreen("graph");
+    flushAlternateFiber();
     scheduleIdleMemoryRelease("welcome_return");
-  }, []);
+  }, [flushAlternateFiber]);
 
   const openRepoCore = useCallback(
     async (path: string): Promise<RepoSummary> => {

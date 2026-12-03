@@ -5,6 +5,7 @@ import { App, isTauriRuntime } from "./App";
 import {
   cancelPendingIdleMemoryRelease,
   scheduleIdleMemoryRelease,
+  schedulePostPaintTask,
   triggerIdleMemoryReleaseNow,
 } from "./app/idleMemory";
 import {
@@ -146,118 +147,127 @@ describe("GitBrief v0.2.0 contracts, runtime & inline window policy", () => {
   });
 
   it("debounces, coalesces, cancels, and swallows errors for idle memory release", async () => {
-    const releaseSpy = vi.fn(async (_reason: string | null) => null);
-    const mutableCommands = commands as Record<string, unknown>;
-    const prevProp = mutableCommands.releaseIdleMemory;
-    mutableCommands.releaseIdleMemory = releaseSpy;
+    const releaseSpy = vi.spyOn(commands, "releaseIdleMemory").mockResolvedValue(null);
+
+    // Outside Tauri runtime: no-op
+    await triggerIdleMemoryReleaseNow("non_tauri");
+    expect(releaseSpy).not.toHaveBeenCalled();
+
+    // Inside Tauri runtime: coalesces rapid triggers into one call with latest reason
+    (globalThis as { window?: unknown }).window = { __TAURI_INTERNALS__: {} };
+    vi.useFakeTimers();
+
+    scheduleIdleMemoryRelease("leave:diff->graph", 300);
+    vi.advanceTimersByTime(150);
+    scheduleIdleMemoryRelease("welcome_return", 300);
+    vi.advanceTimersByTime(299);
+    expect(releaseSpy).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(1);
+    await Promise.resolve();
+    expect(releaseSpy).toHaveBeenCalledTimes(1);
+    expect(releaseSpy).toHaveBeenCalledWith("welcome_return");
+
+    // Cancellation prevents firing
+    scheduleIdleMemoryRelease("modal_close", 300);
+    cancelPendingIdleMemoryRelease();
+    vi.advanceTimersByTime(500);
+    await Promise.resolve();
+    expect(releaseSpy).toHaveBeenCalledTimes(1);
+
+    // Errors are swallowed so housekeeping never breaks user actions
+    releaseSpy.mockRejectedValueOnce(new Error("ipc unavailable"));
+    await expect(triggerIdleMemoryReleaseNow("window_hidden")).resolves.toBeUndefined();
+    expect(releaseSpy).toHaveBeenCalledTimes(2);
+
+    // Paint-deferred scheduling waits for requestAnimationFrame before arming debounce timer
+    const rafQueue = new Map<number, FrameRequestCallback>();
+    let rafIdSeq = 0;
+    const prevRaf = globalThis.requestAnimationFrame;
+    const prevCaf = globalThis.cancelAnimationFrame;
+    globalThis.requestAnimationFrame = (cb: FrameRequestCallback) => {
+      const id = ++rafIdSeq;
+      rafQueue.set(id, cb);
+      return id;
+    };
+    globalThis.cancelAnimationFrame = (id: number) => {
+      rafQueue.delete(id);
+    };
 
     try {
-      // Outside Tauri runtime: no-op
-      await triggerIdleMemoryReleaseNow("non_tauri");
-      expect(releaseSpy).not.toHaveBeenCalled();
+      scheduleIdleMemoryRelease("welcome_return", 500);
+      expect(rafQueue.size).toBe(1);
+      vi.advanceTimersByTime(1000);
+      await Promise.resolve();
+      // Still waiting for browser paint frame
+      expect(releaseSpy).toHaveBeenCalledTimes(2);
 
-      // Inside Tauri runtime: coalesces rapid triggers into one call with latest reason
-      (globalThis as { window?: unknown }).window = { __TAURI_INTERNALS__: {} };
-      vi.useFakeTimers();
-
-      scheduleIdleMemoryRelease("leave:diff->graph", 300);
-      vi.advanceTimersByTime(150);
-      scheduleIdleMemoryRelease("welcome_return", 300);
-      vi.advanceTimersByTime(299);
-      expect(releaseSpy).not.toHaveBeenCalled();
+      // Flush rAF -> arms 500ms timer
+      const [[firstId, firstCb]] = Array.from(rafQueue.entries());
+      rafQueue.delete(firstId);
+      firstCb(16);
+      vi.advanceTimersByTime(499);
+      await Promise.resolve();
+      expect(releaseSpy).toHaveBeenCalledTimes(2);
 
       vi.advanceTimersByTime(1);
       await Promise.resolve();
-      expect(releaseSpy).toHaveBeenCalledTimes(1);
-      expect(releaseSpy).toHaveBeenCalledWith("welcome_return");
+      expect(releaseSpy).toHaveBeenCalledTimes(3);
+      expect(releaseSpy).toHaveBeenLastCalledWith("welcome_return");
 
-      // Cancellation prevents firing
-      scheduleIdleMemoryRelease("modal_close", 300);
+      // Cancelling while awaiting rAF aborts cleanly
+      scheduleIdleMemoryRelease("leave:diff->graph", 500);
+      expect(rafQueue.size).toBe(1);
       cancelPendingIdleMemoryRelease();
-      vi.advanceTimersByTime(500);
-      await Promise.resolve();
-      expect(releaseSpy).toHaveBeenCalledTimes(1);
+      expect(rafQueue.size).toBe(0);
 
-      // Errors are swallowed so housekeeping never breaks user actions
-      releaseSpy.mockRejectedValueOnce(new Error("ipc unavailable"));
-      await expect(triggerIdleMemoryReleaseNow("window_hidden")).resolves.toBeUndefined();
-      expect(releaseSpy).toHaveBeenCalledTimes(2);
+      // schedulePostPaintTask runs once via rAF when visible and supports cancellation
+      const postPaintSpy = vi.fn();
+      const cancelVisibleTask = schedulePostPaintTask(postPaintSpy);
+      expect(rafQueue.size).toBe(1);
+      cancelVisibleTask();
+      expect(rafQueue.size).toBe(0);
+      expect(postPaintSpy).not.toHaveBeenCalled();
 
-      // Paint-deferred scheduling waits for requestAnimationFrame before arming debounce timer
-      const rafQueue = new Map<number, FrameRequestCallback>();
-      let rafIdSeq = 0;
-      const prevRaf = globalThis.requestAnimationFrame;
-      const prevCaf = globalThis.cancelAnimationFrame;
-      globalThis.requestAnimationFrame = (cb: FrameRequestCallback) => {
-        const id = ++rafIdSeq;
-        rafQueue.set(id, cb);
-        return id;
-      };
-      globalThis.cancelAnimationFrame = (id: number) => {
-        rafQueue.delete(id);
-      };
+      schedulePostPaintTask(postPaintSpy);
+      const [[taskRafId, taskRafCb]] = Array.from(rafQueue.entries());
+      rafQueue.delete(taskRafId);
+      taskRafCb(16);
+      expect(postPaintSpy).toHaveBeenCalledTimes(1);
 
+      // When document.hidden is true, rAF is paused by browsers/WebKitGTK so we must arm timer immediately
+      const prevDocument = globalThis.document;
+      (globalThis as { document?: unknown }).document = { hidden: true };
       try {
-        scheduleIdleMemoryRelease("welcome_return", 500);
-        expect(rafQueue.size).toBe(1);
-        vi.advanceTimersByTime(1000);
-        await Promise.resolve();
-        // Still waiting for browser paint frame
-        expect(releaseSpy).toHaveBeenCalledTimes(2);
-
-        // Flush rAF -> arms 500ms timer
-        const [[firstId, firstCb]] = Array.from(rafQueue.entries());
-        rafQueue.delete(firstId);
-        firstCb(16);
-        vi.advanceTimersByTime(499);
-        await Promise.resolve();
-        expect(releaseSpy).toHaveBeenCalledTimes(2);
-
-        vi.advanceTimersByTime(1);
-        await Promise.resolve();
-        expect(releaseSpy).toHaveBeenCalledTimes(3);
-        expect(releaseSpy).toHaveBeenLastCalledWith("welcome_return");
-
-        // Cancelling while awaiting rAF aborts cleanly
-        scheduleIdleMemoryRelease("leave:diff->graph", 500);
-        expect(rafQueue.size).toBe(1);
-        cancelPendingIdleMemoryRelease();
+        scheduleIdleMemoryRelease("window_hidden", 500);
         expect(rafQueue.size).toBe(0);
+        vi.advanceTimersByTime(500);
+        await Promise.resolve();
+        expect(releaseSpy).toHaveBeenCalledTimes(4);
+        expect(releaseSpy).toHaveBeenLastCalledWith("window_hidden");
 
-        // When document.hidden is true, rAF is paused by browsers/WebKitGTK so we must arm timer immediately
-        const prevDocument = globalThis.document;
-        (globalThis as { document?: unknown }).document = { hidden: true };
-        try {
-          scheduleIdleMemoryRelease("window_hidden", 500);
-          expect(rafQueue.size).toBe(0);
-          vi.advanceTimersByTime(500);
-          await Promise.resolve();
-          expect(releaseSpy).toHaveBeenCalledTimes(4);
-          expect(releaseSpy).toHaveBeenLastCalledWith("window_hidden");
-        } finally {
-          if (prevDocument === undefined) {
-            Reflect.deleteProperty(globalThis, "document");
-          } else {
-            globalThis.document = prevDocument;
-          }
-        }
+        const hiddenPostPaintSpy = vi.fn();
+        schedulePostPaintTask(hiddenPostPaintSpy);
+        expect(rafQueue.size).toBe(0);
+        vi.advanceTimersByTime(16);
+        expect(hiddenPostPaintSpy).toHaveBeenCalledTimes(1);
       } finally {
-        if (prevRaf === undefined) {
-          Reflect.deleteProperty(globalThis, "requestAnimationFrame");
+        if (prevDocument === undefined) {
+          Reflect.deleteProperty(globalThis, "document");
         } else {
-          globalThis.requestAnimationFrame = prevRaf;
-        }
-        if (prevCaf === undefined) {
-          Reflect.deleteProperty(globalThis, "cancelAnimationFrame");
-        } else {
-          globalThis.cancelAnimationFrame = prevCaf;
+          globalThis.document = prevDocument;
         }
       }
     } finally {
-      if (prevProp === undefined) {
-        Reflect.deleteProperty(mutableCommands, "releaseIdleMemory");
+      if (prevRaf === undefined) {
+        Reflect.deleteProperty(globalThis, "requestAnimationFrame");
       } else {
-        mutableCommands.releaseIdleMemory = prevProp;
+        globalThis.requestAnimationFrame = prevRaf;
+      }
+      if (prevCaf === undefined) {
+        Reflect.deleteProperty(globalThis, "cancelAnimationFrame");
+      } else {
+        globalThis.cancelAnimationFrame = prevCaf;
       }
     }
   });

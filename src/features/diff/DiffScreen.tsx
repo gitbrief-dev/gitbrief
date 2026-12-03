@@ -22,7 +22,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { scheduleIdleMemoryRelease } from "../../app/idleMemory";
+import { scheduleIdleMemoryRelease, useAlternateFiberFlush } from "../../app/idleMemory";
 import {
   type AiProviderKind,
   type CodeAnchor,
@@ -253,6 +253,7 @@ export function DiffScreen({
   const catalogSeqRef = useRef(0);
   const requestSeqRef = useRef(0);
   const prevStreamFileCountRef = useRef(0);
+  const flushAlternateFiber = useAlternateFiberFlush();
   const lastJumpNonceRef = useRef<number | null>(null);
   const lastAnchorJumpNonceRef = useRef<number | null>(null);
   const pendingFileJumpRef = useRef<string | null>(null);
@@ -493,6 +494,7 @@ export function DiffScreen({
       .then((result) => {
         if (requestSeqRef.current !== reqId) return;
         if (prevStreamFileCountRef.current > 1 && result.files.length <= 1) {
+          flushAlternateFiber();
           scheduleIdleMemoryRelease("diff_scope_narrow");
         }
         prevStreamFileCountRef.current = result.files.length;
