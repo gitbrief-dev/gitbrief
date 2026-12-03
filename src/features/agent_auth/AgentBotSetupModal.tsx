@@ -6,7 +6,6 @@ import {
   ExternalLink,
   FolderGit2,
   KeyRound,
-  Link2,
   Loader2,
   Lock,
   RefreshCw,
@@ -20,6 +19,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   AgentBotStatus,
   AgentCliClient,
+  BotAccounts,
   HookExecutionPolicy,
   ManifestSetupReadyPayload,
   RegisterManualAppRequest,
@@ -59,6 +59,8 @@ import {
   sortCliHooks,
   validateManualAppInput,
 } from "./agentAuthModel";
+
+import { BotAccountPicker } from "./BotAccountPicker";
 
 export interface AgentBotSetupModalProps {
   isOpen: boolean;
@@ -116,8 +118,15 @@ export function AgentBotSetupModal({
   const [internalStatus, setInternalStatus] = useState<AgentBotStatus>(
     statusProp ?? DEFAULT_AGENT_BOT_STATUS,
   );
-  const [appName, setAppName] = useState("gitbrief-agent");
+  const [appName, setAppName] = useState("");
   const [organizationLogin, setOrganizationLogin] = useState("");
+  const [accounts, setAccounts] = useState<BotAccounts | null>(null);
+  const [accountError, setAccountError] = useState("");
+  const [accountReload, setAccountReload] = useState(0);
+  const [profileLoading, setProfileLoading] = useState(false);
+  const [profileError, setProfileError] = useState(false);
+  const liveAccounts = isTauriRuntime() && !onLoadStatus;
+  const [showAppName, setShowAppName] = useState(false);
   const [manualFormOpen, setManualFormOpen] = useState(initialManualFormOpen);
   const [manualAppId, setManualAppId] = useState("");
   const [manualAppSlug, setManualAppSlug] = useState("");
@@ -137,10 +146,10 @@ export function AgentBotSetupModal({
   const manifestCancelledRef = useRef(false);
 
   useEffect(() => {
-    if (statusProp !== undefined && statusProp !== null) {
+    if (!liveAccounts && statusProp !== undefined && statusProp !== null) {
       setInternalStatus(statusProp);
     }
-  }, [statusProp]);
+  }, [statusProp, liveAccounts]);
 
   useEffect(() => {
     setManifestWaiting(initialManifestWaiting);
@@ -166,7 +175,7 @@ export function AgentBotSetupModal({
   useEffect(() => {
     if (!isOpen) return;
     const loader = onLoadStatus ?? (isTauriRuntime() ? invokeGetAgentBotStatus : null);
-    if (!loader || statusProp !== undefined) return;
+    if (!loader || statusProp !== undefined || liveAccounts) return;
 
     let cancelled = false;
     setBusyAction("load");
@@ -190,7 +199,66 @@ export function AgentBotSetupModal({
     return () => {
       cancelled = true;
     };
-  }, [isOpen, statusProp, onLoadStatus, applyNextStatus]);
+  }, [isOpen, statusProp, onLoadStatus, applyNextStatus, liveAccounts]);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: accountReload retries the membership request.
+  useEffect(() => {
+    if (!liveAccounts || !isOpen) return;
+    let cancelled = false;
+    setAccounts(null);
+    setAccountError("");
+    setError(null);
+    commands
+      .listBotAccounts(repoPath ?? null)
+      .then((next) => {
+        if (cancelled) return;
+        const org = next.organizations.find(
+          (o) => o.login.toLowerCase() === next.repository_owner?.toLowerCase(),
+        );
+        setOrganizationLogin(org?.login ?? "");
+        setAccounts(next);
+        setAppName("");
+        setShowAppName(false);
+      })
+      .catch((e) => {
+        if (!cancelled) setAccountError(formatAgentAuthError(e));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [repoPath, isOpen, liveAccounts, accountReload]);
+
+  useEffect(() => {
+    if (!isOpen || !liveAccounts || !accounts) return;
+    let cancelled = false;
+    setProfileLoading(true);
+    setProfileError(false);
+    setError(null);
+    setTokenTestResult(null);
+    setNotice(null);
+    setInternalStatus(DEFAULT_AGENT_BOT_STATUS);
+    async function loadProfile() {
+      const cached = await commands.getAccountBotStatus(organizationLogin || null, null, false);
+      if (cancelled) return;
+      setInternalStatus(cached);
+      if (!cached.app_id) return;
+      const remote = await commands.getAccountBotStatus(organizationLogin || null, null, true);
+      if (!cancelled) setInternalStatus(remote);
+    }
+    loadProfile()
+      .catch((e) => {
+        if (!cancelled) {
+          setProfileError(true);
+          setError(formatAgentAuthError(e));
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setProfileLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, liveAccounts, accounts, organizationLogin]);
 
   // Subscribe to `agent-auth://manifest-ready` event emitted by backend during Manifest flow.
   useEffect(() => {
@@ -238,13 +306,20 @@ export function AgentBotSetupModal({
     return null;
   }
 
-  const effectiveStatus = statusProp ?? internalStatus;
+  const effectiveStatus = liveAccounts ? internalStatus : (statusProp ?? internalStatus);
+  const ownerLogin = organizationLogin || accounts?.personal_login;
+  const repoMatches =
+    !accounts || accounts.repository_owner?.toLowerCase() === ownerLogin?.toLowerCase();
   const botActorLogin = resolveBotActorLogin(effectiveStatus);
-  const primaryInstallation = resolvePrimaryInstallation(effectiveStatus);
+  const primaryInstallation = ownerLogin
+    ? effectiveStatus.installations.find(
+        (i) => i.account_login.toLowerCase() === ownerLogin.toLowerCase(),
+      )
+    : resolvePrimaryInstallation(effectiveStatus);
   const installAllUrl = resolveAllRepositoriesInstallUrl(effectiveStatus);
   const keyStorageLabel = formatKeyStorageLabel(effectiveStatus.key_storage);
   const cliHooks = sortCliHooks(effectiveStatus.cli_hooks);
-  const isBusy = busyAction !== null;
+  const isBusy = busyAction !== null || (liveAccounts && (!accounts || profileLoading));
   const tauriActive = isTauriRuntime();
 
   async function runStatusMutation(actionId: string, runner: () => Promise<AgentBotStatus>) {
@@ -254,7 +329,12 @@ export function AgentBotSetupModal({
     setBusyAction(actionId);
     try {
       const next = await runner();
-      await applyNextStatus(next);
+      if (actionId === "refresh") setProfileError(false);
+      await applyNextStatus(
+        liveAccounts && (actionId.startsWith("hook") || actionId === "policy")
+          ? await commands.getAccountBotStatus(organizationLogin || null, null, false)
+          : next,
+      );
     } catch (err) {
       setError(formatAgentAuthError(err));
     } finally {
@@ -263,7 +343,17 @@ export function AgentBotSetupModal({
   }
 
   async function handleRefreshStatus() {
-    const runner = onRefreshStatus ?? (tauriActive ? invokeRefreshAgentBotStatus : null);
+    if (liveAccounts && !accounts) {
+      setAccountReload((n) => n + 1);
+      return;
+    }
+    const runner =
+      onRefreshStatus ??
+      (liveAccounts
+        ? () => commands.getAccountBotStatus(organizationLogin || null, null, true)
+        : tauriActive
+          ? invokeRefreshAgentBotStatus
+          : null);
     if (!runner) {
       setNotice(NON_TAURI_AGENT_AUTH_GUIDANCE);
       return;
@@ -285,11 +375,18 @@ export function AgentBotSetupModal({
     setManifestWaiting(true);
     setBusyAction("manifest");
     try {
-      const request = buildStartManifestSetupRequest({ appName, organizationLogin });
+      const request = buildStartManifestSetupRequest({
+        appName:
+          appName.trim() ||
+          (organizationLogin ? `${organizationLogin.slice(0, 25)}-gitbrief` : "gitbrief-agent"),
+        organizationLogin,
+      });
       const next = await runner(request);
       if (manifestCancelledRef.current) return;
       await applyNextStatus(next);
-      setNotice("個人用 GitHub App Bot の登録が完了しました。");
+      setNotice("App を登録しました。GitHub で対象リポジトリを選んでください。");
+      if (next.install_app_url && tauriActive)
+        await commands.openAgentInstallation(next.install_app_url);
     } catch (err) {
       if (!manifestCancelledRef.current) {
         setError(formatAgentAuthError(err));
@@ -331,7 +428,14 @@ export function AgentBotSetupModal({
       setError(validationError);
       return;
     }
-    const runner = onRegisterManualApp ?? (tauriActive ? invokeRegisterManualApp : null);
+    const runner =
+      onRegisterManualApp ??
+      (liveAccounts
+        ? (request: RegisterManualAppRequest) =>
+            commands.registerGithubAppManual(organizationLogin || null, request)
+        : tauriActive
+          ? invokeRegisterManualApp
+          : null);
     if (!runner) {
       setNotice(NON_TAURI_AGENT_AUTH_GUIDANCE);
       return;
@@ -352,7 +456,13 @@ export function AgentBotSetupModal({
   }
 
   async function handleDisconnect() {
-    const runner = onDisconnectBot ?? (tauriActive ? invokeDisconnectAgentBot : null);
+    const runner =
+      onDisconnectBot ??
+      (liveAccounts
+        ? () => commands.disconnectAgentBot(organizationLogin || null)
+        : tauriActive
+          ? invokeDisconnectAgentBot
+          : null);
     if (!runner) {
       setNotice(NON_TAURI_AGENT_AUTH_GUIDANCE);
       return;
@@ -519,7 +629,7 @@ export function AgentBotSetupModal({
                   <div className="flex items-center gap-2">
                     <ShieldCheck className="h-4 w-4 shrink-0 text-[var(--gb-teal)]" />
                     <h3 className="font-semibold text-xs text-[var(--gb-fg)]">
-                      1. 個人用 GitHub App Bot（全リポジトリ一括適用）
+                      1. GitHub App Bot の導入先
                     </h3>
                   </div>
                   <span
@@ -534,6 +644,38 @@ export function AgentBotSetupModal({
                   </span>
                 </div>
 
+                {accounts && (
+                  <BotAccountPicker
+                    accounts={accounts}
+                    organization={organizationLogin}
+                    disabled={busyAction !== null || manifestWaiting}
+                    onSelect={(login) => {
+                      setOrganizationLogin(login);
+                      setAppName("");
+                      setShowAppName(false);
+                      setManualFormOpen(false);
+                      setManualPrivateKeyPem("");
+                    }}
+                  />
+                )}
+                {liveAccounts && !accounts && (
+                  <p className="text-xs text-[var(--gb-muted)]">
+                    {accountError || "GitHub の所属組織を取得中…"}{" "}
+                    {accountError && (
+                      <button type="button" onClick={() => setAccountReload((n) => n + 1)}>
+                        一覧を再取得
+                      </button>
+                    )}
+                  </p>
+                )}
+                {organizationLogin &&
+                  accounts?.organizations.find((o) => o.login === organizationLogin)?.role !==
+                    "admin" && (
+                    <p className="text-xs text-[var(--gb-muted)]">
+                      組織の設定で承認が必要な場合は、オーナーまたは GitHub App
+                      管理者に依頼してください。
+                    </p>
+                  )}
                 {/* Summary grid */}
                 <div className="grid grid-cols-1 gap-2.5 rounded-lg border border-[var(--gb-border)]/80 bg-[var(--gb-surface)]/80 p-3 sm:grid-cols-2">
                   <div className="min-w-0">
@@ -566,8 +708,8 @@ export function AgentBotSetupModal({
                       {primaryInstallation
                         ? formatInstallationScopeLabel(primaryInstallation.scope)
                         : effectiveStatus.configured
-                          ? "All repositories 未適用"
-                          : "All repositories（全リポジトリ適用予定）"}
+                          ? "インストール未確認"
+                          : "未導入"}
                     </div>
                   </div>
                   <div className="min-w-0">
@@ -585,52 +727,44 @@ export function AgentBotSetupModal({
                   </div>
                 </div>
 
-                {/* Manifest 1-click setup inputs */}
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  <label className="space-y-1">
-                    <span className="block text-[10px] text-[var(--gb-muted)]">
-                      アプリ名（任意）
-                    </span>
-                    <input
-                      type="text"
-                      value={appName}
-                      onChange={(e) => setAppName(e.target.value)}
-                      placeholder="gitbrief-agent"
-                      aria-label="GitHub App 名"
-                      data-testid="agent-manifest-app-name-input"
-                      className="w-full rounded-md border border-[var(--gb-border)] bg-[var(--gb-surface)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--gb-fg)] placeholder:text-[var(--gb-muted)] outline-none focus:border-[var(--gb-primary)]"
-                    />
-                  </label>
-                  <label className="space-y-1">
-                    <span className="block text-[10px] text-[var(--gb-muted)]">
-                      対象 Org（任意・個人は空欄）
-                    </span>
-                    <input
-                      type="text"
-                      value={organizationLogin}
-                      onChange={(e) => setOrganizationLogin(e.target.value)}
-                      placeholder="個人アカウント時は空欄"
-                      aria-label="対象 Organization ログイン名"
-                      data-testid="agent-manifest-org-input"
-                      className="w-full rounded-md border border-[var(--gb-border)] bg-[var(--gb-surface)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--gb-fg)] placeholder:text-[var(--gb-muted)] outline-none focus:border-[var(--gb-primary)]"
-                    />
-                  </label>
-                </div>
-
-                <button
-                  type="button"
-                  disabled={isBusy || manifestWaiting}
-                  onClick={() => void handleStartManifestSetup()}
-                  data-testid="agent-manifest-start-btn"
-                  className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-[var(--gb-primary)] px-3.5 py-2 font-semibold text-xs text-white transition-opacity hover:opacity-90 disabled:opacity-45"
-                >
-                  {manifestWaiting ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <KeyRound className="h-3.5 w-3.5" />
-                  )}
-                  <span>1クリック GitHub App 作成 (Manifest)</span>
-                </button>
+                {!effectiveStatus.app_id && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={isBusy || manifestWaiting || profileError}
+                      onClick={() => void handleStartManifestSetup()}
+                      data-testid="agent-manifest-start-btn"
+                      className="flex w-full items-center justify-center gap-2 rounded-lg bg-[var(--gb-primary)] px-3 py-2 text-sm font-medium text-white disabled:opacity-50"
+                    >
+                      {manifestWaiting ? (
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      ) : (
+                        <ExternalLink className="h-4 w-4" />
+                      )}
+                      {organizationLogin ? "この組織に導入" : "個人アカウントに導入"}
+                    </button>
+                    <button
+                      type="button"
+                      className="text-[11px] text-[var(--gb-muted)]"
+                      onClick={() => setShowAppName(!showAppName)}
+                    >
+                      App 名を指定
+                    </button>
+                    {showAppName && (
+                      <input
+                        aria-label="GitHub App 名"
+                        value={appName}
+                        onChange={(e) => setAppName(e.target.value)}
+                        placeholder={
+                          organizationLogin
+                            ? `${organizationLogin.slice(0, 25)}-gitbrief`
+                            : "gitbrief-agent"
+                        }
+                        className="block w-full rounded bg-[var(--gb-surface)] p-2 text-xs"
+                      />
+                    )}
+                  </>
+                )}
 
                 {/* Manifest waiting UI + fallback link from agent-auth://manifest-ready + Cancel */}
                 {manifestWaiting && (
@@ -674,30 +808,29 @@ export function AgentBotSetupModal({
 
                 {/* Secondary actions: All repositories install link, manual form toggle, disconnect */}
                 <div className="flex flex-wrap items-center gap-2">
-                  {installAllUrl ? (
+                  {installAllUrl && (
                     <button
                       type="button"
                       onClick={() => {
                         setError(null);
                         void commands
-                          .openAgentInstallation(installAllUrl)
+                          .openAgentInstallation(
+                            primaryInstallation
+                              ? organizationLogin
+                                ? `https://github.com/organizations/${organizationLogin}/settings/installations/${primaryInstallation.installation_id}`
+                                : `https://github.com/settings/installations/${primaryInstallation.installation_id}`
+                              : installAllUrl,
+                          )
                           .catch((err) => setError(formatAgentAuthError(err)));
                       }}
                       data-testid="agent-install-all-repos-link"
                       className="inline-flex items-center gap-1.5 rounded-md border border-[var(--gb-teal)]/50 bg-[var(--gb-teal)]/15 px-3 py-1.5 font-medium text-[11px] text-[var(--gb-teal)] transition-colors hover:bg-[var(--gb-teal)]/25"
                     >
                       <ExternalLink className="h-3 w-3 shrink-0" />
-                      <span>All repositories 導入・確認</span>
+                      <span>
+                        {primaryInstallation ? "管理画面を開く" : "GitHub で導入を続ける"}
+                      </span>
                     </button>
-                  ) : (
-                    <span
-                      title="GitHub App の作成または手動登録が必要です"
-                      data-testid="agent-install-all-repos-disabled"
-                      className="inline-flex items-center gap-1.5 rounded-md border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-3 py-1.5 text-[11px] text-[var(--gb-muted)] opacity-60"
-                    >
-                      <Link2 className="h-3 w-3 shrink-0" />
-                      <span>All repositories 導入・確認</span>
-                    </span>
                   )}
 
                   <button
@@ -820,7 +953,9 @@ export function AgentBotSetupModal({
                   </div>
                   <button
                     type="button"
-                    disabled={isBusy || !repoPath?.trim() || !effectiveStatus.configured}
+                    disabled={
+                      isBusy || !repoMatches || !repoPath?.trim() || !effectiveStatus.configured
+                    }
                     onClick={() => void handleTestToken()}
                     data-testid="agent-token-test-btn"
                     className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-[var(--gb-teal)]/50 bg-[var(--gb-teal)]/15 px-3 py-1.5 font-medium text-[11px] text-[var(--gb-teal)] transition-colors hover:bg-[var(--gb-teal)]/25 disabled:opacity-45"
