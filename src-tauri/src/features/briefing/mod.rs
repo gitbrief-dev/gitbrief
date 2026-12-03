@@ -1,5 +1,10 @@
 pub(crate) mod gh;
+mod pr_reading;
 mod prompt;
+pub use pr_reading::{
+    load_linked_review_issue, load_pr_reading_documents, open_review_url,
+    summarize_review_documents,
+};
 
 #[cfg(test)]
 mod tests;

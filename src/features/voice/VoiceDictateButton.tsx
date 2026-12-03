@@ -39,6 +39,7 @@ export interface VoiceDictateButtonProps {
   filePath?: string | null;
   anchor?: CodeAnchor | null;
   disabled?: boolean;
+  onBusyChange?: (busy: boolean) => void;
   label?: string;
   onApplyText: (text: string) => void;
   onRefineDraft?: (request: RefineVoiceDraftRequest) => Promise<RefineVoiceDraftResult>;
@@ -376,6 +377,7 @@ export function VoiceDictateButton({
   filePath = null,
   anchor = null,
   disabled = false,
+  onBusyChange,
   label,
   onApplyText,
   onRefineDraft,
@@ -385,6 +387,9 @@ export function VoiceDictateButton({
   className = "",
 }: VoiceDictateButtonProps) {
   const [phase, setPhase] = useState<VoiceDictatePhase>(initialPhase);
+  useEffect(() => {
+    onBusyChange?.(phase === "recording" || phase === "transcribing" || phase === "refining");
+  }, [phase, onBusyChange]);
   const [notice, setNotice] = useState<VoiceDictateNotice | null>(initialNotice);
 
   const activeCaptureRef = useRef<VoiceDictationCapture | null>(null);

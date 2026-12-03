@@ -40,6 +40,10 @@ export const commands = {
 	listAiProviders: (options?: InvokeOptions) => __TAURI_INVOKE<ProviderStatus_Serialize[]>("list_ai_providers", undefined, options),
 	/**  Phase 2 (Worker F): fetch open PRs and Issues from `gh` CLI for the given repository. */
 	listPrIssues: (repoPath: string, options?: InvokeOptions) => __TAURI_INVOKE<GhContextItem_Serialize[]>("list_pr_issues", { repoPath }, options),
+	loadPrReadingDocuments: (repoPath: string, prNumber: number, options?: InvokeOptions) => __TAURI_INVOKE<PrReadingDocuments>("load_pr_reading_documents", { repoPath, prNumber }, options),
+	loadLinkedReviewIssue: (repoPath: string, url: string, options?: InvokeOptions) => __TAURI_INVOKE<ReviewDocument>("load_linked_review_issue", { repoPath, url }, options),
+	summarizeReviewDocuments: (request: SummarizeReviewRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<PrReadingSummary_Serialize>("summarize_review_documents", { request }, options),
+	openReviewUrl: (url: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("open_review_url", { url }, options),
 	/**  Phase 3: resolve a PR number to a concrete `DiffTarget` via local refs or `gh` CLI. */
 	resolvePrDiffTarget: (repoPath: string, prNumber: number, options?: InvokeOptions) => __TAURI_INVOKE<DiffTarget>("resolve_pr_diff_target", { repoPath, prNumber }, options),
 	/**  Phase 2 (Worker F): gather Issue/PR context and generate a structured reviewer briefing. */
@@ -685,6 +689,12 @@ export type InstalledBotCandidate = {
 
 export type KeyStorageBackend = "mac_os_keychain" | "linux_secret_service" | "protected_local_file";
 
+export type LinkedReviewIssue = {
+	number: number,
+	title: string,
+	url: string,
+};
+
 export type ManifestSetupReadyPayload = {
 	start_url: string,
 	account_target: string,
@@ -864,6 +874,29 @@ export type PrOverviewRequest_Serialize = {
 	provider: AiProviderKind,
 	model_id: string,
 	effort: EffortLevel,
+};
+
+export type PrReadingDocuments = {
+	pr: ReviewDocument,
+	issues: LinkedReviewIssue[],
+};
+
+export type PrReadingSummary = PrReadingSummary_Serialize | PrReadingSummary_Deserialize;
+
+export type PrReadingSummary_Deserialize = {
+	situation: ReviewClaim_Deserialize,
+	goal: ReviewClaim_Deserialize,
+	solution: ReviewClaim_Deserialize,
+	implementation: ReviewClaim_Deserialize,
+	shortened: boolean,
+};
+
+export type PrReadingSummary_Serialize = {
+	situation: ReviewClaim_Serialize,
+	goal: ReviewClaim_Serialize,
+	solution: ReviewClaim_Serialize,
+	implementation: ReviewClaim_Serialize,
+	shortened: boolean,
 };
 
 export type PrReviewVerdict = "approve" | "request_changes" | "comment";
@@ -1058,6 +1091,31 @@ export type ReviewBriefing_Serialize = {
 	session_id: string | null,
 };
 
+export type ReviewClaim = ReviewClaim_Serialize | ReviewClaim_Deserialize;
+
+export type ReviewClaim_Deserialize = {
+	text: string,
+	source?: ReviewSource | null,
+	/**  Original one-based Markdown line; zero refers to the title. */
+	line?: number | null,
+};
+
+export type ReviewClaim_Serialize = {
+	text: string,
+	source: ReviewSource | null,
+	/**  Original one-based Markdown line; zero refers to the title. */
+	line: number | null,
+};
+
+export type ReviewDocument = {
+	number: number,
+	title: string,
+	body: string,
+	url: string,
+};
+
+export type ReviewSource = "pr" | "issue";
+
 export type SendFixRequest = SendFixRequest_Serialize | SendFixRequest_Deserialize;
 
 export type SendFixRequest_Deserialize = {
@@ -1141,6 +1199,24 @@ export type SubmitPrReviewRequest = {
 	pr_number: number,
 	verdict: PrReviewVerdict,
 	body: string,
+};
+
+export type SummarizeReviewRequest = SummarizeReviewRequest_Serialize | SummarizeReviewRequest_Deserialize;
+
+export type SummarizeReviewRequest_Deserialize = {
+	provider: AiProviderKind,
+	model_id: string,
+	effort: EffortLevel,
+	pr: ReviewDocument,
+	issue?: ReviewDocument | null,
+};
+
+export type SummarizeReviewRequest_Serialize = {
+	provider: AiProviderKind,
+	model_id: string,
+	effort: EffortLevel,
+	pr: ReviewDocument,
+	issue: ReviewDocument | null,
 };
 
 export type TestAgentBotTokenRequest = {
