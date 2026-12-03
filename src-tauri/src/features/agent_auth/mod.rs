@@ -1,3 +1,5 @@
+mod accounts;
+pub use accounts::{get_account_bot_status, list_bot_accounts};
 mod cli;
 mod github_api;
 mod integrations;
@@ -118,7 +120,14 @@ fn start_github_app_manifest_setup_sync(
     app: &tauri::AppHandle,
     request: StartManifestSetupRequest,
 ) -> Result<AgentBotStatus, AppError> {
-    let paths = DefaultAgentAuthPaths;
+    let base = DefaultAgentAuthPaths;
+    let paths = accounts::AccountPaths::new(&base, request.organization_login.as_deref())?;
+    if AgentBotConfig::load(&paths)?.app_id.is_some() {
+        return Err(AppError::GitError(
+            "この導入先には既に App が登録されています。状態を更新して導入を続けてください。"
+                .into(),
+        ));
+    }
     let store = SystemSecretStore::new(&paths);
     let cache = global_token_cache();
     let api = ReqwestGitHubAppApi::new();
@@ -157,10 +166,12 @@ pub async fn cancel_github_app_manifest_setup() -> Result<(), AppError> {
 #[specta::specta]
 #[tracing::instrument(skip_all, fields(has_slug = request.app_slug.as_deref().is_some_and(|s| !s.trim().is_empty())))]
 pub async fn register_github_app_manual(
+    organization: Option<String>,
     request: RegisterManualAppRequest,
 ) -> Result<AgentBotStatus, AppError> {
     crate::run_blocking(move || {
-        let paths = DefaultAgentAuthPaths;
+        let base = DefaultAgentAuthPaths;
+        let paths = accounts::AccountPaths::new(&base, organization.as_deref())?;
         let store = SystemSecretStore::new(&paths);
         let cache = global_token_cache();
         let api = ReqwestGitHubAppApi::new();
@@ -173,9 +184,12 @@ pub async fn register_github_app_manual(
 #[tauri::command]
 #[specta::specta]
 #[tracing::instrument(skip_all)]
-pub async fn disconnect_agent_bot() -> Result<AgentBotStatus, AppError> {
-    crate::run_blocking(|| {
-        let paths = DefaultAgentAuthPaths;
+pub async fn disconnect_agent_bot(
+    organization: Option<String>,
+) -> Result<AgentBotStatus, AppError> {
+    crate::run_blocking(move || {
+        let base = DefaultAgentAuthPaths;
+        let paths = accounts::AccountPaths::new(&base, organization.as_deref())?;
         let store = SystemSecretStore::new(&paths);
         let cache = global_token_cache();
         let api = ReqwestGitHubAppApi::new();
@@ -391,6 +405,23 @@ pub(crate) fn register_github_app_manual_with_deps(
     let app_info = api
         .get_app(&jwt)
         .map_err(|err| err.into_app_error("GitHub App の認証に失敗しました"))?;
+    if app_info.organization_owned && paths.organization().is_none() {
+        return Err(AppError::GitError(
+            "組織所有の App です。導入先の Organization を選んでください。".into(),
+        ));
+    }
+    if let Some(org) = paths.organization() {
+        if !app_info.organization_owned
+            || !app_info
+                .owner_login
+                .as_deref()
+                .is_some_and(|owner| owner.eq_ignore_ascii_case(org))
+        {
+            return Err(AppError::GitError(format!(
+                "この GitHub App の所有者が {org} と一致しません。"
+            )));
+        }
+    }
     if !app_info.id.is_empty() && app_info.id != app_id {
         return Err(AppError::GitError(format!(
             "指定された App ID ({app_id}) と GitHub から返された App ID ({}) が一致しません。",
@@ -400,12 +431,16 @@ pub(crate) fn register_github_app_manual_with_deps(
     let installations = api.list_installations(&jwt).unwrap_or_default();
 
     let mut config = AgentBotConfig::load(paths)?;
-    if let Some(old_id) = config.app_id.as_deref() {
-        if old_id != app_id {
-            let _ = secret_store.delete_private_key(old_id);
-        }
+    if config
+        .app_id
+        .as_deref()
+        .is_some_and(|old_id| old_id != app_id)
+    {
+        return Err(AppError::GitError(
+            "この導入先は別の App と連携済みです。先に対象を確認して連携解除してください。".into(),
+        ));
     }
-    cache.clear_all(paths)?;
+    cache.clear_app(paths, &app_id)?;
 
     let storage = secret_store.store_private_key(&app_id, &request.private_key_pem)?;
     let resolved_slug = if !app_info.slug.trim().is_empty() {
@@ -420,6 +455,7 @@ pub(crate) fn register_github_app_manual_with_deps(
             .to_string()
     };
 
+    config.registered_owner = app_info.owner_login;
     config.app_id = Some(app_id);
     config.app_slug = Some(resolved_slug.clone());
     config.bot_actor_login = Some(format!("{resolved_slug}[bot]"));
@@ -449,10 +485,11 @@ pub(crate) fn disconnect_agent_bot_with_deps(
 ) -> Result<AgentBotStatus, AppError> {
     let mut config = AgentBotConfig::load(paths)?;
     if let Some(app_id) = config.app_id.as_deref() {
+        cache.clear_app(paths, app_id)?;
         secret_store.delete_private_key(app_id)?;
     }
-    cache.clear_all(paths)?;
 
+    config.registered_owner = None;
     config.app_id = None;
     config.app_slug = None;
     config.bot_actor_login = None;

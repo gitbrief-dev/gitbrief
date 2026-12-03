@@ -1,4 +1,4 @@
-mod gh;
+pub(crate) mod gh;
 mod prompt;
 
 #[cfg(test)]

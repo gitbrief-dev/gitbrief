@@ -139,3 +139,16 @@ pub struct CreateBotPullRequestResult {
     pub url: String,
     pub summary: String,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct BotOrganization {
+    pub login: String,
+    pub role: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct BotAccounts {
+    pub personal_login: String,
+    pub organizations: Vec<BotOrganization>,
+    pub repository_owner: Option<String>,
+}

@@ -38,6 +38,10 @@ pub(crate) trait AgentAuthPaths: Send + Sync {
         self.agent_auth_dir().join("config.json")
     }
 
+    fn organization(&self) -> Option<&str> {
+        None
+    }
+
     fn token_cache_path(&self) -> PathBuf {
         self.agent_auth_dir().join("token-cache.json")
     }
@@ -94,6 +98,7 @@ impl AgentAuthPaths for TestAgentAuthPaths {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct AgentBotConfig {
+    pub registered_owner: Option<String>,
     pub app_id: Option<String>,
     pub app_slug: Option<String>,
     pub bot_actor_login: Option<String>,
@@ -115,6 +120,7 @@ fn default_hook_policy() -> HookExecutionPolicy {
 impl Default for AgentBotConfig {
     fn default() -> Self {
         Self {
+            registered_owner: None,
             app_id: None,
             app_slug: None,
             bot_actor_login: None,
@@ -801,19 +807,24 @@ impl TokenCache {
         save_disk_token_cache(paths, &guard)
     }
 
-    pub(crate) fn clear_all(&self, paths: &dyn AgentAuthPaths) -> Result<(), AppError> {
-        let mut guard = self.entries.lock().map_err(|_| {
-            AppError::IoError("トークンキャッシュの同期ロックが破損しました。".to_string())
-        })?;
-        guard.clear();
-        let cache_path = paths.token_cache_path();
-        if cache_path.exists() {
-            fs::remove_file(&cache_path).map_err(|err| {
-                AppError::IoError(format!(
-                    "トークンキャッシュファイルの削除に失敗しました ({}): {err}",
-                    cache_path.display()
-                ))
-            })?;
+    pub(crate) fn clear_app(
+        &self,
+        paths: &dyn AgentAuthPaths,
+        app_id: &str,
+    ) -> Result<(), AppError> {
+        let mut guard = self
+            .entries
+            .lock()
+            .map_err(|_| AppError::IoError("トークンキャッシュの同期に失敗しました".into()))?;
+        if let Some(disk) = load_disk_token_cache(paths) {
+            guard.extend(disk);
+        }
+        guard.retain(|_, token| token.app_id != app_id);
+        if guard.is_empty() && paths.token_cache_path().exists() {
+            fs::remove_file(paths.token_cache_path())
+                .map_err(|e| AppError::IoError(e.to_string()))?;
+        } else if !guard.is_empty() {
+            save_disk_token_cache(paths, &guard)?;
         }
         Ok(())
     }

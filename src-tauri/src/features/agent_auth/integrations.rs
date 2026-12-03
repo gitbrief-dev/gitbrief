@@ -387,6 +387,7 @@ fn find_managed_in_pre_tool_array(
     None
 }
 
+#[cfg(test)]
 pub(crate) fn evaluate_hook_stdin(
     stdin_json: &str,
     explicit_client: Option<AgentCliClient>,
@@ -404,13 +405,14 @@ pub(crate) fn evaluate_hook_stdin(
         return json!({});
     };
 
-    evaluate_hook_command(client, &command, exe_path, config, bot_key_available)
+    evaluate_hook_command(client, &command, exe_path, None, config, bot_key_available)
 }
 
 pub(crate) fn evaluate_hook_command(
     client: AgentCliClient,
     command: &str,
     exe_path: &str,
+    cwd: Option<&std::path::Path>,
     config: &AgentBotConfig,
     bot_key_available: bool,
 ) -> Value {
@@ -429,8 +431,11 @@ pub(crate) fn evaluate_hook_command(
                 return json!({});
             }
             let b64 = URL_SAFE_NO_PAD.encode(command.as_bytes());
+            let working_dir = cwd
+                .map(|p| format!(" --cwd {}", shell_quote_arg(&p.to_string_lossy())))
+                .unwrap_or_default();
             let rewritten = format!(
-                "{} agent-auth run --cmd-b64 {b64}",
+                "{} agent-auth run{working_dir} --cmd-b64 {b64}",
                 shell_quote_arg(exe_path)
             );
             format_allow_rewrite_response(client, &rewritten)
@@ -474,7 +479,7 @@ fn format_deny_response(client: AgentCliClient, reason: &str) -> Value {
     }
 }
 
-fn detect_client_from_payload(payload: &Value) -> AgentCliClient {
+pub(super) fn detect_client_from_payload(payload: &Value) -> AgentCliClient {
     if payload.get("toolCall").is_some() {
         AgentCliClient::Agy
     } else {
@@ -482,7 +487,10 @@ fn detect_client_from_payload(payload: &Value) -> AgentCliClient {
     }
 }
 
-fn extract_command_from_payload(payload: &Value, client: AgentCliClient) -> Option<String> {
+pub(super) fn extract_command_from_payload(
+    payload: &Value,
+    client: AgentCliClient,
+) -> Option<String> {
     let raw = match client {
         AgentCliClient::Agy => payload
             .get("toolCall")
