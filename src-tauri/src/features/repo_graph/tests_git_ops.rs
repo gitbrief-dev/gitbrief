@@ -749,3 +749,459 @@ fn worktree_list_safety_guards_remove_and_cleanup_work_end_to_end() {
     );
     assert!(!dirty_wt_path.exists());
 }
+
+#[test]
+fn repo_cleanup_scan_and_delete_enforces_protection_guards_and_handles_merged_gone_stale() {
+    use crate::contracts::{
+        BranchCleanupCategory, BranchProtectionReason, DefaultBranchSource,
+        DeleteLocalBranchesRequest, ProtectionRuleSource,
+    };
+
+    let ws = TempDirGuard::new("repo-cleanup-full");
+    let bare_path = ws.path.join("origin.git");
+    init_bare_remote(&bare_path);
+
+    let repo_path = ws.path.join("workspace");
+    let repo_str = repo_path.to_string_lossy().into_owned();
+    init_unborn_repo(&repo_path);
+
+    fs::write(repo_path.join("README.md"), "# Cleanup Test\n").unwrap();
+    stage_all_sync(repo_str.clone()).unwrap();
+    create_commit_sync(repo_str.clone(), "chore: init".into(), false).unwrap();
+
+    assert!(git_command()
+        .args(["remote", "add", "origin", &bare_path.to_string_lossy()])
+        .current_dir(&repo_path)
+        .status()
+        .unwrap()
+        .success());
+    assert!(git_command()
+        .args(["push", "-u", "origin", "main"])
+        .current_dir(&repo_path)
+        .status()
+        .unwrap()
+        .success());
+    assert!(git_command()
+        .args(["remote", "set-head", "origin", "main"])
+        .current_dir(&repo_path)
+        .status()
+        .unwrap()
+        .success());
+
+    // Protected branches by fallback defaults: develop, release/v1.0
+    create_branch_sync(repo_str.clone(), "develop".into(), None, false).unwrap();
+    create_branch_sync(repo_str.clone(), "release/v1.0".into(), None, false).unwrap();
+
+    // Merged branch (clean, safe to delete with -d)
+    create_branch_sync(repo_str.clone(), "feat/merged-clean".into(), None, false).unwrap();
+
+    // Active worktree branch (merged into main, but checked out in linked worktree -> protected)
+    let active_wt = ws.path.join("wt-active");
+    assert!(git_command()
+        .args([
+            "worktree",
+            "add",
+            "-b",
+            "feat/active-wt-branch",
+            &active_wt.to_string_lossy(),
+            "main",
+        ])
+        .current_dir(&repo_path)
+        .status()
+        .unwrap()
+        .success());
+
+    // Linked worktree on a protected branch pattern (`release/v2.0`) to verify worktree.rs guard
+    let protected_wt = ws.path.join("wt-release");
+    assert!(git_command()
+        .args([
+            "worktree",
+            "add",
+            "-b",
+            "release/v2.0",
+            &protected_wt.to_string_lossy(),
+            "main",
+        ])
+        .current_dir(&repo_path)
+        .status()
+        .unwrap()
+        .success());
+
+    // Gone branch (simulates squash-merge on remote: pushed, remote branch deleted, fetched with --prune)
+    create_branch_sync(repo_str.clone(), "feat/squashed-gone".into(), None, true).unwrap();
+    fs::write(repo_path.join("squash.txt"), "squash payload\n").unwrap();
+    stage_all_sync(repo_str.clone()).unwrap();
+    create_commit_sync(repo_str.clone(), "feat: squash commit".into(), false).unwrap();
+    assert!(git_command()
+        .args(["push", "-u", "origin", "feat/squashed-gone"])
+        .current_dir(&repo_path)
+        .status()
+        .unwrap()
+        .success());
+
+    // Also push a branch that will become a stale remote ref (deleted on bare remote without local prune)
+    create_branch_sync(
+        repo_str.clone(),
+        "feat/remote-stale-only".into(),
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(git_command()
+        .args(["push", "origin", "feat/remote-stale-only"])
+        .current_dir(&repo_path)
+        .status()
+        .unwrap()
+        .success());
+    delete_branch_sync(repo_str.clone(), "feat/remote-stale-only".into(), true).unwrap();
+
+    // Switch back to main
+    checkout_ref_sync(repo_str.clone(), "main".into()).unwrap();
+
+    // Delete feat/squashed-gone on bare remote and prune so local sees `[gone]`
+    assert!(git_command()
+        .args(["branch", "-D", "feat/squashed-gone"])
+        .current_dir(&bare_path)
+        .status()
+        .unwrap()
+        .success());
+    assert!(git_command()
+        .args(["fetch", "--prune", "origin"])
+        .current_dir(&repo_path)
+        .status()
+        .unwrap()
+        .success());
+
+    // Now delete feat/remote-stale-only on bare remote WITHOUT fetching so dry-run detects it
+    assert!(git_command()
+        .args(["branch", "-D", "feat/remote-stale-only"])
+        .current_dir(&bare_path)
+        .status()
+        .unwrap()
+        .success());
+
+    // Stale branch (committed > 30 days ago, unmerged)
+    create_branch_sync(repo_str.clone(), "feat/stale-old".into(), None, true).unwrap();
+    fs::write(repo_path.join("old.txt"), "old work\n").unwrap();
+    stage_all_sync(repo_str.clone()).unwrap();
+    assert!(git_command()
+        .args(["commit", "-m", "wip: old commit"])
+        .env("GIT_AUTHOR_DATE", "2024-01-15T12:00:00Z")
+        .env("GIT_COMMITTER_DATE", "2024-01-15T12:00:00Z")
+        .current_dir(&repo_path)
+        .status()
+        .unwrap()
+        .success());
+    checkout_ref_sync(repo_str.clone(), "main".into()).unwrap();
+
+    // 1. Scan repository cleanup candidates
+    let scan = scan_repo_cleanup_sync(repo_str.clone(), Some(30)).expect("scan cleanup");
+    assert_eq!(scan.protection.default_branch.as_deref(), Some("main"));
+    assert_eq!(
+        scan.protection.default_branch_source,
+        DefaultBranchSource::OriginHead
+    );
+    assert_eq!(
+        scan.protection.protection_source,
+        ProtectionRuleSource::FallbackDefaults
+    );
+    assert!(scan.protection.fallback_notice.is_some());
+
+    let find_branch = |name: &str| {
+        scan.branches
+            .iter()
+            .find(|b| b.name == name)
+            .unwrap_or_else(|| panic!("missing branch {name}"))
+    };
+
+    let b_main = find_branch("main");
+    assert!(!b_main.can_delete);
+    assert!(!b_main.default_selected);
+    assert_eq!(b_main.category, BranchCleanupCategory::Protected);
+    assert!(b_main
+        .protection_reasons
+        .contains(&BranchProtectionReason::CurrentHead));
+    assert!(b_main
+        .protection_reasons
+        .contains(&BranchProtectionReason::DefaultBranch));
+    assert!(b_main
+        .protection_reasons
+        .contains(&BranchProtectionReason::ProtectedRule));
+
+    let b_dev = find_branch("develop");
+    assert!(!b_dev.can_delete);
+    assert!(b_dev
+        .protection_reasons
+        .contains(&BranchProtectionReason::ProtectedRule));
+
+    let b_rel = find_branch("release/v1.0");
+    assert!(!b_rel.can_delete);
+    assert!(b_rel
+        .protection_reasons
+        .contains(&BranchProtectionReason::ProtectedRule));
+
+    let b_wt = find_branch("feat/active-wt-branch");
+    assert!(!b_wt.can_delete);
+    assert!(b_wt.in_worktree);
+    assert!(b_wt
+        .protection_reasons
+        .contains(&BranchProtectionReason::ActiveWorktree));
+
+    let b_merged = find_branch("feat/merged-clean");
+    assert!(b_merged.can_delete);
+    assert!(b_merged.default_selected);
+    assert_eq!(b_merged.category, BranchCleanupCategory::Merged);
+
+    let b_gone = find_branch("feat/squashed-gone");
+    assert!(b_gone.can_delete);
+    assert!(b_gone.is_gone);
+    assert!(!b_gone.is_merged);
+    assert!(b_gone.default_selected);
+    assert_eq!(b_gone.category, BranchCleanupCategory::Gone);
+
+    let b_stale = find_branch("feat/stale-old");
+    assert!(b_stale.can_delete);
+    assert!(b_stale.is_stale);
+    assert!(!b_stale.default_selected);
+    assert_eq!(b_stale.category, BranchCleanupCategory::Stale);
+
+    assert_eq!(scan.stale_remote_refs.len(), 1);
+    assert_eq!(
+        scan.stale_remote_refs[0].ref_name,
+        "origin/feat/remote-stale-only"
+    );
+
+    // 2. Attempt batch delete including ALL protected branches + injection flags EVEN WITH force=true
+    let del_res = delete_local_branches_sync(DeleteLocalBranchesRequest {
+        repo_path: repo_str.clone(),
+        branch_names: vec![
+            "main".into(),
+            "develop".into(),
+            "release/v1.0".into(),
+            "feat/active-wt-branch".into(),
+            "-D".into(),
+            "HEAD".into(),
+            "feat/merged-clean".into(),
+            "feat/squashed-gone".into(),
+        ],
+        force_gone: true,
+        force_unmerged: true,
+    })
+    .expect("delete local branches");
+
+    assert_eq!(
+        del_res.deleted,
+        vec![
+            "feat/merged-clean".to_string(),
+            "feat/squashed-gone".to_string()
+        ]
+    );
+    let skipped_targets: Vec<&str> = del_res.skipped.iter().map(|s| s.target.as_str()).collect();
+    for protected_name in [
+        "main",
+        "develop",
+        "release/v1.0",
+        "feat/active-wt-branch",
+        "-D",
+        "HEAD",
+    ] {
+        assert!(
+            skipped_targets.contains(&protected_name),
+            "expected {protected_name} to be rejected in skipped: {:?}",
+            del_res.skipped
+        );
+    }
+
+    // Verify protected branches still exist in git
+    let repo_after = Repository::open(&repo_path).expect("reopen repo");
+    for must_exist in ["main", "develop", "release/v1.0", "feat/active-wt-branch"] {
+        assert!(
+            repo_after
+                .find_branch(must_exist, git2::BranchType::Local)
+                .is_ok(),
+            "protected branch {must_exist} must never be deleted"
+        );
+    }
+    assert!(repo_after
+        .find_branch("feat/merged-clean", git2::BranchType::Local)
+        .is_err());
+    assert!(repo_after
+        .find_branch("feat/squashed-gone", git2::BranchType::Local)
+        .is_err());
+
+    // 3. Stale unmerged branch refuses deletion when force_unmerged=false, succeeds when true
+    let stale_skip = delete_local_branches_sync(DeleteLocalBranchesRequest {
+        repo_path: repo_str.clone(),
+        branch_names: vec!["feat/stale-old".into()],
+        force_gone: true,
+        force_unmerged: false,
+    })
+    .expect("stale without force");
+    assert!(stale_skip.deleted.is_empty());
+    assert_eq!(stale_skip.skipped.len(), 1);
+
+    let stale_del = delete_local_branches_sync(DeleteLocalBranchesRequest {
+        repo_path: repo_str.clone(),
+        branch_names: vec!["feat/stale-old".into()],
+        force_gone: false,
+        force_unmerged: true,
+    })
+    .expect("stale with force");
+    assert_eq!(stale_del.deleted, vec!["feat/stale-old".to_string()]);
+
+    // 4. Prune remote tracking refs removes stale origin/feat/remote-stale-only
+    let prune_res =
+        prune_remote_refs_sync(repo_str.clone(), Some("origin".into())).expect("prune remote refs");
+    assert_eq!(prune_res.pruned_count, 1);
+    assert_eq!(
+        prune_res.pruned_refs,
+        vec!["origin/feat/remote-stale-only".to_string()]
+    );
+
+    // 5. Removing worktree on a protected branch (`release/v2.0`) with delete_branch=true must STILL keep `release/v2.0`
+    let wt_remove = remove_worktree_sync(
+        repo_str.clone(),
+        protected_wt.to_string_lossy().into_owned(),
+        true,
+        true,
+    )
+    .expect("remove protected-branch worktree");
+    assert_eq!(wt_remove.removed_paths.len(), 1);
+    assert!(wt_remove.deleted_branches.is_empty());
+    assert_eq!(wt_remove.skipped, vec!["branch:release/v2.0".to_string()]);
+    let repo_final = Repository::open(&repo_path).expect("reopen final");
+    assert!(repo_final
+        .find_branch("release/v2.0", git2::BranchType::Local)
+        .is_ok());
+}
+
+#[test]
+fn drop_stashes_drops_in_descending_order_and_checks_oid() {
+    use crate::contracts::{DropStashesRequest, StashDropTarget};
+
+    let ws = TempDirGuard::new("drop-stashes-order");
+    let repo_path = ws.path.join("repo");
+    let repo_str = repo_path.to_string_lossy().into_owned();
+    init_unborn_repo(&repo_path);
+
+    fs::write(repo_path.join("file.txt"), "base\n").unwrap();
+    stage_all_sync(repo_str.clone()).unwrap();
+    create_commit_sync(repo_str.clone(), "chore: init".into(), false).unwrap();
+
+    for label in ["stash-A", "stash-B", "stash-C"] {
+        fs::write(repo_path.join("file.txt"), format!("{label}\n")).unwrap();
+        stash_save_sync(repo_str.clone(), Some(label.into()), false).expect("save stash");
+    }
+
+    let scan_before = scan_repo_cleanup_sync(repo_str.clone(), Some(30)).expect("scan stashes");
+    assert_eq!(scan_before.stashes.len(), 3);
+    // Index 0 = stash-C (newest), 1 = stash-B, 2 = stash-A (oldest)
+    assert!(scan_before.stashes[0].message.contains("stash-C"));
+    assert!(scan_before.stashes[1].message.contains("stash-B"));
+    assert!(scan_before.stashes[2].message.contains("stash-A"));
+
+    // OID mismatch guard skips dropping
+    let mismatch_res = drop_stashes_sync(DropStashesRequest {
+        repo_path: repo_str.clone(),
+        targets: vec![StashDropTarget {
+            index: 0,
+            expected_oid: Some("0000000000000000000000000000000000000000".into()),
+        }],
+    })
+    .expect("mismatch drop");
+    assert!(mismatch_res.dropped_indices.is_empty());
+    assert_eq!(mismatch_res.skipped.len(), 1);
+
+    // Pass indices [0, 2] in ASCENDING order + duplicate 2 + invalid 99;
+    // backend must drop index 2 first, then index 0, preserving stash-B.
+    let drop_res = drop_stashes_sync(DropStashesRequest {
+        repo_path: repo_str.clone(),
+        targets: vec![
+            StashDropTarget {
+                index: 0,
+                expected_oid: Some(scan_before.stashes[0].oid.clone()),
+            },
+            StashDropTarget {
+                index: 2,
+                expected_oid: Some(scan_before.stashes[2].oid.clone()),
+            },
+            StashDropTarget {
+                index: 2,
+                expected_oid: Some(scan_before.stashes[2].oid.clone()),
+            },
+            StashDropTarget {
+                index: 99,
+                expected_oid: None,
+            },
+        ],
+    })
+    .expect("drop stashes");
+
+    assert_eq!(drop_res.dropped_indices, vec![0, 2]);
+    assert_eq!(drop_res.skipped.len(), 1);
+    assert_eq!(drop_res.skipped[0].target, "stash@{99}");
+
+    let scan_after = scan_repo_cleanup_sync(repo_str, Some(30)).expect("scan after drop");
+    assert_eq!(scan_after.stashes.len(), 1);
+    assert!(
+        scan_after.stashes[0].message.contains("stash-B"),
+        "expected only stash-B to survive, got: {}",
+        scan_after.stashes[0].message
+    );
+}
+
+#[test]
+fn repo_cleanup_scan_handles_400_branches_quickly() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let ws = TempDirGuard::new("cleanup-400-branches");
+    let repo_path = ws.path.join("large-branches");
+    let repo_str = repo_path.to_string_lossy().into_owned();
+    init_unborn_repo(&repo_path);
+
+    fs::write(repo_path.join("README.md"), "# 400 Branches\n").unwrap();
+    stage_all_sync(repo_str.clone()).unwrap();
+    create_commit_sync(repo_str.clone(), "chore: init".into(), false).unwrap();
+
+    let head_oid = Repository::open(&repo_path)
+        .unwrap()
+        .head()
+        .unwrap()
+        .peel_to_commit()
+        .unwrap()
+        .id()
+        .to_string();
+
+    let mut update_ref = git_command()
+        .args(["update-ref", "--stdin"])
+        .current_dir(&repo_path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("spawn update-ref");
+    {
+        let stdin = update_ref.stdin.as_mut().expect("stdin");
+        for i in 0..400 {
+            writeln!(stdin, "create refs/heads/feat/bulk-{i:04} {head_oid}").unwrap();
+        }
+    }
+    assert!(update_ref.wait().unwrap().success());
+
+    let started = std::time::Instant::now();
+    let scan = scan_repo_cleanup_sync(repo_str, Some(30)).expect("scan 400 branches");
+    let elapsed = started.elapsed();
+
+    assert_eq!(scan.branches.len(), 401);
+    assert_eq!(
+        scan.branches
+            .iter()
+            .filter(|b| b.default_selected && b.can_delete)
+            .count(),
+        400
+    );
+    assert!(
+        elapsed.as_secs() < 5,
+        "400-branch scan should stay fast, took {:?}",
+        elapsed
+    );
+}

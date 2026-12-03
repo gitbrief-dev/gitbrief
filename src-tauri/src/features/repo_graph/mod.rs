@@ -1,4 +1,5 @@
 mod branch_sync;
+mod cleanup;
 mod clone;
 mod dag;
 mod git_cmd;
@@ -19,8 +20,9 @@ use git2::{Repository, StatusOptions, StatusShow};
 
 use crate::contracts::{
     AppError, CleanupWorktreesRequest, CleanupWorktreesResult, CloneRequest, CommitDetail,
-    CommitNode, GitSyncResult, GraphSnapshot, RangeDetail, RepoSummary, WorkingTreeStatus,
-    WorktreeStatusEntry,
+    CommitNode, DeleteLocalBranchesRequest, DeleteLocalBranchesResult, DropStashesRequest,
+    DropStashesResult, GitSyncResult, GraphSnapshot, PruneRemoteRefsResult, RangeDetail,
+    RepoCleanupScanResult, RepoSummary, WorkingTreeStatus, WorktreeStatusEntry,
 };
 use crate::features::repo_graph::dag::{
     assign_lanes, build_commit_node, has_commit_graph, walk_dag_commits,
@@ -921,5 +923,134 @@ pub(crate) fn cleanup_worktrees_sync(
 ) -> Result<CleanupWorktreesResult, AppError> {
     let res = worktree::cleanup_worktrees_impl(request);
     tracing::Span::current().record("success", res.is_ok());
+    res
+}
+
+#[tauri::command]
+#[specta::specta]
+#[tracing::instrument(
+    skip_all,
+    fields(
+        action = "scan_repo_cleanup",
+        stale_days = stale_days.unwrap_or(cleanup::DEFAULT_STALE_DAYS),
+        branches_count = tracing::field::Empty,
+        stale_remote_refs_count = tracing::field::Empty,
+        worktrees_count = tracing::field::Empty,
+        stashes_count = tracing::field::Empty,
+        success = tracing::field::Empty
+    )
+)]
+pub async fn scan_repo_cleanup(
+    repo_path: String,
+    stale_days: Option<u32>,
+) -> Result<RepoCleanupScanResult, AppError> {
+    crate::run_blocking(move || scan_repo_cleanup_sync(repo_path, stale_days)).await
+}
+
+pub(crate) fn scan_repo_cleanup_sync(
+    repo_path: String,
+    stale_days: Option<u32>,
+) -> Result<RepoCleanupScanResult, AppError> {
+    let res = cleanup::scan_repo_cleanup_impl(&repo_path, stale_days);
+    let span = tracing::Span::current();
+    if let Ok(ref scan) = res {
+        span.record("branches_count", scan.branches.len());
+        span.record("stale_remote_refs_count", scan.stale_remote_refs.len());
+        span.record("worktrees_count", scan.worktrees.len());
+        span.record("stashes_count", scan.stashes.len());
+    }
+    span.record("success", res.is_ok());
+    res
+}
+
+#[tauri::command]
+#[specta::specta]
+#[tracing::instrument(
+    skip_all,
+    fields(
+        action = "delete_local_branches",
+        targets_count = request.branch_names.len(),
+        force_gone = request.force_gone,
+        force_unmerged = request.force_unmerged,
+        deleted_count = tracing::field::Empty,
+        skipped_count = tracing::field::Empty,
+        success = tracing::field::Empty
+    )
+)]
+pub async fn delete_local_branches(
+    request: DeleteLocalBranchesRequest,
+) -> Result<DeleteLocalBranchesResult, AppError> {
+    crate::run_blocking(move || delete_local_branches_sync(request)).await
+}
+
+pub(crate) fn delete_local_branches_sync(
+    request: DeleteLocalBranchesRequest,
+) -> Result<DeleteLocalBranchesResult, AppError> {
+    let res = cleanup::delete_local_branches_impl(request);
+    let span = tracing::Span::current();
+    if let Ok(ref out) = res {
+        span.record("deleted_count", out.deleted.len());
+        span.record("skipped_count", out.skipped.len());
+    }
+    span.record("success", res.is_ok());
+    res
+}
+
+#[tauri::command]
+#[specta::specta]
+#[tracing::instrument(
+    skip_all,
+    fields(
+        action = "prune_remote_refs",
+        pruned_count = tracing::field::Empty,
+        success = tracing::field::Empty
+    )
+)]
+pub async fn prune_remote_refs(
+    repo_path: String,
+    remote_name: Option<String>,
+) -> Result<PruneRemoteRefsResult, AppError> {
+    crate::run_blocking(move || prune_remote_refs_sync(repo_path, remote_name)).await
+}
+
+pub(crate) fn prune_remote_refs_sync(
+    repo_path: String,
+    remote_name: Option<String>,
+) -> Result<PruneRemoteRefsResult, AppError> {
+    let res = cleanup::prune_remote_refs_impl(&repo_path, remote_name.as_deref());
+    let span = tracing::Span::current();
+    if let Ok(ref out) = res {
+        span.record("pruned_count", out.pruned_count);
+    }
+    span.record("success", res.is_ok());
+    res
+}
+
+#[tauri::command]
+#[specta::specta]
+#[tracing::instrument(
+    skip_all,
+    fields(
+        action = "drop_stashes",
+        targets_count = request.targets.len(),
+        dropped_count = tracing::field::Empty,
+        skipped_count = tracing::field::Empty,
+        success = tracing::field::Empty
+    )
+)]
+pub async fn drop_stashes(request: DropStashesRequest) -> Result<DropStashesResult, AppError> {
+    crate::run_blocking(move || drop_stashes_sync(request)).await
+}
+
+pub(crate) fn drop_stashes_sync(
+    request: DropStashesRequest,
+) -> Result<DropStashesResult, AppError> {
+    let res = cleanup::drop_stashes_impl(request);
+    let span = tracing::Span::current();
+    if let Ok(ref out) = res {
+        span.record("dropped_count", out.dropped_indices.len());
+        span.record("skipped_count", out.skipped.len());
+    }
+    span.record("success", res.is_ok());
     res
 }

@@ -34,6 +34,10 @@ export const commands = {
 	listWorktrees: (repoPath: string, options?: InvokeOptions) => __TAURI_INVOKE<WorktreeStatusEntry_Serialize[]>("list_worktrees", { repoPath }, options),
 	removeWorktree: (repoPath: string, worktreePath: string, force: boolean, deleteBranch: boolean, options?: InvokeOptions) => __TAURI_INVOKE<CleanupWorktreesResult>("remove_worktree", { repoPath, worktreePath, force, deleteBranch }, options),
 	cleanupWorktrees: (request: CleanupWorktreesRequest, options?: InvokeOptions) => __TAURI_INVOKE<CleanupWorktreesResult>("cleanup_worktrees", { request }, options),
+	scanRepoCleanup: (repoPath: string, staleDays: number | null, options?: InvokeOptions) => __TAURI_INVOKE<RepoCleanupScanResult_Serialize>("scan_repo_cleanup", { repoPath, staleDays }, options),
+	deleteLocalBranches: (request: DeleteLocalBranchesRequest, options?: InvokeOptions) => __TAURI_INVOKE<DeleteLocalBranchesResult>("delete_local_branches", { request }, options),
+	pruneRemoteRefs: (repoPath: string, remoteName: string | null, options?: InvokeOptions) => __TAURI_INVOKE<PruneRemoteRefsResult>("prune_remote_refs", { repoPath, remoteName }, options),
+	dropStashes: (request: DropStashesRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<DropStashesResult>("drop_stashes", { request }, options),
 	/**  Phase 1 (Worker B): compute full-module, zero-hidden-line Split/Unified diffs with minimap markers. */
 	getModuleDiff: (request: DiffRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<ModuleDiffStream_Serialize>("get_module_diff", { request }, options),
 	/**  Phase 2 (Worker E): detect installed CLIs (`agy`, `claude`, `codex`), subscription auth readiness, and available models. */
@@ -182,6 +186,12 @@ export type BotOrganization = {
 	role: string,
 };
 
+/**  Cleanup classification for a local branch. */
+export type BranchCleanupCategory = "protected" | "merged" | "gone" | "stale" | "active";
+
+/**  Reason a local branch is protected from cleanup deletion. */
+export type BranchProtectionReason = "current_head" | "default_branch" | "protected_rule" | "active_worktree";
+
 export type BriefingGenerationMode = "on_demand" | "eager_all";
 
 export type BriefingGranularity = "by_file" | "by_commit" | "by_pull_request";
@@ -272,6 +282,98 @@ export type ChangedModuleSummary_Serialize = {
 	files: ChangedFileSummary_Serialize[],
 	additions: number,
 	deletions: number,
+};
+
+/**  Single local branch candidate returned by repository cleanup scan. */
+export type CleanupBranchEntry = CleanupBranchEntry_Serialize | CleanupBranchEntry_Deserialize;
+
+/**  Single local branch candidate returned by repository cleanup scan. */
+export type CleanupBranchEntry_Deserialize = {
+	name: string,
+	target_oid: string,
+	short_oid: string,
+	/**  ISO-8601 UTC timestamp of the latest commit on this branch. */
+	last_commit_at: string,
+	last_commit_subject: string,
+	days_since_commit: number,
+	upstream?: string | null,
+	is_head: boolean,
+	is_default: boolean,
+	is_merged: boolean,
+	is_gone: boolean,
+	is_stale: boolean,
+	in_worktree: boolean,
+	worktree_path?: string | null,
+	category: BranchCleanupCategory,
+	protection_reasons: BranchProtectionReason[],
+	/**  Human-readable localized summary of protection reasons, if protected. */
+	protection_summary?: string | null,
+	can_delete: boolean,
+	/**  Suggested initial selection (`merged` or `gone`, never protected or stale). */
+	default_selected: boolean,
+};
+
+/**  Single local branch candidate returned by repository cleanup scan. */
+export type CleanupBranchEntry_Serialize = {
+	name: string,
+	target_oid: string,
+	short_oid: string,
+	/**  ISO-8601 UTC timestamp of the latest commit on this branch. */
+	last_commit_at: string,
+	last_commit_subject: string,
+	days_since_commit: number,
+	upstream: string | null,
+	is_head: boolean,
+	is_default: boolean,
+	is_merged: boolean,
+	is_gone: boolean,
+	is_stale: boolean,
+	in_worktree: boolean,
+	worktree_path: string | null,
+	category: BranchCleanupCategory,
+	protection_reasons: BranchProtectionReason[],
+	/**  Human-readable localized summary of protection reasons, if protected. */
+	protection_summary: string | null,
+	can_delete: boolean,
+	/**  Suggested initial selection (`merged` or `gone`, never protected or stale). */
+	default_selected: boolean,
+};
+
+/**  Protection metadata resolved for the repository cleanup session. */
+export type CleanupProtectionPolicy = CleanupProtectionPolicy_Serialize | CleanupProtectionPolicy_Deserialize;
+
+/**  Protection metadata resolved for the repository cleanup session. */
+export type CleanupProtectionPolicy_Deserialize = {
+	default_branch?: string | null,
+	default_branch_source: DefaultBranchSource,
+	protection_source: ProtectionRuleSource,
+	protected_patterns: string[],
+	fallback_notice?: string | null,
+};
+
+/**  Protection metadata resolved for the repository cleanup session. */
+export type CleanupProtectionPolicy_Serialize = {
+	default_branch: string | null,
+	default_branch_source: DefaultBranchSource,
+	protection_source: ProtectionRuleSource,
+	protected_patterns: string[],
+	fallback_notice: string | null,
+};
+
+/**  Per-target skip or failure detail returned by batch cleanup operations. */
+export type CleanupSkippedItem = {
+	target: string,
+	reason: string,
+};
+
+/**  Stash entry returned for cleanup inspection and selective drop. */
+export type CleanupStashEntry = {
+	index: number,
+	oid: string,
+	short_oid: string,
+	/**  ISO-8601 UTC timestamp. */
+	created_at: string,
+	message: string,
 };
 
 export type CleanupWorktreesRequest = {
@@ -494,6 +596,26 @@ export type CreateBotPullRequestResult = {
 	summary: string,
 };
 
+/**  Source used to resolve the repository's default branch. */
+export type DefaultBranchSource = "origin_head" | "git_hub_api" | "fallback_name" | "current_head";
+
+/**  Request to delete selected local branches with mandatory backend protection guards. */
+export type DeleteLocalBranchesRequest = {
+	repo_path: string,
+	branch_names: string[],
+	/**  Allow `git branch -D` for branches whose upstream is verified `gone` (e.g. squash-merged). */
+	force_gone: boolean,
+	/**  Allow `git branch -D` for non-merged, non-gone branches (explicit user opt-in). */
+	force_unmerged: boolean,
+};
+
+/**  Result of batch local branch deletion. */
+export type DeleteLocalBranchesResult = {
+	deleted: string[],
+	skipped: CleanupSkippedItem[],
+	summary: string,
+};
+
 export type DiffRequest = DiffRequest_Serialize | DiffRequest_Deserialize;
 
 export type DiffRequest_Deserialize = {
@@ -515,6 +637,28 @@ export type DiffRequest_Serialize = {
 export type DiffRowKind = "context" | "modify" | "insert" | "delete";
 
 export type DiffTarget = { kind: "commit"; oid: string } | { kind: "range"; base_oid: string; head_oid: string } | { kind: "working_tree" };
+
+/**  Request to drop selected stashes safely in strictly descending index order. */
+export type DropStashesRequest = DropStashesRequest_Serialize | DropStashesRequest_Deserialize;
+
+/**  Request to drop selected stashes safely in strictly descending index order. */
+export type DropStashesRequest_Deserialize = {
+	repo_path: string,
+	targets: StashDropTarget_Deserialize[],
+};
+
+/**  Request to drop selected stashes safely in strictly descending index order. */
+export type DropStashesRequest_Serialize = {
+	repo_path: string,
+	targets: StashDropTarget_Serialize[],
+};
+
+/**  Result of batch stash drop. */
+export type DropStashesResult = {
+	dropped_indices: number[],
+	skipped: CleanupSkippedItem[],
+	summary: string,
+};
 
 export type EffortLevel = "low" | "medium" | "high" | "xhigh" | "max";
 
@@ -908,6 +1052,9 @@ export type PrReadingSummary_Serialize = {
 
 export type PrReviewVerdict = "approve" | "request_changes" | "comment";
 
+/**  Source used to resolve protected branch rules. */
+export type ProtectionRuleSource = "git_hub_api" | "fallback_defaults";
+
 export type ProviderAuthStatus = "ready" | "login_required" | "cli_not_found";
 
 export type ProviderStatus = ProviderStatus_Serialize | ProviderStatus_Deserialize;
@@ -926,6 +1073,14 @@ export type ProviderStatus_Serialize = {
 	cli_version: string | null,
 	models: ModelOption[],
 	default_model_id: string | null,
+};
+
+/**  Result of pruning stale remote-tracking references. */
+export type PruneRemoteRefsResult = {
+	remote_name: string,
+	pruned_refs: string[],
+	pruned_count: number,
+	summary: string,
 };
 
 export type RangeDetail = RangeDetail_Serialize | RangeDetail_Deserialize;
@@ -1054,6 +1209,35 @@ export type RegisterManualAppRequest_Serialize = {
 	app_id: string,
 	app_slug: string | null,
 	private_key_pem: string,
+};
+
+/**  Unified scan result for the Repository Cleanup modal. */
+export type RepoCleanupScanResult = RepoCleanupScanResult_Serialize | RepoCleanupScanResult_Deserialize;
+
+/**  Unified scan result for the Repository Cleanup modal. */
+export type RepoCleanupScanResult_Deserialize = {
+	repo_path: string,
+	stale_days_threshold: number,
+	remote_name?: string | null,
+	protection: CleanupProtectionPolicy_Deserialize,
+	branches: CleanupBranchEntry_Deserialize[],
+	stale_remote_refs: StaleRemoteRefEntry[],
+	remote_scan_error?: string | null,
+	worktrees: WorktreeStatusEntry_Deserialize[],
+	stashes: CleanupStashEntry[],
+};
+
+/**  Unified scan result for the Repository Cleanup modal. */
+export type RepoCleanupScanResult_Serialize = {
+	repo_path: string,
+	stale_days_threshold: number,
+	remote_name: string | null,
+	protection: CleanupProtectionPolicy_Serialize,
+	branches: CleanupBranchEntry_Serialize[],
+	stale_remote_refs: StaleRemoteRefEntry[],
+	remote_scan_error: string | null,
+	worktrees: WorktreeStatusEntry_Serialize[],
+	stashes: CleanupStashEntry[],
 };
 
 export type RepoSummary = RepoSummary_Serialize | RepoSummary_Deserialize;
@@ -1189,6 +1373,13 @@ export type SplitDiffRow_Serialize = {
 	right_tokens: TokenSpan[],
 };
 
+/**  Stale remote-tracking reference candidate missing on the remote server. */
+export type StaleRemoteRefEntry = {
+	remote_name: string,
+	ref_name: string,
+	short_name: string,
+};
+
 export type StartManifestSetupRequest = StartManifestSetupRequest_Serialize | StartManifestSetupRequest_Deserialize;
 
 export type StartManifestSetupRequest_Deserialize = {
@@ -1199,6 +1390,21 @@ export type StartManifestSetupRequest_Deserialize = {
 export type StartManifestSetupRequest_Serialize = {
 	app_name: string | null,
 	organization_login: string | null,
+};
+
+/**  Target stash entry to drop, optionally pinned by expected commit OID to prevent index drift races. */
+export type StashDropTarget = StashDropTarget_Serialize | StashDropTarget_Deserialize;
+
+/**  Target stash entry to drop, optionally pinned by expected commit OID to prevent index drift races. */
+export type StashDropTarget_Deserialize = {
+	index: number,
+	expected_oid?: string | null,
+};
+
+/**  Target stash entry to drop, optionally pinned by expected commit OID to prevent index drift races. */
+export type StashDropTarget_Serialize = {
+	index: number,
+	expected_oid: string | null,
 };
 
 export type SubmitPrReviewRequest = {

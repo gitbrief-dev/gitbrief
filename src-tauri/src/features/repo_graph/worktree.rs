@@ -401,13 +401,7 @@ fn try_delete_worktree_branch(
     branch_name: &str,
     force: bool,
 ) -> Result<(), AppError> {
-    if let Ok(head) = repo.head() {
-        if head.is_branch() && head.shorthand() == Ok(branch_name) {
-            return Err(AppError::GitError(format!(
-                "現在チェックアウト中のブランチ '{branch_name}' は削除できません"
-            )));
-        }
-    }
+    crate::features::repo_graph::cleanup::ensure_branch_deletable(repo, repo_root, branch_name)?;
 
     let flag = if force { "-D" } else { "-d" };
     run_git(
