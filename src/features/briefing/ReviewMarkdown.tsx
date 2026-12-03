@@ -1,9 +1,11 @@
-import { memo } from "react";
+import { memo, useState } from "react";
 import Markdown, { defaultUrlTransform } from "react-markdown";
 import rehypeRaw from "rehype-raw";
 import rehypeSanitize from "rehype-sanitize";
 import remarkGfm from "remark-gfm";
 import { followReviewLink } from "./reviewLinks";
+
+type ResolvedImageMap = Readonly<Record<string, string | undefined>>;
 
 type MarkdownNode = {
   type: string;
@@ -43,20 +45,85 @@ export function reviewWebUrl(value: string, documentUrl: string, forImage = fals
   }
 }
 
+export function resolveReviewImageSrc(
+  rawSrc: string,
+  documentUrl: string,
+  resolvedImages?: ResolvedImageMap,
+): string {
+  const trimmed = rawSrc.trim();
+  if (!trimmed) return "";
+  const directMapped = resolvedImages?.[trimmed];
+  if (directMapped) {
+    const safeMapped = reviewWebUrl(directMapped, documentUrl, true);
+    if (safeMapped) return safeMapped;
+  }
+  const normalized = reviewWebUrl(trimmed, documentUrl, true);
+  if (normalized) {
+    const normalizedMapped = resolvedImages?.[normalized];
+    if (normalizedMapped) {
+      const safeMapped = reviewWebUrl(normalizedMapped, documentUrl, true);
+      if (safeMapped) return safeMapped;
+    }
+  }
+  return normalized;
+}
+
+function ReviewImage({
+  src,
+  fallbackHref,
+  alt,
+  onLinkError,
+  ...props
+}: Omit<React.ImgHTMLAttributes<HTMLImageElement>, "onError" | "src"> & {
+  src: string;
+  fallbackHref: string;
+  onLinkError: (message: string) => void;
+}) {
+  const [failed, setFailed] = useState(false);
+  if (failed) {
+    return (
+      <a
+        href={fallbackHref}
+        target="_blank"
+        rel="noopener noreferrer"
+        onClick={(e) => followReviewLink(e, onLinkError)}
+      >
+        {alt ? `${alt}（GitHub で画像を確認 ↗）` : "画像を読み込めませんでした（GitHub で確認 ↗）"}
+      </a>
+    );
+  }
+  return (
+    <img
+      {...props}
+      src={src}
+      alt={alt || "添付画像"}
+      loading="lazy"
+      referrerPolicy="no-referrer"
+      onError={() => setFailed(true)}
+    />
+  );
+}
+
 export const ReviewMarkdown = memo(function ReviewMarkdown({
   body,
   url,
+  resolvedImages,
   onError,
 }: {
   body: string;
   url: string;
+  resolvedImages?: ResolvedImageMap;
   onError: (message: string) => void;
 }) {
   return (
     <Markdown
       remarkPlugins={[remarkGfm]}
       rehypePlugins={[rehypeRaw, rehypeSanitize, markSourceLines]}
-      urlTransform={(value, key) => reviewWebUrl(value, url, key === "src")}
+      urlTransform={(value, key) =>
+        key === "src"
+          ? resolveReviewImageSrc(value, url, resolvedImages)
+          : reviewWebUrl(value, url, false)
+      }
       components={{
         a: ({ node: _, href, children, ...props }) =>
           href ? (
@@ -72,16 +139,21 @@ export const ReviewMarkdown = memo(function ReviewMarkdown({
           ) : (
             <span>{children}</span>
           ),
-        img: ({ node: _, src, alt, ...props }) =>
-          typeof src === "string" && src ? (
-            <img
+        img: ({ node: _, src, alt, onError: _imgOnError, ...props }) => {
+          if (typeof src !== "string" || !src) return null;
+          const resolved = resolveReviewImageSrc(src, url, resolvedImages);
+          if (!resolved) return null;
+          const fallbackHref = reviewWebUrl(src, url, false) || url;
+          return (
+            <ReviewImage
               {...props}
-              src={src}
-              alt={alt || "添付画像"}
-              loading="lazy"
-              referrerPolicy="no-referrer"
+              src={resolved}
+              fallbackHref={fallbackHref}
+              alt={alt}
+              onLinkError={onError}
             />
-          ) : null,
+          );
+        },
       }}
     >
       {body}

@@ -44,8 +44,8 @@ export const commands = {
 	listAiProviders: (options?: InvokeOptions) => __TAURI_INVOKE<ProviderStatus_Serialize[]>("list_ai_providers", undefined, options),
 	/**  Phase 2 (Worker F): fetch open PRs and Issues from `gh` CLI for the given repository. */
 	listPrIssues: (repoPath: string, options?: InvokeOptions) => __TAURI_INVOKE<GhContextItem_Serialize[]>("list_pr_issues", { repoPath }, options),
-	loadPrReadingDocuments: (repoPath: string, prNumber: number, options?: InvokeOptions) => __TAURI_INVOKE<PrReadingDocuments>("load_pr_reading_documents", { repoPath, prNumber }, options),
-	loadLinkedReviewIssue: (repoPath: string, url: string, options?: InvokeOptions) => __TAURI_INVOKE<ReviewDocument>("load_linked_review_issue", { repoPath, url }, options),
+	loadPrReadingDocuments: (repoPath: string, prNumber: number, options?: InvokeOptions) => __TAURI_INVOKE<PrReadingDocuments_Serialize>("load_pr_reading_documents", { repoPath, prNumber }, options),
+	loadLinkedReviewIssue: (repoPath: string, url: string, options?: InvokeOptions) => __TAURI_INVOKE<ReviewDocument_Serialize>("load_linked_review_issue", { repoPath, url }, options),
 	summarizeReviewDocuments: (request: SummarizeReviewRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<PrReadingSummary_Serialize>("summarize_review_documents", { request }, options),
 	openReviewUrl: (url: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("open_review_url", { url }, options),
 	/**  Phase 3: resolve a PR number to a concrete `DiffTarget` via local refs or `gh` CLI. */
@@ -1027,8 +1027,15 @@ export type PrOverviewRequest_Serialize = {
 	effort: EffortLevel,
 };
 
-export type PrReadingDocuments = {
-	pr: ReviewDocument,
+export type PrReadingDocuments = PrReadingDocuments_Serialize | PrReadingDocuments_Deserialize;
+
+export type PrReadingDocuments_Deserialize = {
+	pr: ReviewDocument_Deserialize,
+	issues: LinkedReviewIssue[],
+};
+
+export type PrReadingDocuments_Serialize = {
+	pr: ReviewDocument_Serialize,
 	issues: LinkedReviewIssue[],
 };
 
@@ -1310,11 +1317,22 @@ export type ReviewClaim_Serialize = {
 	line: number | null,
 };
 
-export type ReviewDocument = {
+export type ReviewDocument = ReviewDocument_Serialize | ReviewDocument_Deserialize;
+
+export type ReviewDocument_Deserialize = {
 	number: number,
 	title: string,
 	body: string,
 	url: string,
+	resolved_images?: { [key in string]: string },
+};
+
+export type ReviewDocument_Serialize = {
+	number: number,
+	title: string,
+	body: string,
+	url: string,
+	resolved_images: { [key in string]: string },
 };
 
 export type ReviewSource = "pr" | "issue";
@@ -1432,16 +1450,16 @@ export type SummarizeReviewRequest_Deserialize = {
 	provider: AiProviderKind,
 	model_id: string,
 	effort: EffortLevel,
-	pr: ReviewDocument,
-	issue?: ReviewDocument | null,
+	pr: ReviewDocument_Deserialize,
+	issue?: ReviewDocument_Deserialize | null,
 };
 
 export type SummarizeReviewRequest_Serialize = {
 	provider: AiProviderKind,
 	model_id: string,
 	effort: EffortLevel,
-	pr: ReviewDocument,
-	issue: ReviewDocument | null,
+	pr: ReviewDocument_Serialize,
+	issue: ReviewDocument_Serialize | null,
 };
 
 export type TestAgentBotTokenRequest = {

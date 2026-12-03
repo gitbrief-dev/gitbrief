@@ -259,7 +259,12 @@ function DocumentPane({
       <section ref={scroll} className="gb-review-markdown" aria-label={`${sourceName(source)}本文`}>
         {doc ? (
           doc.body.trim() ? (
-            <ReviewMarkdown body={doc.body} url={doc.url} onError={onError} />
+            <ReviewMarkdown
+              body={doc.body}
+              url={doc.url}
+              resolvedImages={doc.resolved_images}
+              onError={onError}
+            />
           ) : (
             <p>本文に記載がありません。</p>
           )
