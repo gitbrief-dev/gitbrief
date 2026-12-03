@@ -93,10 +93,12 @@ pub async fn transcribe_audio(
     audio_path: String,
     initial_prompt: Option<String>,
 ) -> Result<TranscriptionResult, AppError> {
-    let result =
-        crate::run_blocking(move || transcribe_audio_sync(&app, audio_path, initial_prompt)).await;
-    crate::memory::maybe_trim_after_heavy_command();
-    result
+    crate::run_blocking(move || {
+        let res = transcribe_audio_sync(&app, audio_path, initial_prompt);
+        let _ = crate::memory::maybe_trim_after_heavy_command();
+        res
+    })
+    .await
 }
 
 pub(crate) fn transcribe_audio_sync(
@@ -136,11 +138,12 @@ pub async fn transcribe_audio_base64(
     wav_base64: String,
     initial_prompt: Option<String>,
 ) -> Result<TranscriptionResult, AppError> {
-    let result =
-        crate::run_blocking(move || transcribe_audio_base64_sync(&app, wav_base64, initial_prompt))
-            .await;
-    crate::memory::maybe_trim_after_heavy_command();
-    result
+    crate::run_blocking(move || {
+        let res = transcribe_audio_base64_sync(&app, wav_base64, initial_prompt);
+        let _ = crate::memory::maybe_trim_after_heavy_command();
+        res
+    })
+    .await
 }
 
 pub(crate) fn transcribe_audio_base64_sync(
@@ -214,12 +217,12 @@ pub async fn stop_and_transcribe_voice(
     recording_id: String,
     initial_prompt: Option<String>,
 ) -> Result<TranscriptionResult, AppError> {
-    let result = crate::run_blocking(move || {
-        stop_and_transcribe_voice_sync(&app, recording_id, initial_prompt)
+    crate::run_blocking(move || {
+        let res = stop_and_transcribe_voice_sync(&app, recording_id, initial_prompt);
+        let _ = crate::memory::maybe_trim_after_heavy_command();
+        res
     })
-    .await;
-    crate::memory::maybe_trim_after_heavy_command();
-    result
+    .await
 }
 
 pub(crate) fn stop_and_transcribe_voice_sync(

@@ -2,8 +2,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Once, OnceLock};
 use std::time::{Duration, Instant};
 
-use tauri::Manager;
-
 use crate::contracts::AppError;
 
 /// Maximum libgit2 global object cache size (4 MiB instead of the 256 MiB default).
@@ -25,10 +23,13 @@ const TOKIO_WORKER_THREADS: usize = 2;
 const TOKIO_MAX_BLOCKING_THREADS: usize = 8;
 const TOKIO_BLOCKING_KEEP_ALIVE: Duration = Duration::from_secs(10);
 
+/// Sentinel indicating that `maybe_trim_after_heavy_command` has not run yet.
+const NEVER_TRIMMED_MS: u64 = u64::MAX;
+
 static LIBGIT2_OPTS_ONCE: Once = Once::new();
 static COMPACT_TOKIO_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 static PROCESS_START: OnceLock<Instant> = OnceLock::new();
-static LAST_TRIM_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_TRIM_MS: AtomicU64 = AtomicU64::new(NEVER_TRIMMED_MS);
 
 #[cfg(target_os = "linux")]
 const LINUX_DEFAULT_ENV_VARS: &[(&str, &str)] = &[
@@ -161,18 +162,24 @@ pub fn trim_allocator_memory() -> bool {
 
 /// Throttled allocator trim intended for the end of heavy backend commands so bursty calls
 /// avoid repeated `malloc_trim` scans while still returning temporary heap spikes promptly.
-pub(crate) fn maybe_trim_after_heavy_command() {
+pub(crate) fn maybe_trim_after_heavy_command() -> bool {
     let now_ms = elapsed_since_start_ms();
     let prev = LAST_TRIM_MS.load(Ordering::Relaxed);
-    if now_ms.saturating_sub(prev) < AUTO_TRIM_COOLDOWN_MS {
-        return;
+    if !should_run_throttled_trim(prev, now_ms) {
+        return false;
     }
     if LAST_TRIM_MS
         .compare_exchange(prev, now_ms, Ordering::AcqRel, Ordering::Relaxed)
         .is_ok()
     {
         let _ = trim_allocator_memory();
+        return true;
     }
+    false
+}
+
+fn should_run_throttled_trim(prev_ms: u64, now_ms: u64) -> bool {
+    prev_ms == NEVER_TRIMMED_MS || now_ms.saturating_sub(prev_ms) >= AUTO_TRIM_COOLDOWN_MS
 }
 
 /// Configure WebKitGTK global memory pressure settings before the first WebView is created.
@@ -233,6 +240,7 @@ pub(crate) fn configure_webview(window: &tauri::WebviewWindow) {
 fn clear_webview_caches(app: &tauri::AppHandle) {
     #[cfg(target_os = "linux")]
     {
+        use tauri::Manager;
         use webkit2gtk::{WebContextExt, WebViewExt};
 
         for window in app.webview_windows().values() {
@@ -335,12 +343,16 @@ mod tests {
     #[test]
     fn allocator_trim_and_throttled_trim_succeed_without_panicking() {
         configure_allocator_defaults();
+        assert!(should_run_throttled_trim(NEVER_TRIMMED_MS, 0));
+        assert!(!should_run_throttled_trim(0, AUTO_TRIM_COOLDOWN_MS - 1));
+        assert!(should_run_throttled_trim(0, AUTO_TRIM_COOLDOWN_MS));
+
         let mut scratch = vec![0u8; 2 * 1024 * 1024];
         scratch[0] = 1;
         drop(scratch);
         let _ = trim_allocator_memory();
-        maybe_trim_after_heavy_command();
-        maybe_trim_after_heavy_command();
+        let _ = maybe_trim_after_heavy_command();
+        assert!(!maybe_trim_after_heavy_command());
     }
 
     #[test]

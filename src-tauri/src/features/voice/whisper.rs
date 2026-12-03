@@ -43,18 +43,24 @@ fn schedule_whisper_idle_eviction(expected_gen: u64) {
         if WHISPER_USAGE_GEN.load(Ordering::Acquire) != expected_gen {
             return;
         }
-        if let Some(cache) = WHISPER_CONTEXT_CACHE.get() {
-            if let Ok(mut guard) = cache.try_lock() {
-                if guard
-                    .as_ref()
-                    .is_some_and(|cached| cached.generation == expected_gen)
-                {
-                    *guard = None;
-                    drop(guard);
-                    let _ = crate::memory::trim_allocator_memory();
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            if WHISPER_USAGE_GEN.load(Ordering::Acquire) != expected_gen {
+                return;
+            }
+            if let Some(cache) = WHISPER_CONTEXT_CACHE.get() {
+                if let Ok(mut guard) = cache.try_lock() {
+                    if guard
+                        .as_ref()
+                        .is_some_and(|cached| cached.generation == expected_gen)
+                    {
+                        *guard = None;
+                        drop(guard);
+                        let _ = crate::memory::trim_allocator_memory();
+                    }
                 }
             }
-        }
+        })
+        .await;
     });
 }
 
