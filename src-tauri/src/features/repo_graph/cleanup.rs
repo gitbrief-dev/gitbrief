@@ -72,7 +72,8 @@ struct GhProtectionFetch {
     default_branch: Option<String>,
     protected_patterns: Vec<String>,
     ruleset_rules: Vec<RulesetRule>,
-    api_succeeded: bool,
+    branches_api_succeeded: bool,
+    rulesets_api_succeeded: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -173,6 +174,18 @@ impl BranchProtectionGuard {
         }
         reasons
     }
+    /// Validates and enforces protection guards for a single branch using this preloaded guard.
+    pub(crate) fn ensure_deletable(&self, branch_name: &str) -> Result<String, AppError> {
+        let validated = validate_local_branch_name(branch_name)?;
+        let reasons = self.protection_reasons(&validated);
+        if !reasons.is_empty() {
+            let summary = format_protection_summary(&reasons);
+            return Err(AppError::GitError(format!(
+                "保護対象ブランチ '{validated}' は削除できません（{summary}）"
+            )));
+        }
+        Ok(validated)
+    }
 }
 
 impl ResolvedProtectionRules {
@@ -199,24 +212,6 @@ impl ResolvedProtectionRules {
             !excluded
         })
     }
-}
-
-/// Shared protection check used by both `cleanup.rs` and `worktree.rs` before deleting any branch.
-pub(crate) fn ensure_branch_deletable(
-    repo: &Repository,
-    repo_root: &Path,
-    branch_name: &str,
-) -> Result<(), AppError> {
-    let validated = validate_local_branch_name(branch_name)?;
-    let guard = BranchProtectionGuard::load(repo, repo_root)?;
-    let reasons = guard.protection_reasons(&validated);
-    if !reasons.is_empty() {
-        let summary = format_protection_summary(&reasons);
-        return Err(AppError::GitError(format!(
-            "保護対象ブランチ '{validated}' は削除できません（{summary}）"
-        )));
-    }
-    Ok(())
 }
 
 #[tracing::instrument(
@@ -269,7 +264,8 @@ pub(crate) fn scan_repo_cleanup_impl(
                 default_branch: None,
                 protected_patterns: Vec::new(),
                 ruleset_rules: Vec::new(),
-                api_succeeded: false,
+                branches_api_succeeded: false,
+                rulesets_api_succeeded: false,
             });
             let remote_prune_outcome = remote_handle.join().unwrap_or_else(|_| {
                 Err("リモート追跡参照の確認中に内部エラーが発生しました".into())
@@ -455,9 +451,14 @@ pub(crate) fn delete_local_branches_impl(
             continue;
         }
 
+        // `is_merged` is verified against the repository's default branch (local + remote).
+        // `git branch -d` checks reachability against current HEAD, which fails with
+        // "not fully merged" whenever the user is checked out on an older feature branch.
+        // Because mandatory protection guards have already passed and default-branch merge
+        // status is verified, use `-D` for verified merged branches.
         let is_merged = merged_branches.contains(&validated);
         let use_force = if is_merged {
-            false
+            true
         } else if branch_meta.is_gone {
             request.force_gone || request.force_unmerged
         } else {
@@ -747,7 +748,11 @@ fn resolve_protection_rules(
         (None, DefaultBranchSource::FallbackName)
     };
 
-    if gh_fetch.api_succeeded {
+    let full_github_api_ok = gh_fetch.branches_api_succeeded && gh_fetch.rulesets_api_succeeded;
+    let partial_github_data =
+        !gh_fetch.protected_patterns.is_empty() || !gh_fetch.ruleset_rules.is_empty();
+
+    if full_github_api_ok {
         let exact_or_glob_patterns = dedup_preserve_order(gh_fetch.protected_patterns);
         let mut display_patterns = exact_or_glob_patterns.clone();
         let mut ruleset_rules = Vec::with_capacity(gh_fetch.ruleset_rules.len());
@@ -779,21 +784,49 @@ fn resolve_protection_rules(
             ruleset_rules,
         }
     } else {
-        let fallback_patterns: Vec<String> = FALLBACK_PROTECTED_PATTERNS
+        // Fail-safe: if either GitHub Branch Protection or Rulesets API could not be retrieved,
+        // always enforce the built-in fallback protection patterns (merged with any partial
+        // GitHub protection rules that were successfully fetched) and surface a clear notice.
+        let mut exact_or_glob_patterns: Vec<String> = FALLBACK_PROTECTED_PATTERNS
             .iter()
             .map(|s| (*s).to_string())
             .collect();
+        if partial_github_data {
+            exact_or_glob_patterns.extend(gh_fetch.protected_patterns);
+        }
+        let exact_or_glob_patterns = dedup_preserve_order(exact_or_glob_patterns);
+        let mut display_patterns = exact_or_glob_patterns.clone();
+        let mut ruleset_rules = Vec::new();
+        if partial_github_data {
+            for rule in gh_fetch.ruleset_rules {
+                let resolved_include =
+                    resolve_ruleset_tokens(&rule.include, default_branch.as_deref());
+                let resolved_exclude =
+                    resolve_ruleset_tokens(&rule.exclude, default_branch.as_deref());
+                for pat in &resolved_include {
+                    if !display_patterns.contains(pat) {
+                        display_patterns.push(pat.clone());
+                    }
+                }
+                if !resolved_include.is_empty() {
+                    ruleset_rules.push(RulesetRule {
+                        include: resolved_include,
+                        exclude: resolved_exclude,
+                    });
+                }
+            }
+        }
         let policy = CleanupProtectionPolicy {
             default_branch,
             default_branch_source,
             protection_source: ProtectionRuleSource::FallbackDefaults,
-            protected_patterns: fallback_patterns.clone(),
+            protected_patterns: display_patterns,
             fallback_notice: Some(FALLBACK_PROTECTION_NOTICE.to_string()),
         };
         ResolvedProtectionRules {
             policy,
-            exact_or_glob_patterns: fallback_patterns,
-            ruleset_rules: Vec::new(),
+            exact_or_glob_patterns,
+            ruleset_rules,
         }
     }
 }
@@ -849,7 +882,8 @@ fn fetch_github_protection_if_applicable(
             default_branch: None,
             protected_patterns: Vec::new(),
             ruleset_rules: Vec::new(),
-            api_succeeded: false,
+            branches_api_succeeded: false,
+            rulesets_api_succeeded: false,
         };
     }
 
@@ -883,20 +917,21 @@ fn fetch_github_protection_if_applicable(
         GH_PROTECTION_TIMEOUT,
     );
 
-    let mut api_succeeded = false;
+    let mut branches_api_succeeded = false;
+    let mut rulesets_api_succeeded = false;
     let mut protected_patterns = Vec::new();
     let mut ruleset_rules = Vec::new();
 
     if let Ok(stdout) = branches_res {
         if let Some(names) = parse_github_protected_branches_json(&stdout) {
-            api_succeeded = true;
+            branches_api_succeeded = true;
             protected_patterns.extend(names);
         }
     }
 
     if let Ok(stdout) = rulesets_res {
         if let Some((parsed_rules, detail_ids)) = parse_github_rulesets_json(&stdout) {
-            api_succeeded = true;
+            rulesets_api_succeeded = true;
             ruleset_rules.extend(parsed_rules);
 
             for id in detail_ids.into_iter().take(MAX_RULESET_DETAIL_FETCHES) {
@@ -907,6 +942,9 @@ fn fetch_github_protection_if_applicable(
                     if let Some(rule) = parse_github_ruleset_detail_json(&detail_json) {
                         ruleset_rules.push(rule);
                     }
+                } else {
+                    // Detail fetch failure means ruleset conditions are incomplete -> fail-safe.
+                    rulesets_api_succeeded = false;
                 }
             }
         }
@@ -916,7 +954,8 @@ fn fetch_github_protection_if_applicable(
         default_branch,
         protected_patterns,
         ruleset_rules,
-        api_succeeded,
+        branches_api_succeeded,
+        rulesets_api_succeeded,
     }
 }
 
@@ -1585,5 +1624,80 @@ URL: https://example.com/org/repo.git
         assert!(is_queryable_remote_url(Some(
             "git@github.com:example-org/example-repo.git"
         )));
+    }
+
+    #[test]
+    fn partial_github_api_failure_falls_back_safely_with_notice() {
+        let dir = std::env::temp_dir().join(format!(
+            "gitbrief-cleanup-policy-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = Repository::init(&dir).expect("init temp repo");
+
+        // Case 1: branches API succeeded with `[]`, rulesets API failed -> must NOT drop defaults
+        let resolved_empty_partial = resolve_protection_rules(
+            &repo,
+            Some("main"),
+            Some("main".into()),
+            GhProtectionFetch {
+                default_branch: None,
+                protected_patterns: vec![],
+                ruleset_rules: vec![],
+                branches_api_succeeded: true,
+                rulesets_api_succeeded: false,
+            },
+        );
+        assert_eq!(
+            resolved_empty_partial.policy.protection_source,
+            ProtectionRuleSource::FallbackDefaults
+        );
+        assert!(resolved_empty_partial.policy.fallback_notice.is_some());
+        assert!(resolved_empty_partial.matches_protected_rule("develop"));
+        assert!(resolved_empty_partial.matches_protected_rule("release/v1.0"));
+
+        // Case 2: branches API returned custom `"production"`, rulesets API failed -> keep custom + defaults
+        let resolved_custom_partial = resolve_protection_rules(
+            &repo,
+            Some("main"),
+            Some("main".into()),
+            GhProtectionFetch {
+                default_branch: None,
+                protected_patterns: vec!["production".into()],
+                ruleset_rules: vec![],
+                branches_api_succeeded: true,
+                rulesets_api_succeeded: false,
+            },
+        );
+        assert_eq!(
+            resolved_custom_partial.policy.protection_source,
+            ProtectionRuleSource::FallbackDefaults
+        );
+        assert!(resolved_custom_partial.policy.fallback_notice.is_some());
+        assert!(resolved_custom_partial.matches_protected_rule("production"));
+        assert!(resolved_custom_partial.matches_protected_rule("release/v2.0"));
+
+        // Case 3: both APIs succeeded -> GitHubApi authoritative without fallback notice
+        let resolved_full = resolve_protection_rules(
+            &repo,
+            Some("main"),
+            Some("main".into()),
+            GhProtectionFetch {
+                default_branch: None,
+                protected_patterns: vec!["main".into(), "production".into()],
+                ruleset_rules: vec![],
+                branches_api_succeeded: true,
+                rulesets_api_succeeded: true,
+            },
+        );
+        assert_eq!(
+            resolved_full.policy.protection_source,
+            ProtectionRuleSource::GitHubApi
+        );
+        assert!(resolved_full.policy.fallback_notice.is_none());
+        assert!(resolved_full.matches_protected_rule("production"));
+        assert!(!resolved_full.matches_protected_rule("develop"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

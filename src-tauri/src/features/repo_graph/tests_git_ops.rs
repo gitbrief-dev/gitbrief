@@ -1205,3 +1205,66 @@ fn repo_cleanup_scan_handles_400_branches_quickly() {
         elapsed
     );
 }
+
+#[test]
+fn delete_local_branches_deletes_default_merged_branch_while_checked_out_on_older_feature() {
+    use crate::contracts::DeleteLocalBranchesRequest;
+
+    let ws = TempDirGuard::new("cleanup-older-head-merged");
+    let repo_path = ws.path.join("repo");
+    let repo_str = repo_path.to_string_lossy().into_owned();
+    init_unborn_repo(&repo_path);
+
+    // Base commit on main
+    fs::write(repo_path.join("base.txt"), "base\n").unwrap();
+    stage_all_sync(repo_str.clone()).unwrap();
+    create_commit_sync(repo_str.clone(), "chore: base".into(), false).unwrap();
+
+    // Branch off an older feature branch (will remain behind main)
+    create_branch_sync(repo_str.clone(), "feat/older-work".into(), None, false).unwrap();
+
+    // Create a newer branch, commit, and merge it into main
+    create_branch_sync(repo_str.clone(), "feat/merged-after".into(), None, true).unwrap();
+    fs::write(repo_path.join("merged.txt"), "merged feature\n").unwrap();
+    stage_all_sync(repo_str.clone()).unwrap();
+    create_commit_sync(repo_str.clone(), "feat: merged work".into(), false).unwrap();
+
+    checkout_ref_sync(repo_str.clone(), "main".into()).unwrap();
+    assert!(git_command()
+        .args(["merge", "--no-ff", "-m", "merge feat", "feat/merged-after"])
+        .current_dir(&repo_path)
+        .status()
+        .unwrap()
+        .success());
+
+    // Now checkout the older feature branch (so HEAD does NOT contain feat/merged-after)
+    checkout_ref_sync(repo_str.clone(), "feat/older-work".into()).unwrap();
+
+    // Deleting feat/merged-after with force_gone=false, force_unmerged=false must succeed
+    // because it is merged into default branch `main`, while HEAD (`feat/older-work`) & `main` stay protected.
+    let res = delete_local_branches_sync(DeleteLocalBranchesRequest {
+        repo_path: repo_str.clone(),
+        branch_names: vec![
+            "feat/merged-after".into(),
+            "feat/older-work".into(),
+            "main".into(),
+        ],
+        force_gone: false,
+        force_unmerged: false,
+    })
+    .expect("delete merged while on older feature");
+
+    assert_eq!(res.deleted, vec!["feat/merged-after".to_string()]);
+    assert_eq!(res.skipped.len(), 2);
+
+    let repo_after = Repository::open(&repo_path).expect("reopen repo");
+    assert!(repo_after
+        .find_branch("feat/merged-after", git2::BranchType::Local)
+        .is_err());
+    assert!(repo_after
+        .find_branch("feat/older-work", git2::BranchType::Local)
+        .is_ok());
+    assert!(repo_after
+        .find_branch("main", git2::BranchType::Local)
+        .is_ok());
+}

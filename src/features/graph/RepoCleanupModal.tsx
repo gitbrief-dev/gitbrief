@@ -15,7 +15,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   CleanupBranchEntry,
   CleanupSkippedItem,
@@ -98,6 +98,8 @@ export function RepoCleanupModal({
 
   const [activeTab, setActiveTab] = useState<RepoCleanupTab>(resolvedInitialTab);
   const [staleDays, setStaleDays] = useState<number>(scanOverride?.stale_days_threshold ?? 30);
+  const staleDaysRef = useRef(staleDays);
+  staleDaysRef.current = staleDays;
   const [scanResult, setScanResult] = useState<RepoCleanupScanResult | null>(scanOverride);
   const [scanLoading, setScanLoading] = useState(false);
 
@@ -209,9 +211,9 @@ export function RepoCleanupModal({
       setScanResult(scanOverride);
       setSelectedBranches(new Set(getInitialBranchSelection(scanOverride.branches)));
     } else if (repoPath && isTauriRuntime()) {
-      void runFullScan(staleDays);
+      void runFullScan(staleDaysRef.current);
     }
-  }, [isOpen, resolvedInitialTab, repoPath, scanOverride, runFullScan, staleDays]);
+  }, [isOpen, resolvedInitialTab, repoPath, scanOverride, runFullScan]);
 
   // Keep worktree initial selection synchronized when list or filter changes.
   useEffect(() => {
@@ -392,8 +394,11 @@ export function RepoCleanupModal({
       setFeedback({ summary: res.summary, skipped: [] });
       await refreshWorktreeList();
       await runFullScan(staleDays);
-      await onWorktreeCleanupCompleted?.(res);
-      await onCleanupCompleted?.(res.summary);
+      if (onWorktreeCleanupCompleted) {
+        await onWorktreeCleanupCompleted(res);
+      } else {
+        await onCleanupCompleted?.(res.summary);
+      }
     } catch (err) {
       setErrorMessage(formatGraphError(err));
     } finally {
@@ -428,8 +433,11 @@ export function RepoCleanupModal({
       setFeedback({ summary: res.summary, skipped: [] });
       await refreshWorktreeList();
       await runFullScan(staleDays);
-      await onWorktreeCleanupCompleted?.(res);
-      await onCleanupCompleted?.(res.summary);
+      if (onWorktreeCleanupCompleted) {
+        await onWorktreeCleanupCompleted(res);
+      } else {
+        await onCleanupCompleted?.(res.summary);
+      }
     } catch (err) {
       setErrorMessage(formatGraphError(err));
     } finally {

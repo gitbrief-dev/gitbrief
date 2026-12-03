@@ -265,7 +265,7 @@ pub(crate) fn cleanup_worktrees_impl(
     let mut deleted_branches = Vec::new();
     let mut skipped = Vec::new();
     let mut seen_targets = HashSet::new();
-    let mut prunable_branches = Vec::new();
+    let mut branches_to_delete = Vec::new();
 
     for raw_target in &request.worktree_paths {
         let trimmed = raw_target.trim();
@@ -291,7 +291,7 @@ pub(crate) fn cleanup_worktrees_impl(
         if entry.is_prunable {
             if request.delete_branches {
                 if let Some(branch_name) = entry.branch.as_deref() {
-                    prunable_branches.push(branch_name.to_string());
+                    branches_to_delete.push(branch_name.to_string());
                 }
             }
             continue;
@@ -310,10 +310,7 @@ pub(crate) fn cleanup_worktrees_impl(
 
         if request.delete_branches {
             if let Some(branch_name) = entry.branch.as_deref() {
-                match try_delete_worktree_branch(&current_root, &repo, branch_name, request.force) {
-                    Ok(()) => deleted_branches.push(branch_name.to_string()),
-                    Err(_) => skipped.push(format!("branch:{branch_name}")),
-                }
+                branches_to_delete.push(branch_name.to_string());
             }
         }
     }
@@ -321,10 +318,34 @@ pub(crate) fn cleanup_worktrees_impl(
     let pruned_count =
         run_worktree_prune_and_count(&current_root, &request.repo_path, prunable_before)?;
 
-    for branch_name in prunable_branches {
-        match try_delete_worktree_branch(&current_root, &repo, &branch_name, request.force) {
-            Ok(()) => deleted_branches.push(branch_name),
-            Err(_) => skipped.push(format!("branch:{branch_name}")),
+    // Load protection guard ONCE after all worktree removals/prune to avoid N+1 `gh api` calls.
+    if !branches_to_delete.is_empty() {
+        match crate::features::repo_graph::cleanup::BranchProtectionGuard::load(
+            &repo,
+            &current_root,
+        ) {
+            Ok(guard) => {
+                let mut seen_branches = HashSet::new();
+                for branch_name in branches_to_delete {
+                    if !seen_branches.insert(branch_name.clone()) {
+                        continue;
+                    }
+                    match try_delete_worktree_branch_with_guard(
+                        &current_root,
+                        &guard,
+                        &branch_name,
+                        request.force,
+                    ) {
+                        Ok(()) => deleted_branches.push(branch_name),
+                        Err(_) => skipped.push(format!("branch:{branch_name}")),
+                    }
+                }
+            }
+            Err(_) => {
+                for branch_name in branches_to_delete {
+                    skipped.push(format!("branch:{branch_name}"));
+                }
+            }
         }
     }
     let summary = build_cleanup_summary(&removed_paths, pruned_count, &deleted_branches, &skipped);
@@ -401,12 +422,22 @@ fn try_delete_worktree_branch(
     branch_name: &str,
     force: bool,
 ) -> Result<(), AppError> {
-    crate::features::repo_graph::cleanup::ensure_branch_deletable(repo, repo_root, branch_name)?;
+    let guard = crate::features::repo_graph::cleanup::BranchProtectionGuard::load(repo, repo_root)?;
+    try_delete_worktree_branch_with_guard(repo_root, &guard, branch_name, force)
+}
+
+fn try_delete_worktree_branch_with_guard(
+    repo_root: &Path,
+    guard: &crate::features::repo_graph::cleanup::BranchProtectionGuard,
+    branch_name: &str,
+    force: bool,
+) -> Result<(), AppError> {
+    let validated = guard.ensure_deletable(branch_name)?;
 
     let flag = if force { "-D" } else { "-d" };
     run_git(
         Some(repo_root),
-        &["branch", flag, "--", branch_name],
+        &["branch", flag, "--", &validated],
         DEFAULT_GIT_LOCAL_TIMEOUT,
         "worktree-delete-branch",
     )?;

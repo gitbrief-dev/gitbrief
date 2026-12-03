@@ -944,7 +944,12 @@ pub async fn scan_repo_cleanup(
     repo_path: String,
     stale_days: Option<u32>,
 ) -> Result<RepoCleanupScanResult, AppError> {
-    crate::run_blocking(move || scan_repo_cleanup_sync(repo_path, stale_days)).await
+    crate::run_blocking(move || {
+        let res = scan_repo_cleanup_sync(repo_path, stale_days);
+        crate::memory::maybe_trim_after_heavy_command();
+        res
+    })
+    .await
 }
 
 pub(crate) fn scan_repo_cleanup_sync(
