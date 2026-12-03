@@ -1,7 +1,12 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { App, isTauriRuntime } from "./App";
+import {
+  cancelPendingIdleMemoryRelease,
+  scheduleIdleMemoryRelease,
+  triggerIdleMemoryReleaseNow,
+} from "./app/idleMemory";
 import {
   type AnchorThreadState,
   closeInlineThread,
@@ -10,14 +15,28 @@ import {
   toggleOrFocusInlineThread,
   updateInlineThreadDraft,
 } from "./app/inlineThreadPolicy";
-import type {
-  AiProviderKind,
-  CodeAnchor,
-  EffortLevel,
-  HunkWalkthroughGuide,
-  ModuleDiffStream,
-  SplitDiffRow,
+import {
+  type AiProviderKind,
+  type CodeAnchor,
+  commands,
+  type EffortLevel,
+  type HunkWalkthroughGuide,
+  type ModuleDiffStream,
+  type SplitDiffRow,
 } from "./generated/bindings";
+
+const originalWindow = globalThis.window;
+
+afterEach(() => {
+  cancelPendingIdleMemoryRelease();
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  if (originalWindow === undefined) {
+    Reflect.deleteProperty(globalThis, "window");
+  } else {
+    globalThis.window = originalWindow;
+  }
+});
 
 describe("GitBrief v0.2.0 contracts, runtime & inline window policy", () => {
   it("detects non-Tauri test runtime safely", () => {
@@ -124,5 +143,51 @@ describe("GitBrief v0.2.0 contracts, runtime & inline window policy", () => {
     expect(html).toContain('data-testid="topbar-agent-bot-btn"');
     expect(html).toContain('aria-label="設定を開く"');
     expect(html).not.toMatch(/whisper/i);
+  });
+
+  it("debounces, coalesces, cancels, and swallows errors for idle memory release", async () => {
+    const releaseSpy = vi.fn(async (_reason: string | null) => null);
+    const mutableCommands = commands as Record<string, unknown>;
+    const prevProp = mutableCommands.releaseIdleMemory;
+    mutableCommands.releaseIdleMemory = releaseSpy;
+
+    try {
+      // Outside Tauri runtime: no-op
+      await triggerIdleMemoryReleaseNow("non_tauri");
+      expect(releaseSpy).not.toHaveBeenCalled();
+
+      // Inside Tauri runtime: coalesces rapid triggers into one call with latest reason
+      (globalThis as { window?: unknown }).window = { __TAURI_INTERNALS__: {} };
+      vi.useFakeTimers();
+
+      scheduleIdleMemoryRelease("leave:diff->graph", 300);
+      vi.advanceTimersByTime(150);
+      scheduleIdleMemoryRelease("welcome_return", 300);
+      vi.advanceTimersByTime(299);
+      expect(releaseSpy).not.toHaveBeenCalled();
+
+      vi.advanceTimersByTime(1);
+      await Promise.resolve();
+      expect(releaseSpy).toHaveBeenCalledTimes(1);
+      expect(releaseSpy).toHaveBeenCalledWith("welcome_return");
+
+      // Cancellation prevents firing
+      scheduleIdleMemoryRelease("modal_close", 300);
+      cancelPendingIdleMemoryRelease();
+      vi.advanceTimersByTime(500);
+      await Promise.resolve();
+      expect(releaseSpy).toHaveBeenCalledTimes(1);
+
+      // Errors are swallowed so housekeeping never breaks user actions
+      releaseSpy.mockRejectedValueOnce(new Error("ipc unavailable"));
+      await expect(triggerIdleMemoryReleaseNow("window_hidden")).resolves.toBeUndefined();
+      expect(releaseSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      if (prevProp === undefined) {
+        Reflect.deleteProperty(mutableCommands, "releaseIdleMemory");
+      } else {
+        mutableCommands.releaseIdleMemory = prevProp;
+      }
+    }
   });
 });

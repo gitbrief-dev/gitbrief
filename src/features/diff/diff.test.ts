@@ -11,7 +11,12 @@ import {
   type WorkingTreeStatus_Serialize,
 } from "../../generated/bindings";
 import { DiffMinimap } from "./DiffMinimap";
-import { DiffScreen, FileStreamHeader, loadTargetDiffCatalog } from "./DiffScreen";
+import {
+  DiffScreen,
+  FileStreamHeader,
+  hasDynamicDiffRowMeasurement,
+  loadTargetDiffCatalog,
+} from "./DiffScreen";
 import {
   buildModuleTree,
   changedModulesToCatalog,
@@ -1388,5 +1393,36 @@ describe("diffModel: memory-bounded catalog, context dedup fallback & typed inde
     expect(new Set(ids).size).toBe(ids.length);
     const firstRowItem = flattened.items.find((item) => item.kind === "split-row");
     expect(firstRowItem?.id).toBe("s:0:0");
+  });
+
+  it("enables dynamic row measurement only when wrap or inline/hunk slots are active", () => {
+    expect(
+      hasDynamicDiffRowMeasurement({
+        wrapLines: false,
+        hasInlineSlot: false,
+        hasHunkAfterAnchorSlot: false,
+      }),
+    ).toBe(false);
+    expect(
+      hasDynamicDiffRowMeasurement({
+        wrapLines: true,
+        hasInlineSlot: false,
+        hasHunkAfterAnchorSlot: false,
+      }),
+    ).toBe(true);
+    expect(
+      hasDynamicDiffRowMeasurement({
+        wrapLines: false,
+        hasInlineSlot: true,
+        hasHunkAfterAnchorSlot: false,
+      }),
+    ).toBe(true);
+    expect(
+      hasDynamicDiffRowMeasurement({
+        wrapLines: false,
+        hasInlineSlot: false,
+        hasHunkAfterAnchorSlot: true,
+      }),
+    ).toBe(true);
   });
 });

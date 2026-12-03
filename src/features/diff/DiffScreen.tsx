@@ -160,6 +160,18 @@ export async function loadTargetDiffCatalog(
  * Full-screen zero-hidden-line Module Diff screen with collapsible MODULES sidebar,
  * virtualized Split/Unified rendering, interactive minimap, and change-block navigation.
  */
+/**
+ * Returns whether Diff virtual rows require DOM ResizeObserver measurement.
+ * When false, rows use fixed `estimateSize` heights and skip per-row observers.
+ */
+export function hasDynamicDiffRowMeasurement(params: {
+  wrapLines: boolean;
+  hasInlineSlot: boolean;
+  hasHunkAfterAnchorSlot: boolean;
+}): boolean {
+  return params.wrapLines || params.hasInlineSlot || params.hasHunkAfterAnchorSlot;
+}
+
 export function DiffScreen({
   repo,
   layoutMode,
@@ -947,11 +959,19 @@ export function DiffScreen({
     }
   }, [flattened.fileStartVirtualIndex, scrollToVirtualIndex]);
 
+  const hasDynamicMeasurement = hasDynamicDiffRowMeasurement({
+    wrapLines,
+    hasInlineSlot: Boolean(renderInlineSlot),
+    hasHunkAfterAnchorSlot: Boolean(renderHunkAfterAnchorSlot),
+  });
+
   useEffect(() => {
     void wrapLines;
     void layoutMode;
+    void stream;
+    void hasDynamicMeasurement;
     virtualizer.measure();
-  }, [wrapLines, layoutMode, virtualizer]);
+  }, [wrapLines, layoutMode, stream, hasDynamicMeasurement, virtualizer]);
 
   const handleExpandHunk = useCallback((hunkId: string) => {
     setExpandedHunkIds((prev) => {
@@ -1238,11 +1258,7 @@ export function DiffScreen({
                       <div
                         key={item.id}
                         data-index={virtualItem.index}
-                        ref={
-                          renderInlineSlot || renderHunkAfterAnchorSlot || wrapLines
-                            ? virtualizer.measureElement
-                            : undefined
-                        }
+                        ref={hasDynamicMeasurement ? virtualizer.measureElement : undefined}
                         style={{
                           position: "absolute",
                           top: 0,

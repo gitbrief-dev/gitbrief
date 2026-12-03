@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { GitBriefLogo } from "./app/GitBriefLogo";
+import { cancelPendingIdleMemoryRelease, scheduleIdleMemoryRelease } from "./app/idleMemory";
 import {
   type AnchorThreadState,
   closeInlineThread,
@@ -221,9 +222,15 @@ export function App() {
   const diffTargetRef = useRef<DiffTarget>(diffTarget);
   diffTargetRef.current = diffTarget;
   const prReqSeqRef = useRef(0);
+  const repoOpenSeqRef = useRef(0);
+  const prevScreenRef = useRef(screen);
+  const prevHeavyOverlayOpenRef = useRef(false);
 
-  // Release Diff-only data immediately whenever leaving the Diff screen.
+  // Release Diff-only data immediately whenever leaving the Diff screen and ask the backend
+  // to trim caches/allocator pages when leaving heavy views.
   useEffect(() => {
+    const prevScreen = prevScreenRef.current;
+    prevScreenRef.current = screen;
     if (screen !== "diff") {
       setStreamFiles([]);
       setActiveFilePath(null);
@@ -232,7 +239,36 @@ export function App() {
       setScrollToAnchorSignal(undefined);
       setActivateVoiceSignal(undefined);
     }
+    if (prevScreen === "diff" && screen !== "diff") {
+      scheduleIdleMemoryRelease(`leave:diff->${screen}`);
+    }
   }, [screen]);
+
+  // Trigger backend idle memory release when heavy modals/overlays finish closing.
+  const anyHeavyOverlayOpen =
+    briefingOpen || prCompletionOpen || agentBotModalOpen || createBotPrModalOpen;
+  useEffect(() => {
+    const wasOpen = prevHeavyOverlayOpenRef.current;
+    prevHeavyOverlayOpenRef.current = anyHeavyOverlayOpen;
+    if (wasOpen && !anyHeavyOverlayOpen) {
+      scheduleIdleMemoryRelease("modal_close");
+    }
+  }, [anyHeavyOverlayOpen]);
+
+  // Trim caches when window becomes hidden/minimized, and clear pending timers on unmount.
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        scheduleIdleMemoryRelease("window_hidden", 500);
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      cancelPendingIdleMemoryRelease();
+    };
+  }, []);
 
   const refreshProviders = useCallback(async () => {
     if (!isTauriRuntime()) return;
@@ -372,6 +408,7 @@ export function App() {
   const resetReviewStateForRepo = useCallback((summary: RepoSummary) => {
     tourRunIdRef.current += 1;
     prReqSeqRef.current += 1;
+    repoPathRef.current = summary.path;
     setRepo(summary);
     setRepoPathInput(summary.path);
     setRecentRepos(recordRecentRepo(summary));
@@ -399,11 +436,14 @@ export function App() {
     setWorktrees(undefined);
     setWorktreeCleanupRequest(null);
     setRepoPickerOpen(false);
+    scheduleIdleMemoryRelease("repo_switch");
   }, []);
 
   const handleReturnToWelcome = useCallback(() => {
+    repoOpenSeqRef.current += 1;
     tourRunIdRef.current += 1;
     prReqSeqRef.current += 1;
+    repoPathRef.current = null;
     setTourState(null);
     setPrOverviewLoading(false);
     setPrOverviewError(null);
@@ -433,6 +473,7 @@ export function App() {
     setErrorMessage(null);
     setRepoPickerOpen(false);
     setScreen("graph");
+    scheduleIdleMemoryRelease("welcome_return");
   }, []);
 
   const openRepoCore = useCallback(
@@ -446,8 +487,10 @@ export function App() {
           "ローカルリポジトリの読み込みは Tauri デスクトップ起動時（just dev）に動作します。",
         );
       }
+      const seq = ++repoOpenSeqRef.current;
       setErrorMessage(null);
       const summary = await commands.openRepository(trimmed);
+      if (repoOpenSeqRef.current !== seq) return summary;
       resetReviewStateForRepo(summary);
       void refreshLocalRepoState(summary);
       refreshPrIssuesBackground(summary.path);
@@ -474,8 +517,10 @@ export function App() {
           "リモートリポジトリのクローンは Tauri デスクトップ起動時（just dev）に動作します。",
         );
       }
+      const seq = ++repoOpenSeqRef.current;
       setErrorMessage(null);
       const summary = await commands.cloneRepository(request);
+      if (repoOpenSeqRef.current !== seq) return summary;
       resetReviewStateForRepo(summary);
       setScreen("graph");
       void refreshLocalRepoState(summary);
