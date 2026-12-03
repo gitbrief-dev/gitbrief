@@ -223,6 +223,24 @@ describe("GitBrief v0.2.0 contracts, runtime & inline window policy", () => {
         expect(rafQueue.size).toBe(1);
         cancelPendingIdleMemoryRelease();
         expect(rafQueue.size).toBe(0);
+
+        // When document.hidden is true, rAF is paused by browsers/WebKitGTK so we must arm timer immediately
+        const prevDocument = globalThis.document;
+        (globalThis as { document?: unknown }).document = { hidden: true };
+        try {
+          scheduleIdleMemoryRelease("window_hidden", 500);
+          expect(rafQueue.size).toBe(0);
+          vi.advanceTimersByTime(500);
+          await Promise.resolve();
+          expect(releaseSpy).toHaveBeenCalledTimes(4);
+          expect(releaseSpy).toHaveBeenLastCalledWith("window_hidden");
+        } finally {
+          if (prevDocument === undefined) {
+            Reflect.deleteProperty(globalThis, "document");
+          } else {
+            globalThis.document = prevDocument;
+          }
+        }
       } finally {
         if (prevRaf === undefined) {
           Reflect.deleteProperty(globalThis, "requestAnimationFrame");

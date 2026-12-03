@@ -60,7 +60,10 @@ export function scheduleIdleMemoryRelease(
     );
   };
 
-  if (typeof requestAnimationFrame === "function") {
+  const canWaitForPaint =
+    typeof requestAnimationFrame === "function" &&
+    (typeof document === "undefined" || !document.hidden);
+  if (canWaitForPaint) {
     pendingRaf = requestAnimationFrame(armTimer);
   } else {
     armTimer();
