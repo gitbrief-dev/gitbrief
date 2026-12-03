@@ -136,6 +136,25 @@ pub fn build_specta_builder() -> Builder<tauri::Wry> {
         ])
 }
 
+fn apply_platform_titlebar<'a, R: tauri::Runtime, M: Manager<R>>(
+    builder: WebviewWindowBuilder<'a, R, M>,
+) -> WebviewWindowBuilder<'a, R, M> {
+    #[cfg(target_os = "linux")]
+    {
+        builder.decorations(false)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        builder
+            .title_bar_style(tauri::TitleBarStyle::Overlay)
+            .hidden_title(true)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        builder
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     memory::configure_process_memory_before_gui();
@@ -152,8 +171,11 @@ pub fn run() {
             memory::configure_webkit_before_window_creation();
             let window_configs = app.config().app.windows.clone();
             for window_config in &window_configs {
-                let window =
-                    WebviewWindowBuilder::from_config(app.handle(), window_config)?.build()?;
+                let window_builder = apply_platform_titlebar(WebviewWindowBuilder::from_config(
+                    app.handle(),
+                    window_config,
+                )?);
+                let window = window_builder.build()?;
                 memory::configure_webview(&window);
             }
             if let Ok(app_data_dir) = app.path().app_data_dir() {

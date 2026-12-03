@@ -25,6 +25,11 @@ import {
   toggleOrFocusInlineThread,
   updateInlineThreadDraft,
 } from "./app/inlineThreadPolicy";
+import {
+  useDesktopWindowChrome,
+  WindowControlButtons,
+  WindowResizeHandles,
+} from "./app/WindowChrome";
 import { AgentBotSetupModal } from "./features/agent_auth/AgentBotSetupModal";
 import { resolveBotActorLogin } from "./features/agent_auth/agentAuthModel";
 import { CreateBotPrModal } from "./features/agent_auth/CreateBotPrModal";
@@ -232,6 +237,14 @@ export function App() {
   const prevHeavyOverlayOpenRef = useRef(false);
   const repoPickerRef = useRef<HTMLDivElement>(null);
   const flushAlternateFiber = useAlternateFiberFlush();
+  const {
+    config: windowChrome,
+    isMaximized: windowMaximized,
+    minimizeWindow,
+    toggleMaximizeWindow,
+    closeWindow,
+    startResize,
+  } = useDesktopWindowChrome(isTauriRuntime());
 
   // Close the repository switcher popover on Escape or outside click.
   useEffect(() => {
@@ -1867,9 +1880,20 @@ export function App() {
   const tourIsActive = Boolean(tourState?.isOpen || prOverviewLoading);
 
   return (
-    <div className="relative flex h-screen flex-col overflow-hidden bg-[var(--gb-bg)] text-[var(--gb-fg)]">
-      {/* Shared Top Toolbar */}
-      <header className="relative flex min-h-11 shrink-0 flex-wrap items-center justify-between gap-x-1.5 gap-y-1 border-b border-[var(--gb-border)] bg-[var(--gb-surface)] px-2 py-1 2xl:h-11 2xl:flex-nowrap 2xl:gap-2 2xl:px-3 2xl:py-0">
+    <div
+      className={`relative flex h-screen flex-col overflow-hidden bg-[var(--gb-bg)] text-[var(--gb-fg)] ${
+        windowChrome.showOuterFrameBorder ? "border border-[var(--gb-border)]/80" : ""
+      }`}
+    >
+      {windowChrome.showCustomResizeHandles && <WindowResizeHandles onStartResize={startResize} />}
+
+      {/* Shared Top Toolbar & Integrated Custom Titlebar */}
+      <header
+        data-tauri-drag-region="deep"
+        className={`relative flex min-h-11 shrink-0 flex-wrap items-center justify-between gap-x-1.5 gap-y-1 border-b border-[var(--gb-border)] bg-[var(--gb-surface)] px-2 py-1 select-none 2xl:h-11 2xl:flex-nowrap 2xl:gap-2 2xl:px-3 2xl:py-0 ${
+          windowChrome.useMacOverlayPadding ? "pl-[76px] 2xl:pl-[76px]" : ""
+        }`}
+      >
         <div className="flex min-w-0 flex-wrap items-center gap-1.5 xl:gap-2">
           <button
             type="button"
@@ -1916,6 +1940,7 @@ export function App() {
                 role="dialog"
                 aria-label="リポジトリ切替"
                 data-testid="topbar-repo-picker-popover"
+                data-tauri-drag-region="false"
                 className="absolute top-full left-0 z-50 mt-1.5 flex w-88 max-w-[calc(100vw-1.5rem)] flex-col gap-2 rounded-lg border border-[var(--gb-border)] bg-[var(--gb-surface)] p-2.5 shadow-xl"
               >
                 <form
@@ -2120,19 +2145,21 @@ export function App() {
           )}
         </div>
 
-        {/* Right: AI Subscription Selector, PR Completion & Brief Me */}
+        {/* Right: AI Subscription Selector, PR Completion, Brief Me & Window Controls */}
         <div className="flex min-w-0 flex-wrap items-center justify-end gap-1.5 xl:gap-2">
-          <AiProviderPill
-            provider={provider}
-            modelId={modelId}
-            effort={effort}
-            providers={providers}
-            loadingProviders={loadingProviders}
-            onRefreshProviders={refreshProviders}
-            onChangeProvider={handleChangeProvider}
-            onChangeModelId={setModelId}
-            onChangeEffort={setEffort}
-          />
+          <div data-tauri-drag-region="false" className="flex items-center">
+            <AiProviderPill
+              provider={provider}
+              modelId={modelId}
+              effort={effort}
+              providers={providers}
+              loadingProviders={loadingProviders}
+              onRefreshProviders={refreshProviders}
+              onChangeProvider={handleChangeProvider}
+              onChangeModelId={setModelId}
+              onChangeEffort={setEffort}
+            />
+          </div>
           <button
             type="button"
             onClick={() => setAgentBotModalOpen(true)}
@@ -2174,6 +2201,14 @@ export function App() {
               )}
             </span>
           </button>
+          {windowChrome.showCustomWindowControls && (
+            <WindowControlButtons
+              isMaximized={windowMaximized}
+              onMinimize={minimizeWindow}
+              onToggleMaximize={toggleMaximizeWindow}
+              onClose={closeWindow}
+            />
+          )}
         </div>
       </header>
 

@@ -17,6 +17,12 @@ import {
   updateInlineThreadDraft,
 } from "./app/inlineThreadPolicy";
 import {
+  detectDesktopPlatform,
+  resolveWindowChromeConfig,
+  WindowControlButtons,
+  WindowResizeHandles,
+} from "./app/WindowChrome";
+import {
   type AiProviderKind,
   type CodeAnchor,
   commands,
@@ -151,7 +157,102 @@ describe("GitBrief v0.2.0 contracts, runtime & inline window policy", () => {
     expect(html).not.toContain(">切替<");
     // Only one Vertical / Horizontal toggle across the entire Graph screen shell
     expect(html.match(/aria-label="グラフレイアウト切替"/g) ?? []).toHaveLength(1);
+    // Topbar carries integrated titlebar drag-region attribute; non-Tauri SSR omits custom window controls
+    expect(html).toContain('data-tauri-drag-region="deep"');
+    expect(html).not.toContain('data-testid="window-controls"');
+    expect(html).not.toContain('data-testid="window-resize-handles"');
     expect(html).not.toMatch(/whisper/i);
+  });
+
+  it("resolves Linux/macOS/non-Tauri custom titlebar chrome policies and renders controls + 8-way resize handles", () => {
+    expect(detectDesktopPlatform("Linux x86_64")).toBe("linux");
+    expect(detectDesktopPlatform("MacIntel Mozilla/5.0 (Macintosh; Intel Mac OS X)")).toBe("macos");
+    expect(detectDesktopPlatform("Win32")).toBe("other");
+
+    // Non-Tauri browser/test runtime disables all native window chrome controls
+    expect(
+      resolveWindowChromeConfig({ tauriRuntime: false, platform: "linux", isMaximized: false }),
+    ).toEqual({
+      platform: "linux",
+      showCustomWindowControls: false,
+      showCustomResizeHandles: false,
+      showOuterFrameBorder: false,
+      useMacOverlayPadding: false,
+    });
+
+    // Tauri Linux (restored): custom controls + 8-way resize handles + 1px outer frame border
+    expect(
+      resolveWindowChromeConfig({ tauriRuntime: true, platform: "linux", isMaximized: false }),
+    ).toEqual({
+      platform: "linux",
+      showCustomWindowControls: true,
+      showCustomResizeHandles: true,
+      showOuterFrameBorder: true,
+      useMacOverlayPadding: false,
+    });
+
+    // Tauri Linux (maximized): keep custom controls, hide resize handles & outer border
+    expect(
+      resolveWindowChromeConfig({ tauriRuntime: true, platform: "linux", isMaximized: true }),
+    ).toEqual({
+      platform: "linux",
+      showCustomWindowControls: true,
+      showCustomResizeHandles: false,
+      showOuterFrameBorder: false,
+      useMacOverlayPadding: false,
+    });
+
+    // Tauri macOS: overlay traffic light padding only, no custom controls/resize handles
+    expect(
+      resolveWindowChromeConfig({ tauriRuntime: true, platform: "macos", isMaximized: false }),
+    ).toEqual({
+      platform: "macos",
+      showCustomWindowControls: false,
+      showCustomResizeHandles: false,
+      showOuterFrameBorder: false,
+      useMacOverlayPadding: true,
+    });
+
+    const restoredControlsHtml = renderToStaticMarkup(
+      createElement(WindowControlButtons, {
+        isMaximized: false,
+        onMinimize: vi.fn(),
+        onToggleMaximize: vi.fn(),
+        onClose: vi.fn(),
+      }),
+    );
+    expect(restoredControlsHtml).toContain('data-testid="window-minimize-btn"');
+    expect(restoredControlsHtml).toContain('aria-label="ウィンドウを最大化"');
+    expect(restoredControlsHtml).toContain('data-testid="window-close-btn"');
+    expect(restoredControlsHtml).toContain('data-tauri-drag-region="false"');
+
+    const maximizedControlsHtml = renderToStaticMarkup(
+      createElement(WindowControlButtons, {
+        isMaximized: true,
+        onMinimize: vi.fn(),
+        onToggleMaximize: vi.fn(),
+        onClose: vi.fn(),
+      }),
+    );
+    expect(maximizedControlsHtml).toContain('aria-label="ウィンドウを元のサイズに戻す"');
+
+    const resizeHtml = renderToStaticMarkup(
+      createElement(WindowResizeHandles, { onStartResize: vi.fn() }),
+    );
+    for (const dir of [
+      "North",
+      "South",
+      "West",
+      "East",
+      "NorthWest",
+      "NorthEast",
+      "SouthWest",
+      "SouthEast",
+    ]) {
+      expect(resizeHtml).toContain(`data-testid="window-resize-${dir}"`);
+    }
+    // Right edge stays slim (3px) so DiffMinimap & scrollbars are never obstructed
+    expect(resizeHtml).toContain("w-[3px]");
   });
 
   it("debounces, coalesces, cancels, and swallows errors for idle memory release", async () => {
