@@ -247,7 +247,7 @@ export function CreateBotPrModal({
         aria-label="背景をクリックして閉じる"
         tabIndex={-1}
         onClick={onClose}
-        className="fixed inset-0 bg-black/65 backdrop-blur-xs"
+        className="fixed inset-0 bg-black/70"
       />
 
       <div className="relative z-10 flex max-h-full w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-[var(--gb-border)] bg-[var(--gb-surface)] text-xs text-[var(--gb-fg)] shadow-2xl">

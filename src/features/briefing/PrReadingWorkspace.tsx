@@ -157,7 +157,8 @@ function DocumentPane({
   selector?: React.ReactNode;
   onError: (s: string) => void;
 }) {
-  const [shortcut, setShortcut] = useState<HTMLHeadingElement | null>(null);
+  const [shortcutLabel, setShortcutLabel] = useState<string | null>(null);
+  const shortcutRef = useRef<HTMLHeadingElement | null>(null);
   const scroll = useRef<HTMLElement>(null),
     title = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
@@ -166,9 +167,14 @@ function DocumentPane({
         ? /完了条件|受け入れ条件|受入(?:条件|基準)|acceptance criteria|definition of done/i
         : /実機確認|確認結果|動作確認|検証結果|テスト(?:結果|計画)|test plan|verification/i;
     const headings = scroll.current?.querySelectorAll<HTMLHeadingElement>("h2,h3") ?? [];
-    setShortcut(
-      doc ? ([...headings].find((h) => pattern.test(h.textContent ?? "")) ?? null) : null,
-    );
+    const matched = doc
+      ? ([...headings].find((h) => pattern.test(h.textContent ?? "")) ?? null)
+      : null;
+    shortcutRef.current = matched;
+    setShortcutLabel(matched?.textContent ?? null);
+    return () => {
+      shortcutRef.current = null;
+    };
   }, [doc, source]);
 
   useEffect(() => {
@@ -220,17 +226,20 @@ function DocumentPane({
         {doc && <h3 ref={title}>{doc.title}</h3>}
         {doc && (
           <div className="gb-review-shortcuts">
-            {shortcut && (
+            {shortcutLabel && (
               <button
                 type="button"
                 onClick={() => {
                   const pane = scroll.current;
-                  if (pane)
+                  const targetHeading = shortcutRef.current;
+                  if (pane && targetHeading)
                     pane.scrollTop +=
-                      shortcut.getBoundingClientRect().top - pane.getBoundingClientRect().top - 10;
+                      targetHeading.getBoundingClientRect().top -
+                      pane.getBoundingClientRect().top -
+                      10;
                 }}
               >
-                {shortcut.textContent}へ ↓
+                {shortcutLabel}へ ↓
               </button>
             )}
             {source === "pr" && (

@@ -125,6 +125,7 @@ export async function startLiveAudioRecorder(
       const sampleRate = audioCtx.sampleRate || 48_000;
       await cleanup();
       const merged = mergeFloat32Chunks(chunks);
+      chunks.length = 0;
       const wavBase64 = encodePcmToWavBase64(merged, sampleRate);
       return {
         wavBase64,
@@ -134,6 +135,7 @@ export async function startLiveAudioRecorder(
     },
     abort: async () => {
       await cleanup();
+      chunks.length = 0;
     },
   };
 }

@@ -79,7 +79,7 @@ export function VerticalGraphView({
     count: commits.length,
     getScrollElement: () => scrollRef.current,
     estimateSize: (index) => getVerticalRowHeight(commits[index]),
-    overscan: 10,
+    overscan: 6,
     initialRect: { width: 960, height: 640 },
   });
 
@@ -96,11 +96,19 @@ export function VerticalGraphView({
   const visibleEndY =
     virtualItems.length > 0 ? virtualItems[virtualItems.length - 1].end + 240 : layout.totalHeight;
 
-  const visibleEdges = layout.edges.filter((edge) => {
-    const minY = Math.min(edge.fromY, edge.toY);
-    const maxY = Math.max(edge.fromY, edge.toY);
-    return maxY >= visibleStartY && minY <= visibleEndY;
-  });
+  const svgTop = Math.max(0, Math.floor(visibleStartY));
+  const svgBottom = Math.min(layout.totalHeight, Math.ceil(visibleEndY));
+  const svgHeight = Math.max(1, svgBottom - svgTop);
+
+  const visibleEdges = useMemo(
+    () =>
+      layout.edges.filter((edge) => {
+        const minY = Math.min(edge.fromY, edge.toY);
+        const maxY = Math.max(edge.fromY, edge.toY);
+        return maxY >= visibleStartY && minY <= visibleEndY;
+      }),
+    [layout.edges, visibleStartY, visibleEndY],
+  );
 
   const graphColumnWidth = layout.svgWidth + 76;
   const minTableWidth = Math.max(540, graphColumnWidth + 320);
@@ -127,12 +135,14 @@ export function VerticalGraphView({
             </div>
           ) : (
             <div className="relative w-full" style={{ height: layout.totalHeight }}>
-              {/* Multi-lane Cubic Bezier SVG Overlay */}
+              {/* Multi-lane Cubic Bezier SVG Overlay (viewport windowed to avoid huge backing textures) */}
               <svg
                 aria-hidden="true"
                 width={layout.svgWidth}
-                height={layout.totalHeight}
-                className="pointer-events-none absolute top-0 left-3 z-10"
+                height={svgHeight}
+                viewBox={`0 ${svgTop} ${layout.svgWidth} ${svgHeight}`}
+                style={{ top: svgTop }}
+                className="pointer-events-none absolute left-3 z-10"
               >
                 {visibleEdges.map((edge) => (
                   <path

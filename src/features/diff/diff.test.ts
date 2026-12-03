@@ -39,6 +39,7 @@ import {
   resolvePreferredInitialSelection,
   resolveRowLineNumberForSide,
   splitModuleAndName,
+  toCatalogSkeleton,
   workingTreeFilesToCatalog,
 } from "./diffModel";
 import { ModuleSidebar } from "./ModuleSidebar";
@@ -1309,5 +1310,83 @@ describe("Diff default single-file catalog & Plan 2-4 slots", () => {
     expect(
       `${legacyFocusSplitHtml}${focusInsertSplitHtml}${focusDeleteUnifiedHtml}${rangeStartSplitHtml}${rangeEndModifySplitHtml}${rangeUnifiedInsertHtml}${screenAnchorChipHtml}`,
     ).not.toMatch(/whisper/i);
+  });
+});
+
+describe("diffModel: memory-bounded catalog, context dedup fallback & typed index maps", () => {
+  it("strips diff rows from catalog skeletons when merging loaded files", () => {
+    const stream = makeSampleStream();
+    const loadedFile = stream.files[0];
+    expect(loadedFile.rows.length).toBeGreaterThan(0);
+
+    const skeleton = toCatalogSkeleton(loadedFile);
+    expect(skeleton.rows).toEqual([]);
+    expect(skeleton.additions).toBe(loadedFile.additions);
+    expect(skeleton.deletions).toBe(loadedFile.deletions);
+
+    // Merging into an empty catalog must still drop rows so catalog never pins diff payloads
+    const fromEmpty = mergeLoadedFilesIntoCatalog([], [loadedFile, stream.files[1]]);
+    expect(fromEmpty).toHaveLength(2);
+    expect(fromEmpty.every((file) => file.rows.length === 0)).toBe(true);
+
+    // Merging into an existing catalog updates stats while keeping rows empty
+    const existingCatalog = [
+      {
+        ...skeleton,
+        additions: 0,
+        deletions: 0,
+        old_line_count: 0,
+        new_line_count: 0,
+      },
+    ];
+    const updated = mergeLoadedFilesIntoCatalog(existingCatalog, [loadedFile]);
+    expect(updated).toHaveLength(1);
+    expect(updated[0].rows).toEqual([]);
+    expect(updated[0].additions).toBe(loadedFile.additions);
+    expect(updated[0].new_line_count).toBe(loadedFile.new_line_count);
+  });
+
+  it("reconstructs right-side text from left_text for deduplicated context rows", () => {
+    const dedupContextRow: SplitDiffRow = {
+      row_index: 0,
+      kind: "context",
+      left_line_no: 12,
+      right_line_no: 12,
+      left_text: "const shared = computeValue();",
+      right_text: "",
+      left_tokens: [],
+      right_tokens: [],
+    };
+
+    const cells = getSplitRowCells(dedupContextRow);
+    expect(cells.leftText).toBe("const shared = computeValue();");
+    expect(cells.rightText).toBe("const shared = computeValue();");
+
+    const file: FullFileDiff = {
+      ...makeSampleStream().files[0],
+      rows: [dedupContextRow],
+    };
+    expect(
+      extractSelectedLinesText(
+        file,
+        { file_path: file.path, start_line: 12, end_line: 12 },
+        "right",
+      ),
+    ).toBe("const shared = computeValue();");
+  });
+
+  it("uses compact file-indexed item IDs and Int32Array row mappings in flattenDiffStream", () => {
+    const stream = makeSampleStream();
+    const flattened = flattenDiffStream(stream, { layoutMode: "split" });
+
+    expect(flattened.streamRowToVirtualIndex).toBeInstanceOf(Int32Array);
+    expect(flattened.virtualIndexToStreamRow).toBeInstanceOf(Int32Array);
+    expect(flattened.streamRowToVirtualIndex[0]).toBe(1);
+    expect(flattened.virtualIndexToStreamRow[1]).toBe(0);
+
+    const ids = flattened.items.map((item) => item.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    const firstRowItem = flattened.items.find((item) => item.kind === "split-row");
+    expect(firstRowItem?.id).toBe("s:0:0");
   });
 });

@@ -18,7 +18,7 @@ import {
   Tag,
   Trash2,
 } from "lucide-react";
-import { type FormEvent, type ReactNode, useState } from "react";
+import { type FormEvent, memo, type ReactNode, useEffect, useMemo, useState } from "react";
 import type { RefItem, WorktreeStatusEntry } from "../../generated/bindings";
 import { getLaneColor, groupRefsByKind, parseStashIndex } from "./graphLayout";
 import type { PrIssueItem, SidebarSectionKey } from "./types";
@@ -28,6 +28,38 @@ import {
   getWorktreeStatusBadges,
   isWorktreeProtected,
 } from "./worktreeModel";
+
+export const REFS_SECTION_INITIAL_LIMIT = 40;
+export const REFS_SECTION_PAGE_STEP = 60;
+
+/**
+ * Limits initially mounted ref rows in large repositories while keeping HEAD and the
+ * currently selected ref always visible so sidebar DOM stays small without losing access.
+ */
+export function sliceVisibleRefs(
+  items: readonly RefItem[],
+  limit: number,
+  activeRefName: string | null,
+): { visible: RefItem[]; hiddenCount: number } {
+  if (items.length <= limit) {
+    return { visible: items as RefItem[], hiddenCount: 0 };
+  }
+  const headSlice = items.slice(0, limit);
+  const included = new Set(headSlice.map((item) => item.name));
+  const pinned: RefItem[] = [];
+  for (let i = limit; i < items.length; i += 1) {
+    const item = items[i];
+    if ((item.is_head || item.name === activeRefName) && !included.has(item.name)) {
+      pinned.push(item);
+      included.add(item.name);
+    }
+  }
+  const visible = pinned.length > 0 ? [...pinned, ...headSlice] : headSlice;
+  return {
+    visible,
+    hiddenCount: Math.max(0, items.length - visible.length),
+  };
+}
 
 export interface RefsSidebarProps {
   sidebarOpen: boolean;
@@ -127,7 +159,7 @@ function SectionBlock({
   );
 }
 
-export function RefsSidebar({
+export const RefsSidebar = memo(function RefsSidebar({
   sidebarOpen,
   onToggleSidebar,
   refs,
@@ -167,6 +199,44 @@ export function RefsSidebar({
   const [stashFormOpen, setStashFormOpen] = useState(false);
   const [stashMessage, setStashMessage] = useState("");
   const [stashIncludeUntracked, setStashIncludeUntracked] = useState(true);
+  const [sectionLimits, setSectionLimits] = useState<{
+    local: number;
+    remote: number;
+    tags: number;
+  }>({
+    local: REFS_SECTION_INITIAL_LIMIT,
+    remote: REFS_SECTION_INITIAL_LIMIT,
+    tags: REFS_SECTION_INITIAL_LIMIT,
+  });
+
+  // Reset expanded ref windows on repo/refs refresh so large-repo DOM stays bounded.
+  useEffect(() => {
+    void refs;
+    setSectionLimits({
+      local: REFS_SECTION_INITIAL_LIMIT,
+      remote: REFS_SECTION_INITIAL_LIMIT,
+      tags: REFS_SECTION_INITIAL_LIMIT,
+    });
+  }, [refs]);
+
+  // Collapse section window back to initial size when user collapses a section.
+  useEffect(() => {
+    setSectionLimits((prev) => {
+      const nextLocal = collapsedSections.local ? REFS_SECTION_INITIAL_LIMIT : prev.local;
+      const nextRemote = collapsedSections.remote ? REFS_SECTION_INITIAL_LIMIT : prev.remote;
+      const nextTags = collapsedSections.tags ? REFS_SECTION_INITIAL_LIMIT : prev.tags;
+      if (nextLocal === prev.local && nextRemote === prev.remote && nextTags === prev.tags) {
+        return prev;
+      }
+      return { local: nextLocal, remote: nextRemote, tags: nextTags };
+    });
+  }, [collapsedSections.local, collapsedSections.remote, collapsedSections.tags]);
+
+  const grouped = useMemo(() => groupRefsByKind(refs), [refs]);
+  const worktreeEntries = useMemo(
+    () => worktrees ?? fallbackWorktreesFromRefs(grouped.worktrees),
+    [worktrees, grouped.worktrees],
+  );
 
   if (!sidebarOpen) {
     return (
@@ -183,8 +253,29 @@ export function RefsSidebar({
     );
   }
 
-  const grouped = groupRefsByKind(refs);
-  const worktreeEntries = worktrees ?? fallbackWorktreesFromRefs(grouped.worktrees);
+  const localSlice = sliceVisibleRefs(grouped.local, sectionLimits.local, activeRefName);
+  const remoteSlice = sliceVisibleRefs(grouped.remote, sectionLimits.remote, activeRefName);
+  const tagSlice = sliceVisibleRefs(grouped.tags, sectionLimits.tags, activeRefName);
+
+  const renderShowMoreRow = (key: "local" | "remote" | "tags", hiddenCount: number) => {
+    if (hiddenCount <= 0) return null;
+    const step = Math.min(hiddenCount, REFS_SECTION_PAGE_STEP);
+    return (
+      <button
+        type="button"
+        data-testid={`refs-show-more-${key}`}
+        onClick={() =>
+          setSectionLimits((prev) => ({
+            ...prev,
+            [key]: prev[key] + REFS_SECTION_PAGE_STEP,
+          }))
+        }
+        className="mt-1 w-full rounded border border-[var(--gb-border)]/70 bg-[var(--gb-bg)]/70 px-2 py-1 text-center font-mono text-[10.5px] text-[var(--gb-muted)] hover:border-[var(--gb-primary)]/60 hover:text-[var(--gb-fg)]"
+      >
+        さらに +{step} 件表示（残り {hiddenCount} 件）
+      </button>
+    );
+  };
 
   const resolveRefColor = (refItem: RefItem): string => {
     const lane = refItem.lane_hint ?? commitLaneByOid[refItem.target_oid] ?? 0;
@@ -468,16 +559,19 @@ export function RefsSidebar({
           {grouped.local.length === 0 ? (
             <div className="px-2 py-1 text-[11px] text-[var(--gb-muted)]">ブランチなし</div>
           ) : (
-            grouped.local.map((refItem) =>
-              renderBranchRow(
-                refItem,
-                <span
-                  className="h-2 w-2 shrink-0 rounded-full"
-                  style={{ backgroundColor: resolveRefColor(refItem) }}
-                />,
-                true,
-              ),
-            )
+            <>
+              {localSlice.visible.map((refItem) =>
+                renderBranchRow(
+                  refItem,
+                  <span
+                    className="h-2 w-2 shrink-0 rounded-full"
+                    style={{ backgroundColor: resolveRefColor(refItem) }}
+                  />,
+                  true,
+                ),
+              )}
+              {renderShowMoreRow("local", localSlice.hiddenCount)}
+            </>
           )}
         </SectionBlock>
 
@@ -491,13 +585,16 @@ export function RefsSidebar({
           {grouped.remote.length === 0 ? (
             <div className="px-2 py-1 text-[11px] text-[var(--gb-muted)]">リモートブランチなし</div>
           ) : (
-            grouped.remote.map((refItem) =>
-              renderBranchRow(
-                refItem,
-                <span className="h-2 w-2 shrink-0 rotate-45 border border-[var(--gb-muted)]/70" />,
-                false,
-              ),
-            )
+            <>
+              {remoteSlice.visible.map((refItem) =>
+                renderBranchRow(
+                  refItem,
+                  <span className="h-2 w-2 shrink-0 rotate-45 border border-[var(--gb-muted)]/70" />,
+                  false,
+                ),
+              )}
+              {renderShowMoreRow("remote", remoteSlice.hiddenCount)}
+            </>
           )}
         </SectionBlock>
 
@@ -548,56 +645,59 @@ export function RefsSidebar({
           {grouped.tags.length === 0 ? (
             <div className="px-2 py-1 text-[11px] text-[var(--gb-muted)]">タグなし</div>
           ) : (
-            grouped.tags.map((refItem) => {
-              const isActive = activeRefName === refItem.name;
-              return (
-                <div
-                  key={refItem.name}
-                  className={`flex min-w-0 items-center justify-between gap-1 rounded-md px-1.5 py-0.5 text-xs ${
-                    isActive
-                      ? "bg-[var(--gb-elevated)] text-[var(--gb-fg)] ring-1 ring-[var(--gb-border)]"
-                      : "text-[var(--gb-fg)]/85 hover:bg-[var(--gb-elevated)]/70"
-                  }`}
-                >
-                  <button
-                    type="button"
-                    onClick={() => onSelectRef(refItem)}
-                    title={`${refItem.short_name} (${refItem.name}) → ${refItem.target_oid.slice(0, 7)}`}
-                    className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden py-0.5 text-left"
+            <>
+              {tagSlice.visible.map((refItem) => {
+                const isActive = activeRefName === refItem.name;
+                return (
+                  <div
+                    key={refItem.name}
+                    className={`flex min-w-0 items-center justify-between gap-1 rounded-md px-1.5 py-0.5 text-xs ${
+                      isActive
+                        ? "bg-[var(--gb-elevated)] text-[var(--gb-fg)] ring-1 ring-[var(--gb-border)]"
+                        : "text-[var(--gb-fg)]/85 hover:bg-[var(--gb-elevated)]/70"
+                    }`}
                   >
-                    <Tag className="h-3 w-3 shrink-0 text-[var(--gb-amber)]/80" />
-                    <span className="min-w-0 flex-1 truncate font-mono text-[11.5px]">
-                      {refItem.short_name}
-                    </span>
-                  </button>
-                  <div className="flex shrink-0 items-center gap-1">
-                    {onCompareTagWithPrevious && (
-                      <button
-                        type="button"
-                        onClick={() => onCompareTagWithPrevious(refItem)}
-                        aria-label="前回タグから比較"
-                        title={`${refItem.short_name} の前回リリースからの変更を比較`}
-                        className="rounded border border-[var(--gb-border)]/80 bg-[var(--gb-bg)]/80 px-1.5 py-0.5 text-[10px] font-medium text-[var(--gb-amber)] hover:border-[var(--gb-amber)] hover:bg-[var(--gb-amber)]/15"
-                      >
-                        前回比
-                      </button>
-                    )}
-                    {onCheckoutRef && (
-                      <button
-                        type="button"
-                        disabled={mutationBusy}
-                        onClick={() => void onCheckoutRef(refItem.name)}
-                        aria-label={`タグ ${refItem.short_name} をチェックアウト`}
-                        title="Detached HEAD でチェックアウト"
-                        className="shrink-0 rounded border border-[var(--gb-border)]/80 bg-[var(--gb-bg)]/80 px-1.5 py-0.5 text-[10px] font-medium text-[var(--gb-muted)] hover:border-[var(--gb-amber)] hover:text-[var(--gb-fg)] disabled:opacity-40"
-                      >
-                        Checkout
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      onClick={() => onSelectRef(refItem)}
+                      title={`${refItem.short_name} (${refItem.name}) → ${refItem.target_oid.slice(0, 7)}`}
+                      className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden py-0.5 text-left"
+                    >
+                      <Tag className="h-3 w-3 shrink-0 text-[var(--gb-amber)]/80" />
+                      <span className="min-w-0 flex-1 truncate font-mono text-[11.5px]">
+                        {refItem.short_name}
+                      </span>
+                    </button>
+                    <div className="flex shrink-0 items-center gap-1">
+                      {onCompareTagWithPrevious && (
+                        <button
+                          type="button"
+                          onClick={() => onCompareTagWithPrevious(refItem)}
+                          aria-label="前回タグから比較"
+                          title={`${refItem.short_name} の前回リリースからの変更を比較`}
+                          className="rounded border border-[var(--gb-border)]/80 bg-[var(--gb-bg)]/80 px-1.5 py-0.5 text-[10px] font-medium text-[var(--gb-amber)] hover:border-[var(--gb-amber)] hover:bg-[var(--gb-amber)]/15"
+                        >
+                          前回比
+                        </button>
+                      )}
+                      {onCheckoutRef && (
+                        <button
+                          type="button"
+                          disabled={mutationBusy}
+                          onClick={() => void onCheckoutRef(refItem.name)}
+                          aria-label={`タグ ${refItem.short_name} をチェックアウト`}
+                          title="Detached HEAD でチェックアウト"
+                          className="shrink-0 rounded border border-[var(--gb-border)]/80 bg-[var(--gb-bg)]/80 px-1.5 py-0.5 text-[10px] font-medium text-[var(--gb-muted)] hover:border-[var(--gb-amber)] hover:text-[var(--gb-fg)] disabled:opacity-40"
+                        >
+                          Checkout
+                        </button>
+                      )}
+                    </div>
                   </div>
-                </div>
-              );
-            })
+                );
+              })}
+              {renderShowMoreRow("tags", tagSlice.hiddenCount)}
+            </>
           )}
         </SectionBlock>
 
@@ -945,4 +1045,4 @@ export function RefsSidebar({
       </div>
     </aside>
   );
-}
+});

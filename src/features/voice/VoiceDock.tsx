@@ -88,6 +88,7 @@ export function VoiceDock({
   const waveformUnlistenRef = useRef<(() => void) | undefined>(undefined);
   const lastActivateNonceRef = useRef<number | null>(null);
   const toggleRecordingRef = useRef<() => Promise<void>>(async () => {});
+  const unmountedRef = useRef(false);
 
   useEffect(() => {
     if (initialModelStatus !== undefined) {
@@ -171,7 +172,9 @@ export function VoiceDock({
 
   // Ensure active native or browser audio capture is released on unmount.
   useEffect(() => {
+    unmountedRef.current = false;
     return () => {
+      unmountedRef.current = true;
       const activeNativeId = activeRecordingIdRef.current;
       if (activeNativeId) {
         activeRecordingIdRef.current = null;
@@ -257,14 +260,19 @@ export function VoiceDock({
         }
 
         const spokenText = result.text.trim();
+        if (unmountedRef.current) return;
         if (spokenText) {
           setLastTranscript(spokenText);
           await onSubmitQuestion?.(spokenText, selectedAnchor ?? null, "voice");
         }
-        setPhase("idle");
+        if (!unmountedRef.current) {
+          setPhase("idle");
+        }
       } catch (err) {
-        setErrorMsg(formatVoiceError(err));
-        setPhase("error");
+        if (!unmountedRef.current) {
+          setErrorMsg(formatVoiceError(err));
+          setPhase("error");
+        }
       }
       return;
     }
@@ -275,21 +283,33 @@ export function VoiceDock({
     try {
       if (shouldUseNativeVoiceCapture(Boolean(onTranscribe))) {
         const started = await invokeStartVoiceRecording();
+        if (unmountedRef.current) {
+          void invokeCancelVoiceRecording(started.recording_id).catch(() => {});
+          return;
+        }
         activeRecordingIdRef.current = started.recording_id;
         setPhase("recording");
         return;
       }
 
       const recorder = await startLiveAudioRecorder((bars) => {
-        setWaveformBars(bars);
+        if (!unmountedRef.current) {
+          setWaveformBars(bars);
+        }
       });
+      if (unmountedRef.current) {
+        void recorder.abort().catch(() => {});
+        return;
+      }
       recorderRef.current = recorder;
       setPhase("recording");
     } catch (err) {
       activeRecordingIdRef.current = null;
-      setErrorMsg(formatVoiceError(err));
-      setPhase("error");
-      setTextInputOpen(true);
+      if (!unmountedRef.current) {
+        setErrorMsg(formatVoiceError(err));
+        setPhase("error");
+        setTextInputOpen(true);
+      }
     }
   }
 
@@ -324,7 +344,7 @@ export function VoiceDock({
       {(errorMsg || lastTranscript) && (
         <div
           data-testid="voice-dock-banner"
-          className={`pointer-events-auto flex max-w-xl items-center gap-2 rounded-lg border px-3 py-1.5 text-xs shadow-lg backdrop-blur ${
+          className={`pointer-events-auto flex max-w-xl items-center gap-2 rounded-lg border px-3 py-1.5 text-xs shadow-lg ${
             errorMsg
               ? "border-[var(--gb-error)]/50 bg-[var(--gb-surface)]/95 text-red-200"
               : "border-[var(--gb-teal)]/40 bg-[var(--gb-surface)]/95 text-[var(--gb-fg)]"
@@ -353,7 +373,7 @@ export function VoiceDock({
             e.preventDefault();
             void handleSubmitText();
           }}
-          className="pointer-events-auto flex w-full max-w-lg items-center gap-2 rounded-full border border-[var(--gb-border)] bg-[var(--gb-surface)]/95 px-3 py-1.5 text-xs shadow-xl backdrop-blur"
+          className="pointer-events-auto flex w-full max-w-lg items-center gap-2 rounded-full border border-[var(--gb-border)] bg-[var(--gb-surface)]/95 px-3 py-1.5 text-xs shadow-xl"
         >
           <input
             type="text"
@@ -382,7 +402,7 @@ export function VoiceDock({
       {/* Main Floating Voice Pill */}
       <div
         data-testid="voice-dock-pill"
-        className="pointer-events-auto flex flex-wrap items-center justify-center gap-2.5 rounded-full border border-[var(--gb-border)] bg-[var(--gb-surface)]/95 px-3.5 py-1.5 text-xs shadow-2xl backdrop-blur"
+        className="pointer-events-auto flex flex-wrap items-center justify-center gap-2.5 rounded-full border border-[var(--gb-border)] bg-[var(--gb-surface)]/95 px-3.5 py-1.5 text-xs shadow-2xl"
       >
         {/* Live Waveform Visualizer */}
         <div

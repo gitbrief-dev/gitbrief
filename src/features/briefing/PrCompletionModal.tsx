@@ -298,7 +298,7 @@ export function PrCompletionModal({
         tabIndex={-1}
         disabled={isBusy}
         onClick={onClose}
-        className="fixed inset-0 bg-black/60 backdrop-blur-xs"
+        className="fixed inset-0 bg-black/70"
       />
 
       <div className="relative z-10 flex h-full w-full max-w-[1720px] flex-col overflow-hidden rounded-xl border border-[var(--gb-border)] bg-[var(--gb-surface)] text-xs text-[var(--gb-fg)] shadow-2xl">
