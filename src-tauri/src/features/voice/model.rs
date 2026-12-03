@@ -210,6 +210,7 @@ impl DownloadCoordinator {
         let client = reqwest::blocking::Client::builder()
             .connect_timeout(Duration::from_secs(30))
             .timeout(None)
+            .pool_max_idle_per_host(0)
             .build()
             .map_err(|err| {
                 AppError::IoError(format!("HTTP クライアントの初期化に失敗しました: {err}"))
@@ -309,6 +310,15 @@ impl DownloadCoordinator {
     fn record_status(&self, status: &VoiceModelStatus) {
         if let Ok(mut guard) = self.state.lock() {
             guard.latest_status = Some(status.clone());
+        }
+    }
+
+    pub(crate) fn clear_idle_state(&self) {
+        if let Ok(mut guard) = self.state.try_lock() {
+            if guard.active_target.is_none() {
+                guard.latest_status = None;
+                guard.last_result = None;
+            }
         }
     }
 }

@@ -30,7 +30,8 @@ pub(crate) fn target_kind_label(target: &DiffTarget) -> &'static str {
     }
 }
 
-/// Collect changed files for the requested `DiffTarget` and apply module/file filters.
+/// Stream changed files one by one so each file's raw `old_text`/`new_text` can be diffed
+/// and immediately dropped instead of holding every changed file's source text in RAM at once.
 #[tracing::instrument(
     skip_all,
     fields(
@@ -39,9 +40,14 @@ pub(crate) fn target_kind_label(target: &DiffTarget) -> &'static str {
         binary_files = tracing::field::Empty,
     )
 )]
-pub(crate) fn collect_changed_files(
+pub(crate) fn for_each_changed_file<F>(
     request: &DiffRequest,
-) -> Result<Vec<LoadedFileDiff>, AppError> {
+    mut on_file: F,
+) -> Result<(), AppError>
+where
+    F: FnMut(LoadedFileDiff),
+{
+    crate::memory::configure_libgit2_limits();
     let repo = Repository::discover(&request.repo_path)
         .map_err(|err| AppError::RepoNotFound(format!("{}: {err}", request.repo_path)))?;
 
@@ -49,7 +55,7 @@ pub(crate) fn collect_changed_files(
     let file_filter = normalize_filter(request.file_filter.as_deref());
     let diff = build_target_diff(&repo, &request.target, file_filter, module_filter)?;
 
-    let mut files = Vec::new();
+    let mut matched_files = 0usize;
     let mut binary_count = 0usize;
 
     for delta in diff.deltas() {
@@ -75,8 +81,9 @@ pub(crate) fn collect_changed_files(
         if matches!(payload, FilePayload::Binary) {
             binary_count += 1;
         }
+        matched_files += 1;
 
-        files.push(LoadedFileDiff {
+        on_file(LoadedFileDiff {
             path,
             old_path,
             module_path,
@@ -87,10 +94,10 @@ pub(crate) fn collect_changed_files(
     }
 
     let span = tracing::Span::current();
-    span.record("matched_files", files.len());
+    span.record("matched_files", matched_files);
     span.record("binary_files", binary_count);
 
-    Ok(files)
+    Ok(())
 }
 
 #[tracing::instrument(

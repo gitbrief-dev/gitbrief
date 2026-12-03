@@ -1,9 +1,10 @@
 pub mod contracts;
 pub mod features;
 pub(crate) mod git_env;
+pub mod memory;
 pub mod observability;
 
-use tauri::Manager;
+use tauri::{Manager, WebviewWindowBuilder};
 use tauri_specta::{collect_commands, Builder};
 
 use crate::contracts::{AppError, ManifestSetupReadyPayload, VoiceWaveformPayload};
@@ -37,6 +38,7 @@ use crate::features::{
         stop_and_transcribe_voice, transcribe_audio, transcribe_audio_base64,
     },
 };
+use crate::memory::release_idle_memory;
 
 pub(crate) async fn run_blocking<T, F>(task: F) -> Result<T, AppError>
 where
@@ -125,11 +127,15 @@ pub fn build_specta_builder() -> Builder<tauri::Wry> {
             set_agent_hook_policy,
             push_branch_as_bot,
             create_pull_request_as_bot,
+            release_idle_memory,
         ])
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    memory::configure_process_memory_before_gui();
+    memory::install_compact_async_runtime();
+
     let default_data_dir = dirs::data_local_dir().map(|dir| dir.join("dev.gitbrief.app"));
     let _observability = observability::init(default_data_dir.as_deref(), "gitbrief");
     let builder = build_specta_builder();
@@ -138,6 +144,13 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(builder.invoke_handler())
         .setup(move |app| {
+            memory::configure_webkit_before_window_creation();
+            let window_configs = app.config().app.windows.clone();
+            for window_config in &window_configs {
+                let window =
+                    WebviewWindowBuilder::from_config(app.handle(), window_config)?.build()?;
+                memory::configure_webview(&window);
+            }
             if let Ok(app_data_dir) = app.path().app_data_dir() {
                 tracing::debug!(app_data_dir = %app_data_dir.display(), "tauri setup ready");
             }

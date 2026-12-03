@@ -1513,6 +1513,7 @@ dependencies = [
  "tracing-appender",
  "tracing-opentelemetry",
  "tracing-subscriber",
+ "webkit2gtk",
  "whisper-rs",
 ]
 

@@ -58,7 +58,12 @@ pub fn open_repository_sync(repo_path: String) -> Result<RepoSummary, AppError> 
     )
 )]
 pub async fn get_graph_snapshot(repo_path: String, limit: u32) -> Result<GraphSnapshot, AppError> {
-    let snapshot = crate::run_blocking(move || get_graph_snapshot_sync(repo_path, limit)).await?;
+    let snapshot = crate::run_blocking(move || {
+        let res = get_graph_snapshot_sync(repo_path, limit);
+        crate::memory::maybe_trim_after_heavy_command();
+        res
+    })
+    .await?;
     let span = tracing::Span::current();
     span.record("refs_count", snapshot.refs.len());
     span.record("commits_count", snapshot.commits.len());
@@ -137,7 +142,12 @@ pub fn get_graph_snapshot_sync(repo_path: String, limit: u32) -> Result<GraphSna
     )
 )]
 pub async fn get_commit_detail(repo_path: String, oid: String) -> Result<CommitDetail, AppError> {
-    let detail = crate::run_blocking(move || get_commit_detail_sync(repo_path, oid)).await?;
+    let detail = crate::run_blocking(move || {
+        let res = get_commit_detail_sync(repo_path, oid);
+        crate::memory::maybe_trim_after_heavy_command();
+        res
+    })
+    .await?;
     let span = tracing::Span::current();
     span.record("modules_count", detail.modules.len());
     span.record("files_count", detail.commit.changed_files_count);
@@ -210,7 +220,12 @@ pub async fn get_range_detail(
     base_oid: String,
     head_oid: String,
 ) -> Result<RangeDetail, AppError> {
-    crate::run_blocking(move || get_range_detail_sync(repo_path, base_oid, head_oid)).await
+    crate::run_blocking(move || {
+        let res = get_range_detail_sync(repo_path, base_oid, head_oid);
+        crate::memory::maybe_trim_after_heavy_command();
+        res
+    })
+    .await
 }
 
 pub(crate) fn get_range_detail_sync(
@@ -246,6 +261,7 @@ pub(crate) fn get_range_detail_sync(
 
 #[tracing::instrument(skip_all)]
 pub(crate) fn discover_repository(repo_path: &str) -> Result<(Repository, PathBuf), AppError> {
+    crate::memory::configure_libgit2_limits();
     if repo_path.trim().is_empty() {
         return Err(AppError::RepoNotFound("repository path is empty".into()));
     }

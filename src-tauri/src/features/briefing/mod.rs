@@ -744,6 +744,8 @@ pub(crate) fn generate_briefing_with_provider(
     let span = tracing::Span::current();
     span.record("diff_files", diff_stream.files.len());
     span.record("prompt_chars", prompt.len());
+    drop(diff_stream);
+    crate::memory::maybe_trim_after_heavy_command();
 
     let response = provider.execute_prompt(&ProviderPromptRequest {
         repo_path: request.repo_path.clone(),
@@ -790,6 +792,9 @@ pub(crate) fn ask_review_question_with_provider(
 
     let (system_prompt, prompt) =
         build_review_question_prompts(&request, &diff_stream, anchor_stream.as_ref());
+    drop(anchor_stream);
+    drop(diff_stream);
+    crate::memory::maybe_trim_after_heavy_command();
 
     let span = tracing::Span::current();
     span.record("prompt_chars", prompt.len());
@@ -835,6 +840,9 @@ pub(crate) fn send_fix_to_agent_with_provider(
 
     let (system_prompt, prompt) =
         build_send_fix_prompts(&request, &diff_stream, anchor_stream.as_ref());
+    drop(anchor_stream);
+    drop(diff_stream);
+    crate::memory::maybe_trim_after_heavy_command();
 
     let span = tracing::Span::current();
     span.record("prompt_chars", prompt.len());
