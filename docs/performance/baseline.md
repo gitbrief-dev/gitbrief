@@ -184,12 +184,12 @@ just perf-bench
 - `get_graph_snapshot(500)`（`commits=500, refs=52`）: **87.23 ms**（改修前 1,472.7 ms 比 **-94.1% / 16.9x**、`via_commit_graph=true`、`stats_computed=32`）
 - `list_ai_providers`（全体並列）: **2,086.66 ms**（SLO `<= 5,000 ms`、自前パース **0.031 ms**）
 - `get_commit_detail(head)`（`116 files, 26 modules`）: **78.89 ms**
-- `get_module_diff(module:backend/core/.../integration)`: **0.82 ms**（改修前 46.8 ms 比 **-98.2%**）
-- `get_module_diff(single_file:...contracts.py)`: **0.60 ms**（改修前 46.7 ms 比 **-98.7% / 77.8x**）
+- `get_module_diff(module:backend/core/<module>)`: **0.82 ms**（改修前 46.8 ms 比 **-98.2%**）
+- `get_module_diff(single_file:<file>)`: **0.60 ms**（改修前 46.7 ms 比 **-98.7% / 77.8x**）
 
 ### Tempo スパン・Pyroscope CPU プロファイル（異常なし）
-- Tempo トレーススパン: 全コマンド **3〜12 spans**（WARN 閾値 `>100 spans` に対し大幅余裕、`get_graph_snapshot_sync` 8 spans 52.413 ms / `the-job-site` 7 spans 91.782 ms）
-- Pyroscope CPU Flamegraph: 過剰スパン・異常スパイクなし（`the-job-site` 4 回合算 980 ms: `get_working_tree_status_sync` 330 ms / `get_commit_detail_sync` 280 ms / `get_graph_snapshot_sync` 260 ms / `open_repository_sync` 40 ms）
+- Tempo トレーススパン: 全コマンド **3〜12 spans**（WARN 閾値 `>100 spans` に対し大幅余裕、`get_graph_snapshot_sync` 8 spans 52.413 ms / 大規模リポジトリ 7 spans 91.782 ms）
+- Pyroscope CPU Flamegraph: 過剰スパン・異常スパイクなし（大規模リポジトリ 4 回合算 980 ms: `get_working_tree_status_sync` 330 ms / `get_commit_detail_sync` 280 ms / `get_graph_snapshot_sync` 260 ms / `open_repository_sync` 40 ms）
 
 ### Frontend UI / SSR レイテンシ（Vitest + Vite SSR Warmup 3 + 5 回中央値、`d1cb6b1` 時点）
 - Diff ストリーム・ミニマップ: `flattenDiffStream` Split/Unified (13,000 行) **0.76 / 1.36 ms**（SLO `<= 25 ms`）、`computeMinimapLayout` (571 markers) **0.27 ms**（SLO `<= 5 ms`）、`SplitDiffRowView x60` / `+ InlineReviewCard` / `+ WalkthroughInlineCard` **6.62 / 5.02 / 4.21 ms**（SLO `<= 60 ms`）
@@ -210,15 +210,15 @@ just perf-bench
 - `get_module_diff(single_module:src/core)`: **0.44 ms** (0.36 / 0.44 / 0.50 ms, SLO `<= 5 ms` / PASS)
 - `get_module_diff(large_module:src/diff)`: **4.34 ms** (4.16 / 4.34 / 5.75 ms, SLO `<= 25 ms` / PASS)
 
-### 実巨大リポジトリ実測（`--repo /Users/m-horikawa/repos/leadingtechdev/the-job-site`, `--release --features profiling`, LGTMP 有効, Warmup 1 + 3 回中央値）
+### 実巨大リポジトリ実測（`--repo /path/to/large-repo`, `--release --features profiling`, LGTMP 有効, Warmup 1 + 3 回中央値）
 - `observability_init`（OTLP + Pyroscope 初期化込み）: **12.02 ms** (14.21 / 12.02 / 7.27 ms)
 - `open_repository`: **85.41 ms** (91.60 / 85.41 / 85.02 ms, 改修前 143.1 ms 比 **-40.3%**)
 - `get_working_tree_status`: **102.76 ms** (102.76 / 107.32 / 102.64 ms)
 - `get_graph_snapshot(500)`（`commits=500, refs=52`）: **91.82 ms** (92.60 / 91.82 / 89.00 ms, 改修前 1,472.7 ms 比 **-93.8% / 16.0x**, `via_commit_graph=true`, `stats_computed_commits=32`)
 - `list_ai_providers`（全体並列）: **2,010.28 ms** (SLO `<= 5,000 ms`, 自前パース **0.064 ms**)
 - `get_commit_detail(head)`（`116 files, 26 modules`）: **78.31 ms** (79.09 / 74.82 / 78.31 ms)
-- `get_module_diff(module:backend/core/.../integration)`: **0.85 ms** (改修前 46.8 ms 比 **-98.2%**)
-- `get_module_diff(single_file:...contracts.py)`: **0.65 ms** (改修前 46.7 ms 比 **-98.6% / 71.8x**)
+- `get_module_diff(module:backend/core/<module>)`: **0.85 ms** (改修前 46.8 ms 比 **-98.2%**)
+- `get_module_diff(single_file:<file>)`: **0.65 ms** (改修前 46.7 ms 比 **-98.6% / 71.8x**)
 
 ### ヘッドレス CLI 起動・フック判定レイテンシ（`./src-tauri/target/release/gitbrief`, 隔離 `HOME`, Warmup 2 + 5 回中央値）
 - `gitbrief agent-auth --help`: **7.73 ms** (Tauri/GTK 初期化前早期分岐)
@@ -227,7 +227,7 @@ just perf-bench
 
 ### Tempo スパン・Pyroscope CPU プロファイル（異常なし）
 - Tempo: 全 **56 traces / 284 spans**（1 トレースあたり **1〜12 spans**, WARN 閾値 `>100 spans` に対し大幅余裕）
-- Pyroscope (`service_name="gitbrief-perf-bench"`): 合成 4 回合算 14,160 ms（大半がテスト用リポ生成、アプリ処理は `get_graph_snapshot_sync` 200 ms）、`the-job-site` 4 回合算 810 ms（`get_commit_detail_sync` 290 ms / `get_working_tree_status_sync` 260 ms / `get_graph_snapshot_sync` 190 ms / `open_repository_sync` 30 ms / `list_ai_providers_sync` 10 ms）で異常スパイクなし
+- Pyroscope (`service_name="gitbrief-perf-bench"`): 合成 4 回合算 14,160 ms（大半がテスト用リポ生成、アプリ処理は `get_graph_snapshot_sync` 200 ms）、大規模リポジトリ 4 回合算 810 ms（`get_commit_detail_sync` 290 ms / `get_working_tree_status_sync` 260 ms / `get_graph_snapshot_sync` 190 ms / `open_repository_sync` 30 ms / `list_ai_providers_sync` 10 ms）で異常スパイクなし
 
 ### Frontend UI / Vite SSR レイテンシ（Vite SSR + `renderToStaticMarkup`, Warmup 3 + 5 回中央値, SLO `<= 50 ms`）
 - `AgentBotSetupModal` (設定済み 3 CLI + トークン疎通結果): **7.24 ms** (再測定 13.05 ms, 22,002 B / PASS)
@@ -235,3 +235,43 @@ just perf-bench
 - `PrCompletionModal` (`bot_authored` / `self_authored`): **1.94 / 2.46 ms** (再測定 5.47 / 7.31 ms, 15,160 / 18,346 B / PASS)
 - `GraphToolbar` (Bot 操作込み): **1.91 ms** (再測定 2.38 ms, 10,082 B / PASS)
 - `WorkingTreePanel` (`variant="sidebar"`, Bot 操作込み, 20 files / 0 files): **4.78 / 0.28 ms** (再測定 6.97 / 0.40 ms, 55,949 / 11,041 B / PASS)
+
+---
+
+## 9. v0.4.1 (`issue-26`) 常駐メモリ最適化ベースライン & SLO
+
+### 計測環境と指標定義
+- **環境**: Linux (`x86_64`), `libwebkit2gtk-4.1 2.52.6`, 大規模実リポジトリ（`/path/to/large-repo`: 約 33,000+ コミット / 790+ Refs）
+- **対象プロセス合算**: `gitbrief` + `WebKitNetworkProcess` + `WebKitWebProcess` の 3 プロセス合計（`/proc/<pid>/smaps_rollup` 採取）
+- **主指標（`PrivDirty` / `RssAnon`）**: アプリ・JS ヒープ・DOM・Rust ヒープが実際に占有するプライベート匿名メモリ。共有読み取り専用ライブラリ等（`File-backed PSS + Shm`）とは分離して評価する。
+- **メモリ目標値（SLO）**:
+  - 通常常駐（Welcome / Graph / コミット切替 / 単一ファイル Diff）の 3 プロセス合計 `PrivDirty`: **< 100 MB**（一時的に開いている巨大差分本文を除く）
+  - 巨大差分表示からの画面離脱後（15 秒アイドル）: 5 サイクル連続往復で単調増加（リーク）なし
+  - 純 Rust バックエンド（`perf_bench` 終了・Drop 後）の `PrivDirty`: **< 20 MB**
+
+### GUI 3 プロセス合計 `PrivDirty`（v0.4.0 `a8d53f2` vs v0.4.1 最終確定 Round 3 `fab14e3`）
+
+※ `File-backed PSS` はホスト上の他プロセスとの共有ライブラリ分母で変動するため、再現性が高く不変な **`PrivDirty (= RssAnon)`** を主評価指標とし、括弧内に総 `RSS` を併記する。
+
+| シナリオ | v0.4.0 (`a8d53f2`) | v0.4.1 R3 3c (`fab14e3`) | v0.4.1 R3 5c (`fab14e3`) | R0 比 (`PrivDirty`) | 判定 |
+| :--- | ---: | ---: | ---: | ---: | :---: |
+| `00_welcome_idle`（起動直後） | 117.1 MB (RSS 491.2) | **63.7 MB** (397.7) | **64.1 MB** (400.0) | **-45.6%** | PASS (`< 100 MB`) |
+| `01_repo_open_graph`（大規模 Graph） | 244.4 MB (644.5) | **98.6 MB** (447.7) | **93.5 MB** (444.8) | **-61.7%** | PASS (`< 100 MB`) |
+| `02a_horizontal_graph`（横ツリー） | 287.4 MB (697.4) | **92.0 MB** (453.2) | **95.3 MB** (456.0) | **-68.0%** | PASS (`< 100 MB`) |
+| `02b_commit_switches_x10`（10 回切替） | 298.4 MB (708.7) | **96.9 MB** (455.3) | **95.9 MB** (455.7) | **-67.9%** | PASS (`< 100 MB`) |
+| `03a_diff_single_file`（単一ファイル Diff） | 290.5 MB (708.3) | **90.3 MB** (455.4) | **92.6 MB** (459.0) | **-68.9%** | PASS (`< 100 MB`) |
+| `03b_diff_switches_all`（ファイル切替） | 300.7 MB (719.2) | **99.8 MB** (465.5) | **99.4 MB** (466.7) | **-66.9%** | PASS (`< 100 MB`) |
+| `06_cycle3..5_diff_all_peak`（All Modules 反復ピーク） | 327.5 MB (HWM 558.9) | **107.6 MB** (HWM 267.4) | **107.5→109.3→111.8 MB** (HWM 265.7) | 単調増加ゼロ | PASS |
+| `08_leave_diff_graph_15s`（巨大 All 離脱後 15s） | 355.0 MB (782.0) | **107.8 MB** (480.7) | **107.0 MB** (481.9) | **-69.9%** | リークなし・即座に回収 |
+| `10_back_to_welcome_15s`（Welcome 復帰後 15s） | 366.7 MB (793.7) | **97.3 MB** (470.2) | **100.0 MB** (474.9) | **-73.5%** | PASS（`<= 100 MB` 回復） |
+| 144/216 ファイル変更 All 直後→離脱 15s | — | Graph **95.3 MB** / Welcome **84.6 MB** | — | **`< 85 MB`** | PASS |
+
+- **離脱後プロセス別内訳（`10_back_to_welcome_15s`, R3 3c = 97.3 MB）**: `gitbrief` **26.8 MB**（v0.4.0 114.5 MB 比 **-76.6%**） / `WebKitNetworkProcess` **7.6 MB**（v0.4.0 7.8 MB） / `WebKitWebProcess` **62.8 MB**（v0.4.0 244.5 MB 比 **-74.3%**） / 合計スレッド数 **47**（v0.4.0 133 比 **-64.7%**）。
+- **LGTMP Tempo 確認（R3 5c `--otel`）**: `release_idle_memory` **0〜2 ms**（5 spans）、`get_module_diff` **6〜59 ms**（6 spans）、`get_commit_detail` **55〜132 ms**（11 spans）が正常到達。
+
+> **構造下限（Linux WebKitGTK 4.1 共有マップ）**: 単独起動時の 3 プロセス合計 `File-backed PSS + Shm` は **145〜170 MB**（`libwebkit2gtk` 81.9 MB / `libEGL`→Mesa・LLVM 40.8 MB / フォント 22.1 MB / GTK3 等 30.1 MB / `gitbrief` 実行バイナリ 10.2–12.9 MB）。`libwebkit2gtk-4.1.so.0` は初期化時に `libEGL.so.1` を直接リンクしているため GPU ドライバ系共有ライブラリは OS 構造下限となる。5 サイクル連続往復でも単調増加はゼロで、アプリ側リークは解消済み。
+
+### 既存レイテンシ SLO 回帰確認 & 純 Rust 省メモリ実績（Linux x86_64, LGTMP 有効, 3 回中央値）
+- **合成 `perf_bench`**: `open_repository` **0.77 ms** (`<= 5 ms`) / `get_graph_snapshot(1000)` **52.95 ms** (`<= 250 ms`) / `get_commit_detail(head)` **7.08 ms** (`<= 15 ms`) / `get_module_diff(single/large)` **0.38 / 9.73 ms** (`<= 5 / <= 25 ms`) / 最大 RSS **72.7 MB**（v0.4.0 84.0 MB 比 **-13.5%**） — 全項目 PASS。
+- **大規模リポジトリ純 Rust `perf_bench`**: `VmHWM` **48.9 MB**（v0.4.0 58.4 MB 比 **-16.3%**）、処理完了・Drop 後 `PrivDirty` **14.6 MB**（v0.4.0 25.7 MB 比 **-43.2%**）、スレッド数 **6〜8**（v0.4.0 21）。
+- **リリースバイナリ最適化（`lto = "thin"`, `codegen-units = 1`）**: 実行バイナリサイズ **38 MB → 29 MB（-24%）**、`gitbrief` バイナリ `File PSS` **17.3 MB → 10.2–12.9 MB**。なお、Pyroscope プロファイリングのシンボル解決を維持するため `[profile.release]` への無条件 `strip = "symbols"` は設定しない（`.symtab`/`.strtab` は非 `PT_LOAD` のため実行時 `File PSS` には寄与しない）。

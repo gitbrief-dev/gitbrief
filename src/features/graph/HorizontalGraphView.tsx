@@ -326,7 +326,7 @@ export function HorizontalGraphView({
         >
           {/* Top Sticky Date Ruler */}
           <div
-            className="sticky top-0 z-40 flex shrink-0 border-b border-[var(--gb-border)]/70 bg-[var(--gb-bg)]/95 backdrop-blur-sm"
+            className="sticky top-0 z-40 flex shrink-0 border-b border-[var(--gb-border)]/70 bg-[var(--gb-bg)]/98"
             style={{ height: RULER_HEIGHT }}
           >
             <div
@@ -429,22 +429,18 @@ export function HorizontalGraphView({
                 />
               )}
 
-              {/* Active Swimlane Highlight Band */}
-              {layout.lanes.map((laneHeader) => {
-                const isLaneActive = activeLane === laneHeader.lane;
-                return (
-                  <div
-                    key={`band-${laneHeader.lane}`}
-                    style={{
-                      top: layout.topPadding + laneHeader.lane * layout.laneRowHeight + 8,
-                      height: layout.laneRowHeight - 16,
-                    }}
-                    className={`pointer-events-none absolute right-4 left-0 rounded-r-lg transition-colors ${
-                      isLaneActive ? "bg-[var(--gb-elevated)]/45" : ""
-                    }`}
-                  />
-                );
-              })}
+              {/* Active Swimlane Highlight Band (only mounted for the active lane) */}
+              {activeLane !== null && (
+                <div
+                  style={{
+                    top: layout.topPadding + activeLane * layout.laneRowHeight + 8,
+                    height: layout.laneRowHeight - 16,
+                    left: svgLeft,
+                    width: svgWidth,
+                  }}
+                  className="pointer-events-none absolute rounded-r-lg bg-[var(--gb-elevated)]/45"
+                />
+              )}
 
               {/* Vertical Date Gridlines */}
               {visibleDateTicks.map((tick) => (
@@ -464,16 +460,6 @@ export function HorizontalGraphView({
                 style={{ left: svgLeft, top: 0 }}
                 className="pointer-events-none absolute"
               >
-                <defs>
-                  <filter id="gb-node-glow" x="-50%" y="-50%" width="200%" height="200%">
-                    <feGaussianBlur stdDeviation="4" result="blur" />
-                    <feMerge>
-                      <feMergeNode in="blur" />
-                      <feMergeNode in="SourceGraphic" />
-                    </feMerge>
-                  </filter>
-                </defs>
-
                 {visibleEdges.map((edge) => {
                   const isRangeEdge =
                     rangeSelection !== null &&
@@ -522,7 +508,6 @@ export function HorizontalGraphView({
                           r={isEndpoint ? 13 : isSelected ? 11 : 9.5}
                           fill={isInRange || isEndpoint ? rangeAccentHex : node.color}
                           opacity={0.28}
-                          filter="url(#gb-node-glow)"
                         />
                       )}
                       {isEndpoint && (
@@ -714,7 +699,7 @@ export function HorizontalGraphView({
                 <section
                   aria-label="選択コミット詳細カード"
                   style={{ left: cardLeft, top: cardTop, width: cardWidth }}
-                  className="absolute z-30 rounded-xl border border-[var(--gb-border)] bg-[var(--gb-surface)]/95 p-3.5 shadow-2xl backdrop-blur-md"
+                  className="absolute z-30 rounded-xl border border-[var(--gb-border)] bg-[var(--gb-surface)] p-3.5 shadow-2xl"
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0 text-[13px] font-semibold text-[var(--gb-fg)]">
@@ -836,7 +821,7 @@ export function HorizontalGraphView({
           data-testid="horizontal-graph-hint-bar"
           className="pointer-events-none absolute right-4 bottom-3 left-4 z-30 flex justify-center"
         >
-          <div className="pointer-events-auto flex items-center gap-2 rounded-full border border-[var(--gb-border)]/80 bg-[var(--gb-surface)]/90 px-3.5 py-1 text-[11px] text-[var(--gb-muted)] shadow-lg backdrop-blur-sm">
+          <div className="pointer-events-auto flex items-center gap-2 rounded-full border border-[var(--gb-border)]/80 bg-[var(--gb-surface)]/95 px-3.5 py-1 text-[11px] text-[var(--gb-muted)] shadow-lg">
             <span>コミットをクリックで詳細 · Shift+クリックで2点間の範囲選択</span>
             {selectedNode && onClearSelection && (
               <button

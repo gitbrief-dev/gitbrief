@@ -828,6 +828,21 @@ impl TokenCache {
         }
         Ok(())
     }
+
+    pub(crate) fn prune_expired_in_memory(&self, now_secs: u64) -> usize {
+        let Ok(mut guard) = self.entries.try_lock() else {
+            return 0;
+        };
+        let before = guard.len();
+        guard.retain(|_, entry| {
+            entry.expires_at_unix.saturating_sub(now_secs) >= TOKEN_REFRESH_MARGIN_SECS
+        });
+        let removed = before.saturating_sub(guard.len());
+        if removed > 0 {
+            guard.shrink_to_fit();
+        }
+        removed
+    }
 }
 
 fn load_disk_token_cache(
@@ -943,4 +958,60 @@ pub(crate) fn redact_secrets(input: &str, secrets: &[&str]) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod store_memory_tests {
+    use super::*;
+
+    #[test]
+    fn prune_expired_in_memory_drops_only_expired_entries() {
+        let dir =
+            std::env::temp_dir().join(format!("gitbrief-token-prune-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let paths = TestAgentAuthPaths {
+            data_dir: dir.join("data"),
+            home_dir: dir.join("home"),
+        };
+        let cache = TokenCache::new();
+        let now = 1_700_000_000_u64;
+
+        cache
+            .store_token(
+                &paths,
+                "app:1:o/expired",
+                CachedInstallationToken {
+                    app_id: "1".into(),
+                    installation_id: "1".into(),
+                    repo_slug: "o/expired".into(),
+                    token: "ghs_old".into(),
+                    expires_at: "2023-11-14T22:13:20Z".into(),
+                    expires_at_unix: now + 60,
+                    permissions: vec![],
+                },
+            )
+            .expect("store expired token");
+        cache
+            .store_token(
+                &paths,
+                "app:1:o/fresh",
+                CachedInstallationToken {
+                    app_id: "1".into(),
+                    installation_id: "1".into(),
+                    repo_slug: "o/fresh".into(),
+                    token: "ghs_fresh".into(),
+                    expires_at: "2023-11-14T23:13:20Z".into(),
+                    expires_at_unix: now + 3600,
+                    permissions: vec![],
+                },
+            )
+            .expect("store fresh token");
+
+        assert_eq!(cache.prune_expired_in_memory(now), 1);
+        assert_eq!(cache.prune_expired_in_memory(now), 0);
+        assert!(cache
+            .get_valid_token_at(&paths, "app:1:o/fresh", now)
+            .is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

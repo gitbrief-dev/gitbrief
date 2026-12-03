@@ -22,6 +22,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { scheduleIdleMemoryRelease, useAlternateFiberFlush } from "../../app/idleMemory";
 import {
   type AiProviderKind,
   type CodeAnchor,
@@ -160,6 +161,18 @@ export async function loadTargetDiffCatalog(
  * Full-screen zero-hidden-line Module Diff screen with collapsible MODULES sidebar,
  * virtualized Split/Unified rendering, interactive minimap, and change-block navigation.
  */
+/**
+ * Returns whether Diff virtual rows require DOM ResizeObserver measurement.
+ * When false, rows use fixed `estimateSize` heights and skip per-row observers.
+ */
+export function hasDynamicDiffRowMeasurement(params: {
+  wrapLines: boolean;
+  hasInlineSlot: boolean;
+  hasHunkAfterAnchorSlot: boolean;
+}): boolean {
+  return params.wrapLines || params.hasInlineSlot || params.hasHunkAfterAnchorSlot;
+}
+
 export function DiffScreen({
   repo,
   layoutMode,
@@ -239,6 +252,8 @@ export function DiffScreen({
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const catalogSeqRef = useRef(0);
   const requestSeqRef = useRef(0);
+  const prevStreamFileCountRef = useRef(0);
+  const flushAlternateFiber = useAlternateFiberFlush();
   const lastJumpNonceRef = useRef<number | null>(null);
   const lastAnchorJumpNonceRef = useRef<number | null>(null);
   const pendingFileJumpRef = useRef<string | null>(null);
@@ -286,6 +301,8 @@ export function DiffScreen({
   } | null>(null);
   const suppressNextLineClickRef = useRef(false);
   const suppressNextPlusClickRef = useRef(false);
+  const suppressLineClickTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const suppressPlusClickTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scrollToAnchorRef = useRef<CodeAnchor | null>(scrollToAnchorSignal?.anchor ?? null);
   scrollToAnchorRef.current = scrollToAnchorSignal?.anchor ?? null;
   const workingTreeStatusRef = useRef(workingTreeStatus);
@@ -323,6 +340,24 @@ export function DiffScreen({
     [onSelectAnchor, selectedAnchor],
   );
 
+  // Release parent-held stream references and pending drag-suppression timers on unmount.
+  useEffect(() => {
+    return () => {
+      catalogSeqRef.current += 1;
+      requestSeqRef.current += 1;
+      if (suppressLineClickTimerRef.current) {
+        clearTimeout(suppressLineClickTimerRef.current);
+        suppressLineClickTimerRef.current = null;
+      }
+      if (suppressPlusClickTimerRef.current) {
+        clearTimeout(suppressPlusClickTimerRef.current);
+        suppressPlusClickTimerRef.current = null;
+      }
+      onStreamFilesChangeRef.current?.([]);
+      onActiveFileChangeRef.current?.(null);
+    };
+  }, []);
+
   // Resolve lightweight file catalog first and default selection to the first single file.
   // biome-ignore lint/correctness/useExhaustiveDependencies: targetKey & refreshCycleKey capture target and reload state cleanly
   useEffect(() => {
@@ -333,6 +368,7 @@ export function DiffScreen({
       setCatalogFiles([]);
       setReadyCatalogKey("");
       setStream(null);
+      onStreamFilesChangeRef.current?.([]);
       setError(null);
       setLoading(false);
       return;
@@ -340,6 +376,7 @@ export function DiffScreen({
 
     if (!isTauriEnvironment()) {
       setStream(null);
+      onStreamFilesChangeRef.current?.([]);
       setCatalogFiles([]);
       setReadyCatalogKey("");
       setLoading(false);
@@ -356,6 +393,7 @@ export function DiffScreen({
       setExpandedHunkIds(new Set());
       setCatalogFiles([]);
       setStream(null);
+      onStreamFilesChangeRef.current?.([]);
     }
 
     setLoading(true);
@@ -407,12 +445,18 @@ export function DiffScreen({
       })
       .catch((err) => {
         if (catalogSeqRef.current !== catSeq) return;
+        prevStreamFileCountRef.current = 0;
         setStream(null);
+        onStreamFilesChangeRef.current?.([]);
         setCatalogFiles([]);
         setReadyCatalogKey("");
         setError(formatAppError(err));
         setLoading(false);
       });
+
+    return () => {
+      catalogSeqRef.current += 1;
+    };
   }, [repo, targetKey, refreshKey, localReloadCounter]);
 
   // Fetch diff from Tauri backend after catalog + initial single-file selection are ready.
@@ -449,30 +493,33 @@ export function DiffScreen({
       })
       .then((result) => {
         if (requestSeqRef.current !== reqId) return;
+        if (prevStreamFileCountRef.current > 1 && result.files.length <= 1) {
+          flushAlternateFiber();
+          scheduleIdleMemoryRelease("diff_scope_narrow");
+        }
+        prevStreamFileCountRef.current = result.files.length;
         setStream(result);
         setExpandedHunkIds(new Set());
         programmaticJumpBlockRef.current = null;
         if (scrollContainerRef.current) {
           scrollContainerRef.current.scrollTop = 0;
         }
-        if (effectiveSelection.kind === "all") {
-          setCatalogFiles((prev) =>
-            prev.length > result.files.length
-              ? mergeLoadedFilesIntoCatalog(prev, result.files)
-              : result.files,
-          );
-        } else {
-          setCatalogFiles((prev) => mergeLoadedFilesIntoCatalog(prev, result.files));
-        }
+        setCatalogFiles((prev) => mergeLoadedFilesIntoCatalog(prev, result.files));
         onStreamFilesChangeRef.current?.(result.files);
         setLoading(false);
       })
       .catch((err) => {
         if (requestSeqRef.current !== reqId) return;
+        prevStreamFileCountRef.current = 0;
         setStream(null);
+        onStreamFilesChangeRef.current?.([]);
         setError(formatAppError(err));
         setLoading(false);
       });
+
+    return () => {
+      requestSeqRef.current += 1;
+    };
   }, [
     repo,
     targetKey,
@@ -510,7 +557,7 @@ export function DiffScreen({
     count: flattened.items.length,
     getScrollElement: () => scrollContainerRef.current,
     estimateSize: (index) => estimateFlattenedItemHeight(flattened.items[index]),
-    overscan: 18,
+    overscan: 8,
     paddingEnd: 72,
     scrollPaddingStart: FILE_HEADER_HEIGHT,
     getItemKey: (index) => flattened.items[index].id,
@@ -847,7 +894,11 @@ export function DiffScreen({
       if (drag.kind === "gutter") {
         if (drag.moved) {
           suppressNextLineClickRef.current = true;
-          setTimeout(() => {
+          if (suppressLineClickTimerRef.current) {
+            clearTimeout(suppressLineClickTimerRef.current);
+          }
+          suppressLineClickTimerRef.current = setTimeout(() => {
+            suppressLineClickTimerRef.current = null;
             suppressNextLineClickRef.current = false;
           }, 0);
           const finalAnchor = computeDraggedAnchor(
@@ -861,7 +912,11 @@ export function DiffScreen({
       }
 
       suppressNextPlusClickRef.current = true;
-      setTimeout(() => {
+      if (suppressPlusClickTimerRef.current) {
+        clearTimeout(suppressPlusClickTimerRef.current);
+      }
+      suppressPlusClickTimerRef.current = setTimeout(() => {
+        suppressPlusClickTimerRef.current = null;
         suppressNextPlusClickRef.current = false;
       }, 0);
 
@@ -914,11 +969,19 @@ export function DiffScreen({
     }
   }, [flattened.fileStartVirtualIndex, scrollToVirtualIndex]);
 
+  const hasDynamicMeasurement = hasDynamicDiffRowMeasurement({
+    wrapLines,
+    hasInlineSlot: Boolean(renderInlineSlot),
+    hasHunkAfterAnchorSlot: Boolean(renderHunkAfterAnchorSlot),
+  });
+
   useEffect(() => {
     void wrapLines;
     void layoutMode;
+    void stream;
+    void hasDynamicMeasurement;
     virtualizer.measure();
-  }, [wrapLines, layoutMode, virtualizer]);
+  }, [wrapLines, layoutMode, stream, hasDynamicMeasurement, virtualizer]);
 
   const handleExpandHunk = useCallback((hunkId: string) => {
     setExpandedHunkIds((prev) => {
@@ -1205,11 +1268,7 @@ export function DiffScreen({
                       <div
                         key={item.id}
                         data-index={virtualItem.index}
-                        ref={
-                          renderInlineSlot || renderHunkAfterAnchorSlot || wrapLines
-                            ? virtualizer.measureElement
-                            : undefined
-                        }
+                        ref={hasDynamicMeasurement ? virtualizer.measureElement : undefined}
                         style={{
                           position: "absolute",
                           top: 0,

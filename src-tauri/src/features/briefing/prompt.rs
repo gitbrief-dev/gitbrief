@@ -2811,7 +2811,12 @@ fn format_split_row(row: &SplitDiffRow) -> String {
     match row.kind {
         DiffRowKind::Context => {
             let line = row.right_line_no.or(row.left_line_no).unwrap_or(0);
-            format!("  L{line}: {}", row.right_text)
+            let text = if row.right_text.is_empty() {
+                row.left_text.as_str()
+            } else {
+                row.right_text.as_str()
+            };
+            format!("  L{line}: {text}")
         }
         DiffRowKind::Insert => {
             let line = row.right_line_no.unwrap_or(0);

@@ -83,6 +83,31 @@ export type GraphScreenProps = BaseGraphScreenProps & GraphScreenBotProps;
 export type { TreeOrientation } from "./types";
 
 const DEFAULT_SNAPSHOT_LIMIT = 500;
+const MAX_COMMIT_DETAIL_CACHE = 1;
+const MAX_RANGE_DETAIL_CACHE = 1;
+
+/**
+ * Inserts/promotes `key` in a plain object cache while evicting oldest entries beyond `maxEntries`
+ * so repeated commit/range inspections never accumulate unbounded detail payloads.
+ */
+export function upsertBoundedRecord<T>(
+  prev: Record<string, T>,
+  key: string,
+  value: T,
+  maxEntries: number,
+): Record<string, T> {
+  if (maxEntries <= 0) return {};
+  const next: Record<string, T> = {};
+  const entries = Object.entries(prev).filter(([k]) => k !== key);
+  const keepCount = Math.max(0, maxEntries - 1);
+  const startIdx = Math.max(0, entries.length - keepCount);
+  for (let i = startIdx; i < entries.length; i += 1) {
+    const [k, v] = entries[i];
+    next[k] = v;
+  }
+  next[key] = value;
+  return next;
+}
 
 /**
  * Runs post-mutation graph/worktree reload immediately without awaiting slow
@@ -497,6 +522,8 @@ export function GraphScreen({
     setSyncStatusMessage(null);
     setSyncErrorMessage(null);
     setInternalWtStatus(null);
+    setInternalPrIssues([]);
+    setInternalPrIssuesError(null);
     setInternalWorktrees(null);
     setCleanupModalOpen(false);
     setCleanupBranchFilter(null);
@@ -733,9 +760,15 @@ export function GraphScreen({
     return resolveCompareBaseTarget(snapshot.commits, snapshot.refs, selectedCommit);
   }, [snapshot, selectedCommit]);
 
-  // Fetch commit detail whenever selectedCommitOid changes (only in live Tauri mode)
+  // Fetch commit detail whenever selectedCommitOid changes (only in live Tauri mode).
+  // Release cached detail immediately when selection clears (e.g. horizontal idle state).
   useEffect(() => {
-    if (detailOverride || !selectedCommitOid) return;
+    if (!selectedCommitOid) {
+      setDetailCache((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+      setDetailError(null);
+      return;
+    }
+    if (detailOverride) return;
     if (detailCache[selectedCommitOid]) {
       setDetailError(null);
       return;
@@ -752,10 +785,9 @@ export function GraphScreen({
     void fetchCommitDetail(activeRepo.path, selectedCommitOid)
       .then((detail) => {
         if (cancelled) return;
-        setDetailCache((prev) => ({
-          ...prev,
-          [selectedCommitOid]: detail,
-        }));
+        setDetailCache((prev) =>
+          upsertBoundedRecord(prev, selectedCommitOid, detail, MAX_COMMIT_DETAIL_CACHE),
+        );
       })
       .catch((err) => {
         if (cancelled) return;
@@ -787,7 +819,12 @@ export function GraphScreen({
     : null;
 
   useEffect(() => {
-    if (rangeDetailOverride || !activeRangeTarget || !rangeKey) {
+    if (!activeRangeTarget || !rangeKey) {
+      setRangeCache((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+      setRangeError(null);
+      return;
+    }
+    if (rangeDetailOverride) {
       return;
     }
     if (rangeCache[rangeKey]) {
@@ -806,10 +843,9 @@ export function GraphScreen({
     void fetchRangeDetail(activeRepo.path, activeRangeTarget.baseOid, activeRangeTarget.headOid)
       .then((detail) => {
         if (cancelled) return;
-        setRangeCache((prev) => ({
-          ...prev,
-          [rangeKey]: detail,
-        }));
+        setRangeCache((prev) =>
+          upsertBoundedRecord(prev, rangeKey, detail, MAX_RANGE_DETAIL_CACHE),
+        );
       })
       .catch((err) => {
         if (cancelled) return;
@@ -1786,20 +1822,22 @@ export function GraphScreen({
         )}
       </div>
 
-      <WorktreeCleanupModal
-        isOpen={cleanupModalOpen}
-        onClose={() => setCleanupModalOpen(false)}
-        repoPath={activeRepo?.path ?? null}
-        worktrees={effectiveWorktrees}
-        initialBranchFilter={cleanupBranchFilter}
-        loading={worktreesLoading}
-        onRefreshWorktrees={() => setReloadNonce((n) => n + 1)}
-        onCleanupCompleted={async (result) => {
-          setSyncStatusMessage(result.summary || "Worktree を整理しました");
-          await refreshAfterMutation();
-          await onWorktreesMutated?.(result);
-        }}
-      />
+      {cleanupModalOpen && (
+        <WorktreeCleanupModal
+          isOpen={cleanupModalOpen}
+          onClose={() => setCleanupModalOpen(false)}
+          repoPath={activeRepo?.path ?? null}
+          worktrees={effectiveWorktrees}
+          initialBranchFilter={cleanupBranchFilter}
+          loading={worktreesLoading}
+          onRefreshWorktrees={() => setReloadNonce((n) => n + 1)}
+          onCleanupCompleted={async (result) => {
+            setSyncStatusMessage(result.summary || "Worktree を整理しました");
+            await refreshAfterMutation();
+            await onWorktreesMutated?.(result);
+          }}
+        />
+      )}
     </div>
   );
 }

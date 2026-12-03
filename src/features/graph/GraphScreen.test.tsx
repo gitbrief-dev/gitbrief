@@ -45,6 +45,7 @@ import {
   resolveInitialSelectedCommitOid,
   resolveRangeToHeadTransition,
   resolveSelectionAfterOrientationSwitch,
+  upsertBoundedRecord,
 } from "./GraphScreen";
 import { GraphToolbar, GraphToolbarBotControls } from "./GraphToolbar";
 import {
@@ -57,7 +58,7 @@ import {
   buildPreviewRangeDetail,
   PREVIEW_GRAPH_SNAPSHOT,
 } from "./mockData";
-import { RefsSidebar } from "./RefsSidebar";
+import { REFS_SECTION_INITIAL_LIMIT, RefsSidebar, sliceVisibleRefs } from "./RefsSidebar";
 import type { GraphBriefingContext, PrIssueItem, RecentRepoEntry } from "./types";
 import { WelcomeRepoHub } from "./WelcomeRepoHub";
 import { WorktreeCleanupModal } from "./WorktreeCleanupModal";
@@ -1635,5 +1636,146 @@ describe("GraphScreen & subcomponents", () => {
     const allBotHtml = `${graphUnconfiguredHtml}${graphConfiguredHtml}${toolbarBusyHtml}${wtUnconfiguredHtml}${wtConfiguredHtml}${wtConfiguredBusyHtml}`;
     expect(allBotHtml).not.toMatch(/whisper/i);
     expect(allBotHtml).not.toMatch(/\p{Extended_Pictographic}/u);
+  });
+
+  it("bounds GraphScreen LRU detail caches, slices large ref lists, and windows SVG without blur filters", () => {
+    // 1. Bounded LRU record evicts oldest entries and promotes re-accessed keys
+    let cache: Record<string, number> = {};
+    cache = upsertBoundedRecord(cache, "c1", 1, 3);
+    cache = upsertBoundedRecord(cache, "c2", 2, 3);
+    cache = upsertBoundedRecord(cache, "c3", 3, 3);
+    expect(Object.keys(cache)).toEqual(["c1", "c2", "c3"]);
+    // Re-access c1 to promote it, then insert c4 -> c2 must be evicted
+    cache = upsertBoundedRecord(cache, "c1", 10, 3);
+    cache = upsertBoundedRecord(cache, "c4", 4, 3);
+    expect(Object.keys(cache)).toEqual(["c3", "c1", "c4"]);
+    expect(cache.c1).toBe(10);
+    expect(cache.c2).toBeUndefined();
+
+    // 2. Large ref lists are sliced in RefsSidebar while keeping HEAD & active ref pinned
+    const manyTags = Array.from({ length: 120 }, (_, idx) => ({
+      name: `refs/tags/v0.${idx}.0`,
+      short_name: `v0.${idx}.0`,
+      kind: "tag" as const,
+      target_oid: `tag_oid_${idx}`,
+      is_head: false,
+      lane_hint: 0,
+    }));
+    const sliced = sliceVisibleRefs(manyTags, REFS_SECTION_INITIAL_LIMIT, "refs/tags/v0.115.0");
+    expect(sliced.visible).toHaveLength(REFS_SECTION_INITIAL_LIMIT + 1);
+    expect(sliced.visible[0]?.name).toBe("refs/tags/v0.115.0");
+    expect(sliced.hiddenCount).toBe(120 - (REFS_SECTION_INITIAL_LIMIT + 1));
+
+    const sidebarHtml = renderToStaticMarkup(
+      <RefsSidebar
+        sidebarOpen={true}
+        onToggleSidebar={vi.fn()}
+        refs={manyTags}
+        isDirty={false}
+        selectedCommitOid={null}
+        activeRefName={null}
+        commitLaneByOid={{}}
+        prIssues={[]}
+        collapsedSections={{
+          local: true,
+          remote: true,
+          pr_issues: true,
+          tags: false,
+          stashes: true,
+          worktrees: true,
+        }}
+        onToggleSection={vi.fn()}
+        onSelectRef={vi.fn()}
+        onOpenWorkingTreeDiff={vi.fn()}
+      />,
+    );
+    expect(sidebarHtml).toContain('data-testid="refs-show-more-tags"');
+    expect(sidebarHtml).toContain("残り 80 件");
+    expect(sidebarHtml).not.toContain("v0.119.0");
+
+    // 3. Vertical graph windows SVG height & Horizontal graph omits blur filters / backdrop-blur
+    const commits200 = Array.from({ length: 200 }, (_, idx) => {
+      const rev = 199 - idx;
+      const oid = `v_oid_${String(rev).padStart(4, "0")}`;
+      const parentOid = rev > 0 ? `v_oid_${String(rev - 1).padStart(4, "0")}` : null;
+      return {
+        oid,
+        short_oid: oid.slice(0, 7),
+        message_subject: `commit ${rev}`,
+        message_body: "",
+        author_name: "author",
+        author_email: "author@example.com",
+        committed_at: "2026-12-02T12:00:00Z",
+        parent_oids: parentOid ? [parentOid] : [],
+        refs: [],
+        lane: rev % 2,
+        additions: 1,
+        deletions: 0,
+        changed_files_count: 1,
+      };
+    });
+
+    const verticalLargeHtml = renderToStaticMarkup(
+      <GraphScreen
+        repo={PREVIEW_GRAPH_SNAPSHOT.repo}
+        orientation="vertical"
+        sidebarOpen={false}
+        onToggleSidebar={vi.fn()}
+        onOpenDiff={vi.fn()}
+        snapshotOverride={{
+          repo: PREVIEW_GRAPH_SNAPSHOT.repo,
+          refs: [],
+          commits: commits200,
+          has_more: false,
+        }}
+      />,
+    );
+    const svgHeightMatch = verticalLargeHtml.match(/<svg[^>]*height="(\d+)"/);
+    expect(svgHeightMatch).not.toBeNull();
+    // 200 commits * 42px = 8,400px total height; windowed SVG height must be far smaller
+    expect(Number(svgHeightMatch?.[1] ?? 99999)).toBeLessThan(2000);
+
+    const horizontalLargeHtml = renderToStaticMarkup(
+      <GraphScreen
+        repo={PREVIEW_GRAPH_SNAPSHOT.repo}
+        orientation="horizontal"
+        sidebarOpen={false}
+        onToggleSidebar={vi.fn()}
+        onOpenDiff={vi.fn()}
+        snapshotOverride={{
+          repo: PREVIEW_GRAPH_SNAPSHOT.repo,
+          refs: [],
+          commits: commits200,
+          has_more: false,
+        }}
+      />,
+    );
+    expect(horizontalLargeHtml).not.toContain("feGaussianBlur");
+    expect(horizontalLargeHtml).not.toContain("backdrop-blur");
+
+    // 4. CommitInspector renders commitDetail.commit.message_body even when snapshot omits message_body
+    const snapshotCommitNoBody = {
+      ...PREVIEW_GRAPH_SNAPSHOT.commits[0],
+      message_body: "",
+    };
+    const fullDetail = buildPreviewCommitDetail(PREVIEW_GRAPH_SNAPSHOT.commits[0]);
+    const inspectorWithDetailBody = renderToStaticMarkup(
+      <CommitInspector
+        open={true}
+        onToggleOpen={vi.fn()}
+        selectedCommit={snapshotCommitNoBody}
+        commitDetail={fullDetail}
+        detailLoading={false}
+        detailError={null}
+        compareMode={false}
+        compareTarget={null}
+        rangeDetail={null}
+        rangeLoading={false}
+        rangeError={null}
+        onToggleCompare={vi.fn()}
+        onOpenDiff={vi.fn()}
+      />,
+    );
+    expect(inspectorWithDetailBody).toContain(fullDetail.commit.message_body);
   });
 });

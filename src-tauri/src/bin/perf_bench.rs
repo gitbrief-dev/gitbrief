@@ -9,7 +9,7 @@ use gitbrief_lib::features::diff_engine::get_module_diff_sync;
 use gitbrief_lib::features::repo_graph::{
     get_commit_detail_sync, get_graph_snapshot_sync, get_working_tree_status, open_repository_sync,
 };
-use gitbrief_lib::observability;
+use gitbrief_lib::{memory, observability};
 
 struct TempDirGuard(PathBuf);
 
@@ -238,6 +238,9 @@ fn run_real_repo_benchmark(repo_path: &str) {
 }
 
 fn main() {
+    memory::configure_process_memory_for_backend();
+    memory::install_compact_async_runtime();
+
     let init_start = Instant::now();
     let guard = observability::init(None, "gitbrief-perf-bench");
     let init_ms = init_start.elapsed().as_secs_f64() * 1000.0;
@@ -248,6 +251,7 @@ fn main() {
             if let Some(repo_path) = args.next() {
                 println!("observability_init: {init_ms:.2} ms");
                 run_real_repo_benchmark(&repo_path);
+                let _ = memory::trim_allocator_memory();
                 guard.flush();
                 return;
             }

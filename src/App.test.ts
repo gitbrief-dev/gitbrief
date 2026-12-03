@@ -1,7 +1,13 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { App, isTauriRuntime } from "./App";
+import {
+  cancelPendingIdleMemoryRelease,
+  scheduleIdleMemoryRelease,
+  schedulePostPaintTask,
+  triggerIdleMemoryReleaseNow,
+} from "./app/idleMemory";
 import {
   type AnchorThreadState,
   closeInlineThread,
@@ -10,14 +16,28 @@ import {
   toggleOrFocusInlineThread,
   updateInlineThreadDraft,
 } from "./app/inlineThreadPolicy";
-import type {
-  AiProviderKind,
-  CodeAnchor,
-  EffortLevel,
-  HunkWalkthroughGuide,
-  ModuleDiffStream,
-  SplitDiffRow,
+import {
+  type AiProviderKind,
+  type CodeAnchor,
+  commands,
+  type EffortLevel,
+  type HunkWalkthroughGuide,
+  type ModuleDiffStream,
+  type SplitDiffRow,
 } from "./generated/bindings";
+
+const originalWindow = globalThis.window;
+
+afterEach(() => {
+  cancelPendingIdleMemoryRelease();
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  if (originalWindow === undefined) {
+    Reflect.deleteProperty(globalThis, "window");
+  } else {
+    globalThis.window = originalWindow;
+  }
+});
 
 describe("GitBrief v0.2.0 contracts, runtime & inline window policy", () => {
   it("detects non-Tauri test runtime safely", () => {
@@ -124,5 +144,131 @@ describe("GitBrief v0.2.0 contracts, runtime & inline window policy", () => {
     expect(html).toContain('data-testid="topbar-agent-bot-btn"');
     expect(html).toContain('aria-label="設定を開く"');
     expect(html).not.toMatch(/whisper/i);
+  });
+
+  it("debounces, coalesces, cancels, and swallows errors for idle memory release", async () => {
+    const releaseSpy = vi.spyOn(commands, "releaseIdleMemory").mockResolvedValue(null);
+
+    // Outside Tauri runtime: no-op
+    await triggerIdleMemoryReleaseNow("non_tauri");
+    expect(releaseSpy).not.toHaveBeenCalled();
+
+    // Inside Tauri runtime: coalesces rapid triggers into one call with latest reason
+    (globalThis as { window?: unknown }).window = { __TAURI_INTERNALS__: {} };
+    vi.useFakeTimers();
+
+    scheduleIdleMemoryRelease("leave:diff->graph", 300);
+    vi.advanceTimersByTime(150);
+    scheduleIdleMemoryRelease("welcome_return", 300);
+    vi.advanceTimersByTime(299);
+    expect(releaseSpy).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(1);
+    await Promise.resolve();
+    expect(releaseSpy).toHaveBeenCalledTimes(1);
+    expect(releaseSpy).toHaveBeenCalledWith("welcome_return");
+
+    // Cancellation prevents firing
+    scheduleIdleMemoryRelease("modal_close", 300);
+    cancelPendingIdleMemoryRelease();
+    vi.advanceTimersByTime(500);
+    await Promise.resolve();
+    expect(releaseSpy).toHaveBeenCalledTimes(1);
+
+    // Errors are swallowed so housekeeping never breaks user actions
+    releaseSpy.mockRejectedValueOnce(new Error("ipc unavailable"));
+    await expect(triggerIdleMemoryReleaseNow("window_hidden")).resolves.toBeUndefined();
+    expect(releaseSpy).toHaveBeenCalledTimes(2);
+
+    // Paint-deferred scheduling waits for requestAnimationFrame before arming debounce timer
+    const rafQueue = new Map<number, FrameRequestCallback>();
+    let rafIdSeq = 0;
+    const prevRaf = globalThis.requestAnimationFrame;
+    const prevCaf = globalThis.cancelAnimationFrame;
+    globalThis.requestAnimationFrame = (cb: FrameRequestCallback) => {
+      const id = ++rafIdSeq;
+      rafQueue.set(id, cb);
+      return id;
+    };
+    globalThis.cancelAnimationFrame = (id: number) => {
+      rafQueue.delete(id);
+    };
+
+    try {
+      scheduleIdleMemoryRelease("welcome_return", 500);
+      expect(rafQueue.size).toBe(1);
+      vi.advanceTimersByTime(1000);
+      await Promise.resolve();
+      // Still waiting for browser paint frame
+      expect(releaseSpy).toHaveBeenCalledTimes(2);
+
+      // Flush rAF -> arms 500ms timer
+      const [[firstId, firstCb]] = Array.from(rafQueue.entries());
+      rafQueue.delete(firstId);
+      firstCb(16);
+      vi.advanceTimersByTime(499);
+      await Promise.resolve();
+      expect(releaseSpy).toHaveBeenCalledTimes(2);
+
+      vi.advanceTimersByTime(1);
+      await Promise.resolve();
+      expect(releaseSpy).toHaveBeenCalledTimes(3);
+      expect(releaseSpy).toHaveBeenLastCalledWith("welcome_return");
+
+      // Cancelling while awaiting rAF aborts cleanly
+      scheduleIdleMemoryRelease("leave:diff->graph", 500);
+      expect(rafQueue.size).toBe(1);
+      cancelPendingIdleMemoryRelease();
+      expect(rafQueue.size).toBe(0);
+
+      // schedulePostPaintTask runs once via rAF when visible and supports cancellation
+      const postPaintSpy = vi.fn();
+      const cancelVisibleTask = schedulePostPaintTask(postPaintSpy);
+      expect(rafQueue.size).toBe(1);
+      cancelVisibleTask();
+      expect(rafQueue.size).toBe(0);
+      expect(postPaintSpy).not.toHaveBeenCalled();
+
+      schedulePostPaintTask(postPaintSpy);
+      const [[taskRafId, taskRafCb]] = Array.from(rafQueue.entries());
+      rafQueue.delete(taskRafId);
+      taskRafCb(16);
+      expect(postPaintSpy).toHaveBeenCalledTimes(1);
+
+      // When document.hidden is true, rAF is paused by browsers/WebKitGTK so we must arm timer immediately
+      const prevDocument = globalThis.document;
+      (globalThis as { document?: unknown }).document = { hidden: true };
+      try {
+        scheduleIdleMemoryRelease("window_hidden", 500);
+        expect(rafQueue.size).toBe(0);
+        vi.advanceTimersByTime(500);
+        await Promise.resolve();
+        expect(releaseSpy).toHaveBeenCalledTimes(4);
+        expect(releaseSpy).toHaveBeenLastCalledWith("window_hidden");
+
+        const hiddenPostPaintSpy = vi.fn();
+        schedulePostPaintTask(hiddenPostPaintSpy);
+        expect(rafQueue.size).toBe(0);
+        vi.advanceTimersByTime(16);
+        expect(hiddenPostPaintSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        if (prevDocument === undefined) {
+          Reflect.deleteProperty(globalThis, "document");
+        } else {
+          globalThis.document = prevDocument;
+        }
+      }
+    } finally {
+      if (prevRaf === undefined) {
+        Reflect.deleteProperty(globalThis, "requestAnimationFrame");
+      } else {
+        globalThis.requestAnimationFrame = prevRaf;
+      }
+      if (prevCaf === undefined) {
+        Reflect.deleteProperty(globalThis, "cancelAnimationFrame");
+      } else {
+        globalThis.cancelAnimationFrame = prevCaf;
+      }
+    }
   });
 });

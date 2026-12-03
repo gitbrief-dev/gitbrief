@@ -22,19 +22,22 @@ gitbrief/
     Info.plist                   # macOS マイク利用説明 (NSMicrophoneUsageDescription)
     icons/                       # アプリアイコン一式 (SVG / PNG / .icns / .ico)
     src/
-      observability.rs           # ローカルJSONログ（既定・完全オフライン）+ 任意 OTLP/Pyroscope
+      memory.rs                  # 省メモリ制御（WebKitGTK・glibc mallopt/malloc_trim・libgit2上限・軽量Tokio・release_idle_memory）
+      observability.rs           # ローカルJSONログ（既定・完全オフライン、256行バッファ）+ 任意 OTLP/Pyroscope
       bin/perf_bench.rs          # 1,000コミット・1万行超ファイル合成ベンチマーク
       contracts/                 # IPC 公開型定義 (tauri-specta 正本)
         error.rs                 # AppError
         repo.rs                  # RepoSummary, GraphSnapshot, CloneRequest, WorkingTreeStatus, GitSyncResult 等
         diff.rs                  # DiffRequest, FullFileDiff, ModuleDiffStream 等
         ai.rs                    # AiProviderKind, EffortLevel, Briefing/SendFix/Voice 等
+        agent_auth.rs            # GitHub App Bot 認証・フック設定・Bot Push/PR 契約型
       features/
         repo_graph/              # Git リポジトリ読み込み・DAG・クローン・作業ツリー/コミット・同期・Stash
         diff_engine/             # 全行/単語 Diff・モジュール連続ストリーム・ミニマップ
         ai_providers/            # AiProvider トレイト + agy / claude / codex アダプター（軽量低エフォートモデル解決含む）
         briefing/                # gh Issue/PR 取得・インラインPRコメント/Suggestion投稿・PR/Commit/範囲別ガイド・音声整形
         voice/                   # VoiceAdapter トレイト + whisper-rs + cpal ネイティブ録音 + オンデマンドDL
+        agent_auth/              # 個人/組織 GitHub App 鍵管理・短期トークン発行・CLI PreToolUse フック
   packaging/
     apt/                         # APT リポジトリ構築・install.sh・Ubuntu 24.04/26.04 Docker 実機検証
     debian/                      # .deb 正規化 (t64 依存両対応)・desktop / metainfo
@@ -60,8 +63,15 @@ gitbrief/
   - モデル準備（`prepare_voice_model`）は singleflight 合流＆非同期ダウンロード進捗（`voice://model-download-progress`）を配信し、既定 `whisper.cpp`（`large-v3-turbo` 量子化モデル）へ渡す。UI 上は「音声認識」と表記し特定エンジン名を露出させない。
   - 録音開始時のアクティブなファイル名・シンボル名を `initial_prompt` へ渡すことで、英語識別子混じりの日本語レビュー発話を高精度に認識する。
 - **非同期 IPC と大規模リポジトリ最適化（`src-tauri/src/lib.rs`, `repo_graph/`, `diff_engine/`）**
-  - `lib.rs` の全 44 Tauri コマンドは `pub async fn` + `run_blocking`（`tracing::Span::current()` 引継ぎ）で背景スレッド実行し、GTK/WKWebView メインスレッドを占有しない。
+  - `lib.rs` の全 Tauri コマンドは `pub async fn` + `run_blocking`（`tracing::Span::current()` 引継ぎ）で背景スレッド実行し、GTK/WKWebView メインスレッドを占有しない。
   - `repo_graph/dag.rs` は `commit-graph` 存在時 `git log --stdin --date-order -z` を併用しつつ 32 コミット超または 50ms バジェット超過時の全 blob diff 計算を打ち切り、`diff_engine/git_source.rs` は `file_filter` / `module_filter` 指定時に `DiffOptions::pathspec` 適用＆単一ファイル時 `find_similar` 回避で巨大モノレポ（3.3万コミット/1万ファイル）でも 100ms 未満の応答を実現する（実測に基づき Go 全面移行は不要と判断、Rust+Tauri v2 を継続）。
+- **常駐メモリ制御とアイドル解放（`src-tauri/src/memory.rs`・v0.4.1）**
+  - **Linux WebKitGTK 4.1 ランタイム制御**: ウィンドウ生成前（`tauri.conf.json` で `"create": false` とし `lib.rs` の `.setup()` 内で生成）に `WebsiteDataManager::set_memory_pressure_settings`（上限 96 MiB・`conservative=0.5`・`strict=0.75`・`poll=2.0s`・`kill=0.0`）を適用し、WebView には `CacheModel::DocumentViewer`・`HardwareAccelerationPolicy::Never`・ページキャッシュ/WebGL/オフラインキャッシュ無効化を設定する。さらに環境変数既定値として CPU 描画強制と JSC 省メモリ設定（`JSC_libpasScavengeContinuously=1`, `JSC_forceRAMSize=67108864`, `JSC_criticalGCMemoryThreshold=0.5`, `JSC_useJIT=0`, `JSC_useWasm=0`, `JSC_numberOfGCMarkers=2`）を未設定時のみ適用し、WebKit 標準の bMalloc/libpas スカベンジャを阻害する `Malloc=1` は設定しない。
+  - **glibc アロケータ制御と OS 返却**: Linux glibc 環境では起動前に `mallopt`（`M_ARENA_MAX=2`, `M_MMAP_THRESHOLD=16 KiB`, `M_TRIM_THRESHOLD=16 KiB`, `M_TOP_PAD=32 KiB`）を適用し、重いバックエンドコマンド完了後にスロットル（500 ms）＋単一フライト末尾（600 ms 後）の `malloc_trim(0)` で解放済みヒープページを OS へ返却する。
+  - **libgit2 上限と軽量ランタイム**: `git2::opts` をプロセス起動時に 1 回だけ制限（オブジェクトキャッシュ 4 MiB・Blob 非キャッシュ・Tree 128 KiB・packfile mmap 窓 1 MiB / 上限 16 MiB / 32 ファイル）し、GUI 用 Tokio ランタイムはワーカー 2 スレッド・blocking 上限 8・keep-alive 10 秒へ絞り込んで arena 増殖を防ぐ。`tracing_appender` の非同期バッファも 256 行へ縮小する。
+  - **バックエンド機能別の常駐ゼロ化と IPC 圧縮**: Whisper 推論コンテキストは 60 秒アイドルで自動解放、`ReqwestGitHubAppApi` は都度生成のエフェメラルクライアント（`pool_max_idle_per_host(0)`）として接続プール常駐を廃止。Diff 生成はファイル単位ストリーミング（`for_each_changed_file`）＋`Context` 行の重複 `right_text` 省略、`get_graph_snapshot` は一覧で使わない `message_body` を空文字化して IPC/JS ヒープ負荷を抑える。
+  - **明示的解放コマンド（`release_idle_memory`）とフロントエンド連携**: 画面遷移・リポジトリ切替・重いモーダル閉鎖・Diff 絞り込み・非表示化の直後に、フロントエンド側（`src/app/idleMemory.ts`）が次フレームの単発 `alternate` Fiber フラッシュ（1 回限り・ループ/常時タイマーなし）で React 内部の前世代参照を上書き解放したうえで、500 ms 後に生成済み IPC 契約 `commands.releaseIdleMemory` を呼び出し、Whisper キャッシュ／ダウンロード待機状態／期限切れ認証キャッシュの解放、WebKit キャッシュクリア、`malloc_trim(0)` を一括実行する。
+  - **リリースビルド方針**: `[profile.release]` は `lto = "thin"`, `codegen-units = 1` を設定してコードサイズと実行時 `File PSS` を削減する一方、`--release --features profiling`（Pyroscope CPU Flamegraph）のシンボル解決を損なわないよう無条件 `strip` は入れない。
 
 ## Swarm 並行開発ワーカー分割ガイド
 

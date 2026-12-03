@@ -12,6 +12,11 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { GitBriefLogo } from "./app/GitBriefLogo";
 import {
+  cancelPendingIdleMemoryRelease,
+  scheduleIdleMemoryRelease,
+  useAlternateFiberFlush,
+} from "./app/idleMemory";
+import {
   type AnchorThreadState,
   closeInlineThread,
   expandInlineThread,
@@ -218,7 +223,59 @@ export function App() {
   const tourStateRef = useRef<BriefingTourState | null>(tourState);
   tourStateRef.current = tourState;
   const tourRootTargetRef = useRef<DiffTarget>({ kind: "working_tree" });
+  const diffTargetRef = useRef<DiffTarget>(diffTarget);
+  diffTargetRef.current = diffTarget;
   const prReqSeqRef = useRef(0);
+  const repoOpenSeqRef = useRef(0);
+  const prevScreenRef = useRef(screen);
+  const prevHeavyOverlayOpenRef = useRef(false);
+  const flushAlternateFiber = useAlternateFiberFlush();
+
+  // Release Diff-only data immediately whenever leaving the Diff screen and ask the backend
+  // to trim caches/allocator pages when leaving heavy views.
+  useEffect(() => {
+    const prevScreen = prevScreenRef.current;
+    prevScreenRef.current = screen;
+    if (screen !== "diff") {
+      setStreamFiles([]);
+      setActiveFilePath(null);
+      setBlockStatus({ current: 0, total: 0 });
+      setJumpSignal(undefined);
+      setScrollToAnchorSignal(undefined);
+      setActivateVoiceSignal(undefined);
+    }
+    if (prevScreen === "diff" && screen !== "diff") {
+      flushAlternateFiber();
+      scheduleIdleMemoryRelease(`leave:diff->${screen}`);
+    }
+  }, [screen, flushAlternateFiber]);
+
+  // Trigger backend idle memory release when heavy modals/overlays finish closing.
+  const anyHeavyOverlayOpen =
+    briefingOpen || prCompletionOpen || agentBotModalOpen || createBotPrModalOpen;
+  useEffect(() => {
+    const wasOpen = prevHeavyOverlayOpenRef.current;
+    prevHeavyOverlayOpenRef.current = anyHeavyOverlayOpen;
+    if (wasOpen && !anyHeavyOverlayOpen) {
+      flushAlternateFiber();
+      scheduleIdleMemoryRelease("modal_close");
+    }
+  }, [anyHeavyOverlayOpen, flushAlternateFiber]);
+
+  // Trim caches when window becomes hidden/minimized, and clear pending timers on unmount.
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        scheduleIdleMemoryRelease("window_hidden", 500);
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      cancelPendingIdleMemoryRelease();
+    };
+  }, []);
 
   const refreshProviders = useCallback(async () => {
     if (!isTauriRuntime()) return;
@@ -355,25 +412,86 @@ export function App() {
       });
   }, []);
 
-  const resetReviewStateForRepo = useCallback((summary: RepoSummary) => {
+  const resetReviewStateForRepo = useCallback(
+    (summary: RepoSummary) => {
+      tourRunIdRef.current += 1;
+      prReqSeqRef.current += 1;
+      repoPathRef.current = summary.path;
+      setRepo(summary);
+      setRepoPathInput(summary.path);
+      setRecentRepos(recordRecentRepo(summary));
+      setWorkingTreeStatus(null);
+      setGhItems([]);
+      setPrIssuesLoading(false);
+      setPrIssuesError(null);
+      setDiffTarget({ kind: "working_tree" });
+      setControlledDiffSelection(undefined);
+      setBlockStatus({ current: 0, total: 0 });
+      setJumpSignal(undefined);
+      setScrollToAnchorSignal(undefined);
+      setActivateVoiceSignal(undefined);
+      setStreamFiles([]);
+      setActiveFilePath(null);
+      setSelectedGhItem(null);
+      setSelectedAnchor(null);
+      setThreadsByKey({});
+      setTourState(null);
+      setPrOverviewLoading(false);
+      setPrOverviewError(null);
+      setDiffOnlyFilePaths(new Set());
+      setPrCompletionOpen(false);
+      setPrCompletionTargetPr(null);
+      setWorktrees(undefined);
+      setWorktreeCleanupRequest(null);
+      setRepoPickerOpen(false);
+      flushAlternateFiber();
+      scheduleIdleMemoryRelease("repo_switch");
+    },
+    [flushAlternateFiber],
+  );
+
+  const handleReturnToWelcome = useCallback(() => {
+    repoOpenSeqRef.current += 1;
     tourRunIdRef.current += 1;
-    setRepo(summary);
-    setRepoPathInput(summary.path);
-    setRecentRepos(recordRecentRepo(summary));
-    setDiffTarget({ kind: "working_tree" });
-    setControlledDiffSelection(undefined);
-    setSelectedGhItem(null);
-    setSelectedAnchor(null);
-    setThreadsByKey({});
+    prReqSeqRef.current += 1;
+    repoPathRef.current = null;
+    tourRootTargetRef.current = { kind: "working_tree" };
     setTourState(null);
     setPrOverviewLoading(false);
     setPrOverviewError(null);
     setDiffOnlyFilePaths(new Set());
+    setBriefingOpen(false);
+    setBriefingRangeLabel(null);
     setPrCompletionOpen(false);
     setPrCompletionTargetPr(null);
+    setAgentBotStatus(null);
+    setAgentBotModalOpen(false);
+    setCreateBotPrModalOpen(false);
+    setRepo(null);
+    setRepoPathInput("");
+    setWorkingTreeStatus(null);
+    setGhItems([]);
+    setPrIssuesLoading(false);
+    setPrIssuesError(null);
+    setSelectedGhItem(null);
     setWorktrees(undefined);
+    setWorktreeCleanupRequest(null);
+    setDiffTarget({ kind: "working_tree" });
+    setControlledDiffSelection(undefined);
+    setBlockStatus({ current: 0, total: 0 });
+    setJumpSignal(undefined);
+    setScrollToAnchorSignal(undefined);
+    setSelectedAnchor(null);
+    setStreamFiles([]);
+    setActiveFilePath(null);
+    setThreadsByKey({});
+    setActivateVoiceSignal(undefined);
+    setErrorMessage(null);
     setRepoPickerOpen(false);
-  }, []);
+    setScreen("graph");
+    flushAlternateFiber();
+    scheduleIdleMemoryRelease("welcome_return");
+  }, [flushAlternateFiber]);
 
   const openRepoCore = useCallback(
     async (path: string): Promise<RepoSummary> => {
@@ -386,8 +504,10 @@ export function App() {
           "ローカルリポジトリの読み込みは Tauri デスクトップ起動時（just dev）に動作します。",
         );
       }
+      const seq = ++repoOpenSeqRef.current;
       setErrorMessage(null);
       const summary = await commands.openRepository(trimmed);
+      if (repoOpenSeqRef.current !== seq) return summary;
       resetReviewStateForRepo(summary);
       void refreshLocalRepoState(summary);
       refreshPrIssuesBackground(summary.path);
@@ -414,8 +534,10 @@ export function App() {
           "リモートリポジトリのクローンは Tauri デスクトップ起動時（just dev）に動作します。",
         );
       }
+      const seq = ++repoOpenSeqRef.current;
       setErrorMessage(null);
       const summary = await commands.cloneRepository(request);
+      if (repoOpenSeqRef.current !== seq) return summary;
       resetReviewStateForRepo(summary);
       setScreen("graph");
       void refreshLocalRepoState(summary);
@@ -455,12 +577,19 @@ export function App() {
   );
 
   const applyDiffTarget = useCallback((nextTarget: DiffTarget) => {
+    const isSameTarget = JSON.stringify(diffTargetRef.current) === JSON.stringify(nextTarget);
     tourRunIdRef.current += 1;
     setTourState(null);
     setPrOverviewLoading(false);
     setPrOverviewError(null);
     setDiffOnlyFilePaths(new Set());
     setControlledDiffSelection(undefined);
+    if (!isSameTarget) {
+      setStreamFiles([]);
+      setActiveFilePath(null);
+      setSelectedAnchor(null);
+      setThreadsByKey({});
+    }
     setDiffTarget(nextTarget);
   }, []);
 
@@ -565,11 +694,12 @@ export function App() {
   }, [repo, ghItems]);
 
   const activeSymbols = useMemo(() => {
+    if (screen !== "diff" || streamFiles.length === 0) return [];
     const targetFile =
       streamFiles.find((f) => f.path === (selectedAnchor?.file_path ?? activeFilePath)) ??
       streamFiles[0];
     return extractSymbolsFromFile(targetFile);
-  }, [streamFiles, selectedAnchor?.file_path, activeFilePath]);
+  }, [screen, streamFiles, selectedAnchor?.file_path, activeFilePath]);
 
   const activeSourceLabel = useMemo(() => {
     const firstPr = ghItems.find((i) => i.kind === "pull_request") ?? ghItems[0];
@@ -1399,6 +1529,11 @@ export function App() {
     ],
   );
 
+  const hasOpenInlineThreads = useMemo(
+    () => Object.values(threadsByKey).some((thread) => !thread.closed),
+    [threadsByKey],
+  );
+
   const renderInlineSlot = useCallback(
     (filePath: string, row: SplitDiffRow) => {
       const rowLine = resolveRowLineNumber(row);
@@ -1868,19 +2003,7 @@ export function App() {
               {repo && (
                 <button
                   type="button"
-                  onClick={() => {
-                    tourRunIdRef.current += 1;
-                    setTourState(null);
-                    setPrOverviewLoading(false);
-                    setPrOverviewError(null);
-                    setRepo(null);
-                    setWorkingTreeStatus(null);
-                    setGhItems([]);
-                    setSelectedGhItem(null);
-                    setWorktrees(undefined);
-                    setRepoPickerOpen(false);
-                    setScreen("graph");
-                  }}
+                  onClick={handleReturnToWelcome}
                   className="flex items-center justify-center gap-1.5 rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2 py-1 text-xs text-[var(--gb-fg)] hover:border-[var(--gb-teal)]"
                 >
                   <Home className="h-3.5 w-3.5 text-[var(--gb-teal)]" />
@@ -2033,31 +2156,33 @@ export function App() {
         </div>
       </header>
 
-      <BriefMePopover
-        isOpen={briefingOpen}
-        onClose={() => setBriefingOpen(false)}
-        repoPath={repo?.path ?? null}
-        target={diffTarget}
-        provider={provider}
-        modelId={modelId}
-        effort={effort}
-        ghItems={ghItems}
-        selectedGhItem={selectedGhItem}
-        onSelectGhItem={setSelectedGhItem}
-        scope={briefingScope}
-        onChangeScope={setBriefingScope}
-        mode={briefingMode}
-        onChangeMode={setBriefingMode}
-        granularity={briefingGranularity}
-        onChangeGranularity={setBriefingGranularity}
-        scenario={briefingScenario}
-        onChangeScenario={setBriefingScenario}
-        rangeLabel={briefingRangeLabel}
-        loading={prOverviewLoading}
-        error={prOverviewError}
-        onStartWalkthrough={handleStartWalkthrough}
-        onOpenPrCompletion={handleOpenPrCompletion}
-      />
+      {briefingOpen && (
+        <BriefMePopover
+          isOpen={briefingOpen}
+          onClose={() => setBriefingOpen(false)}
+          repoPath={repo?.path ?? null}
+          target={diffTarget}
+          provider={provider}
+          modelId={modelId}
+          effort={effort}
+          ghItems={ghItems}
+          selectedGhItem={selectedGhItem}
+          onSelectGhItem={setSelectedGhItem}
+          scope={briefingScope}
+          onChangeScope={setBriefingScope}
+          mode={briefingMode}
+          onChangeMode={setBriefingMode}
+          granularity={briefingGranularity}
+          onChangeGranularity={setBriefingGranularity}
+          scenario={briefingScenario}
+          onChangeScenario={setBriefingScenario}
+          rangeLabel={briefingRangeLabel}
+          loading={prOverviewLoading}
+          error={prOverviewError}
+          onStartWalkthrough={handleStartWalkthrough}
+          onOpenPrCompletion={handleOpenPrCompletion}
+        />
+      )}
 
       {errorMessage && (
         <div className="flex items-center justify-between border-b border-[var(--gb-error)]/40 bg-[var(--gb-error)]/15 px-3 py-1.5 text-xs text-[var(--gb-error)]">
@@ -2136,7 +2261,7 @@ export function App() {
             scrollToAnchorSignal={scrollToAnchorSignal}
             onStreamFilesChange={setStreamFiles}
             onActiveFileChange={setActiveFilePath}
-            renderInlineSlot={renderInlineSlot}
+            renderInlineSlot={hasOpenInlineThreads ? renderInlineSlot : undefined}
             refreshKey={diffRefreshKey}
             provider={provider}
             modelId={modelId}
@@ -2176,7 +2301,9 @@ export function App() {
             tourBarSlot={tourBarNode}
             topBannerSlot={topBannerNode}
             highlightedAnchor={activeTourHunk?.anchor ?? null}
-            renderHunkAfterAnchorSlot={renderHunkAfterAnchorSlot}
+            renderHunkAfterAnchorSlot={
+              hunkCardsByFileAndLine ? renderHunkAfterAnchorSlot : undefined
+            }
           />
         )}
       </main>
@@ -2194,69 +2321,75 @@ export function App() {
         />
       )}
 
-      <PrCompletionModal
-        key={`${repo?.path ?? ""}:${activeCompletionPr?.number ?? 0}`}
-        effort={effort}
-        isOpen={prCompletionOpen}
-        onClose={() => setPrCompletionOpen(false)}
-        repoPath={repo?.path ?? null}
-        prItem={activeCompletionPr}
-        agentBotStatus={agentBotStatus}
-        onOpenAgentBotSetup={() => {
-          setPrCompletionOpen(false);
-          setAgentBotModalOpen(true);
-        }}
-        provider={provider}
-        modelId={modelId}
-        availableModelIds={activeAvailableModelIds}
-        activeThreads={activeReviewThreadsForQuote}
-        linkedWorktreePath={linkedWorktreePath}
-        onRequestWorktreeCleanup={(headRef) => {
-          setPrCompletionOpen(false);
-          setScreen("graph");
-          setWorktreeCleanupRequest((prev) => ({
-            headRef,
-            nonce: (prev?.nonce ?? 0) + 1,
-          }));
-        }}
-        onPrMutated={async () => {
-          if (repo) {
-            await handleRepoMutated(repo);
-            refreshPrIssuesBackground(repo.path);
+      {prCompletionOpen && (
+        <PrCompletionModal
+          key={`${repo?.path ?? ""}:${activeCompletionPr?.number ?? 0}`}
+          effort={effort}
+          isOpen={prCompletionOpen}
+          onClose={() => setPrCompletionOpen(false)}
+          repoPath={repo?.path ?? null}
+          prItem={activeCompletionPr}
+          agentBotStatus={agentBotStatus}
+          onOpenAgentBotSetup={() => {
+            setPrCompletionOpen(false);
+            setAgentBotModalOpen(true);
+          }}
+          provider={provider}
+          modelId={modelId}
+          availableModelIds={activeAvailableModelIds}
+          activeThreads={activeReviewThreadsForQuote}
+          linkedWorktreePath={linkedWorktreePath}
+          onRequestWorktreeCleanup={(headRef) => {
+            setPrCompletionOpen(false);
+            setScreen("graph");
+            setWorktreeCleanupRequest((prev) => ({
+              headRef,
+              nonce: (prev?.nonce ?? 0) + 1,
+            }));
+          }}
+          onPrMutated={async () => {
+            if (repo) {
+              await handleRepoMutated(repo);
+              refreshPrIssuesBackground(repo.path);
+            }
+          }}
+        />
+      )}
+
+      {agentBotModalOpen && (
+        <AgentBotSetupModal
+          key={botRepoPath ?? "welcome"}
+          isOpen={agentBotModalOpen}
+          onClose={() => setAgentBotModalOpen(false)}
+          repoPath={repo?.path ?? null}
+          status={agentBotStatus}
+          onStatusChange={refreshAgentBotStatus}
+        />
+      )}
+
+      {createBotPrModalOpen && (
+        <CreateBotPrModal
+          isOpen={createBotPrModalOpen}
+          onClose={() => setCreateBotPrModalOpen(false)}
+          repoPath={repo?.path ?? null}
+          agentBotStatus={agentBotStatus}
+          currentHeadBranch={workingTreeStatus?.head_branch ?? repo?.head_branch ?? null}
+          headBranchCandidates={headBranchCandidates}
+          baseBranchCandidates={baseBranchCandidates}
+          defaultBaseBranch={
+            baseBranchCandidates.includes("main") ? "main" : (baseBranchCandidates[0] ?? "main")
           }
-        }}
-      />
-
-      <AgentBotSetupModal
-        key={botRepoPath ?? "welcome"}
-        isOpen={agentBotModalOpen}
-        onClose={() => setAgentBotModalOpen(false)}
-        repoPath={repo?.path ?? null}
-        status={agentBotStatus}
-        onStatusChange={refreshAgentBotStatus}
-      />
-
-      <CreateBotPrModal
-        isOpen={createBotPrModalOpen}
-        onClose={() => setCreateBotPrModalOpen(false)}
-        repoPath={repo?.path ?? null}
-        agentBotStatus={agentBotStatus}
-        currentHeadBranch={workingTreeStatus?.head_branch ?? repo?.head_branch ?? null}
-        headBranchCandidates={headBranchCandidates}
-        baseBranchCandidates={baseBranchCandidates}
-        defaultBaseBranch={
-          baseBranchCandidates.includes("main") ? "main" : (baseBranchCandidates[0] ?? "main")
-        }
-        provider={provider}
-        modelId={modelId}
-        availableModelIds={activeAvailableModelIds}
-        onPrCreated={handleBotPrCreated}
-        onProceedToReview={(result) => void handleBotPrProceedToReview(result)}
-        onOpenAgentBotSetup={() => {
-          setCreateBotPrModalOpen(false);
-          setAgentBotModalOpen(true);
-        }}
-      />
+          provider={provider}
+          modelId={modelId}
+          availableModelIds={activeAvailableModelIds}
+          onPrCreated={handleBotPrCreated}
+          onProceedToReview={(result) => void handleBotPrProceedToReview(result)}
+          onOpenAgentBotSetup={() => {
+            setCreateBotPrModalOpen(false);
+            setAgentBotModalOpen(true);
+          }}
+        />
+      )}
     </div>
   );
 }

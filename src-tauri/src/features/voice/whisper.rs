@@ -1,7 +1,8 @@
 use std::ffi::c_int;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, Once, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use whisper_rs::{
     get_lang_str, install_logging_hooks, FullParams, SamplingStrategy, WhisperContext,
@@ -13,14 +14,55 @@ use crate::features::voice::audio::decode_wav_to_16k_mono;
 use crate::features::voice::VoiceAdapter;
 
 const MAX_INITIAL_PROMPT_CHARS: usize = 512;
+const WHISPER_IDLE_EVICT_DURATION: Duration = Duration::from_secs(60);
 
 struct CachedWhisperContext {
     model_path: PathBuf,
     ctx: WhisperContext,
+    generation: u64,
 }
 
 static WHISPER_CONTEXT_CACHE: OnceLock<Mutex<Option<CachedWhisperContext>>> = OnceLock::new();
+static WHISPER_USAGE_GEN: AtomicU64 = AtomicU64::new(0);
 static WHISPER_LOGGING_ONCE: Once = Once::new();
+
+/// Drop the cached voice recognition model context immediately if it is not currently in use.
+pub(crate) fn release_cached_context() -> bool {
+    let Some(cache) = WHISPER_CONTEXT_CACHE.get() else {
+        return false;
+    };
+    let Ok(mut guard) = cache.try_lock() else {
+        return false;
+    };
+    guard.take().is_some()
+}
+
+fn schedule_whisper_idle_eviction(expected_gen: u64) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(WHISPER_IDLE_EVICT_DURATION).await;
+        if WHISPER_USAGE_GEN.load(Ordering::Acquire) != expected_gen {
+            return;
+        }
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            if WHISPER_USAGE_GEN.load(Ordering::Acquire) != expected_gen {
+                return;
+            }
+            if let Some(cache) = WHISPER_CONTEXT_CACHE.get() {
+                if let Ok(mut guard) = cache.try_lock() {
+                    if guard
+                        .as_ref()
+                        .is_some_and(|cached| cached.generation == expected_gen)
+                    {
+                        *guard = None;
+                        drop(guard);
+                        let _ = crate::memory::trim_allocator_memory();
+                    }
+                }
+            }
+        })
+        .await;
+    });
+}
 
 #[derive(Debug, Clone)]
 pub struct WhisperVoiceAdapter {
@@ -36,6 +78,10 @@ impl WhisperVoiceAdapter {
 
     pub fn model_path(&self) -> &Path {
         &self.model_path
+    }
+
+    pub(crate) fn release_cached_context() -> bool {
+        release_cached_context()
     }
 }
 
@@ -101,6 +147,7 @@ fn run_whisper_inference(
         AppError::IoError("音声認識コンテキストのキャッシュロックが破損しました".into())
     })?;
 
+    let usage_gen = WHISPER_USAGE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     let needs_reload = guard
         .as_ref()
         .map(|cached| cached.model_path != model_path)
@@ -116,7 +163,10 @@ fn run_whisper_inference(
         *guard = Some(CachedWhisperContext {
             model_path: model_path.to_path_buf(),
             ctx,
+            generation: usage_gen,
         });
+    } else if let Some(cached) = guard.as_mut() {
+        cached.generation = usage_gen;
     }
 
     let ctx = &guard
@@ -159,6 +209,10 @@ fn run_whisper_inference(
     if let Some(ref lang) = language {
         span.record("detected_language", lang.as_str());
     }
+
+    drop(state);
+    drop(guard);
+    schedule_whisper_idle_eviction(usage_gen);
 
     Ok(TranscriptionResult {
         text: combined.trim().to_string(),

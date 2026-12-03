@@ -37,7 +37,7 @@ hound = "3.5"
 cpal = "0.15"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"] }
 whisper-rs = { version = "0.16", features = ["tracing_backend"] }
-tokio = { version = "1", features = ["rt-multi-thread"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json", "registry"] }
 tracing-appender = "0.2"
@@ -47,8 +47,15 @@ opentelemetry_sdk = { version = "0.33", features = ["rt-tokio"] }
 opentelemetry-otlp = { version = "0.33", features = ["grpc-tonic", "http-proto", "reqwest-blocking-client", "trace", "metrics", "logs"] }
 opentelemetry-appender-tracing = "0.33"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+webkit2gtk = { version = "3", features = ["v2_34"] }
+
 [target.'cfg(unix)'.dependencies]
 pyroscope = { version = "2.1", features = ["backend-pprof-rs"], optional = true }
 
 [dev-dependencies]
 rsa = { version = "0.9", features = ["pem"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

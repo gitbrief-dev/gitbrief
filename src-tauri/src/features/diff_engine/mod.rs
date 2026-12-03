@@ -7,7 +7,7 @@ mod tests;
 
 use crate::contracts::{AppError, DiffRequest, FullFileDiff, ModuleDiffStream};
 
-use self::git_source::{collect_changed_files, target_kind_label, FilePayload, LoadedFileDiff};
+use self::git_source::{for_each_changed_file, target_kind_label, FilePayload, LoadedFileDiff};
 use self::line_diff::diff_file_lines;
 use self::stream_builder::build_module_stream;
 
@@ -28,7 +28,12 @@ use self::stream_builder::build_module_stream;
     )
 )]
 pub async fn get_module_diff(request: DiffRequest) -> Result<ModuleDiffStream, AppError> {
-    let stream = crate::run_blocking(move || get_module_diff_sync(request)).await?;
+    let stream = crate::run_blocking(move || {
+        let res = get_module_diff_sync(request);
+        crate::memory::maybe_trim_after_heavy_command();
+        res
+    })
+    .await?;
     let span = tracing::Span::current();
     span.record("file_count", stream.files.len());
     span.record("total_rows", stream.total_rows);
@@ -51,11 +56,11 @@ pub async fn get_module_diff(request: DiffRequest) -> Result<ModuleDiffStream, A
     )
 )]
 pub fn get_module_diff_sync(request: DiffRequest) -> Result<ModuleDiffStream, AppError> {
-    let loaded_files = collect_changed_files(&request)?;
-    let full_files = loaded_files
-        .into_iter()
-        .map(|loaded| compute_full_file_diff(loaded, request.ignore_whitespace))
-        .collect();
+    let ignore_whitespace = request.ignore_whitespace;
+    let mut full_files = Vec::new();
+    for_each_changed_file(&request, |loaded| {
+        full_files.push(compute_full_file_diff(loaded, ignore_whitespace));
+    })?;
 
     let stream = build_module_stream(request.target, full_files);
 

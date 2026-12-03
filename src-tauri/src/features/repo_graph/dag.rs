@@ -107,7 +107,7 @@ pub(crate) fn walk_dag_commits_via_git_log(
             "--max-count",
             &max_fetch.to_string(),
             "-z",
-            "--format=%H%x1f%P%x1f%at%x1f%an%x1f%ae%x1f%s%x1f%b",
+            "--format=%H%x1f%P%x1f%at%x1f%an%x1f%ae%x1f%s",
         ])
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("LC_ALL", "C")
@@ -150,25 +150,15 @@ pub(crate) fn walk_dag_commits_via_git_log(
     let stats_started = Instant::now();
 
     for record in records {
-        let mut parts = record.splitn(7, '\x1f');
-        let (
-            Some(oid_str),
-            Some(parents_str),
-            Some(at_str),
-            Some(an),
-            Some(ae),
-            Some(subj),
-            Some(body),
-        ) = (
+        let mut parts = record.splitn(6, '\x1f');
+        let (Some(oid_str), Some(parents_str), Some(at_str), Some(an), Some(ae), Some(subj)) = (
             parts.next(),
             parts.next(),
             parts.next(),
             parts.next(),
             parts.next(),
             parts.next(),
-            parts.next(),
-        )
-        else {
+        ) else {
             return Ok(None);
         };
 
@@ -238,7 +228,8 @@ pub(crate) fn walk_dag_commits_via_git_log(
             oid: oid_trimmed.to_string(),
             short_oid,
             message_subject: subj.trim_end_matches(['\r', '\n']).to_string(),
-            message_body: body.trim().to_string(),
+            // Commit bodies are loaded on demand via `get_commit_detail` to keep graph snapshots lean.
+            message_body: String::new(),
             author_name,
             author_email: ae.to_string(),
             committed_at: format_unix_utc(timestamp),
@@ -349,7 +340,10 @@ pub(crate) fn walk_dag_commits_revwalk(
         };
 
         total_changed_files += u64::from(stats.changed_files_count);
-        commits.push(build_commit_node(&commit, stats, Vec::new(), 0));
+        let mut node = build_commit_node(&commit, stats, Vec::new(), 0);
+        // Commit bodies are loaded on demand via `get_commit_detail` to keep graph snapshots lean.
+        node.message_body.clear();
+        commits.push(node);
     }
 
     let span = tracing::Span::current();

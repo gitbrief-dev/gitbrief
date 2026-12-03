@@ -89,6 +89,13 @@ export const commands = {
 	setAgentHookPolicy: (request: SetAgentHookPolicyRequest, options?: InvokeOptions) => __TAURI_INVOKE<AgentBotStatus_Serialize>("set_agent_hook_policy", { request }, options),
 	pushBranchAsBot: (repoPath: string, options?: InvokeOptions) => __TAURI_INVOKE<GitSyncResult>("push_branch_as_bot", { repoPath }, options),
 	createPullRequestAsBot: (request: CreateBotPullRequestRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<CreateBotPullRequestResult>("create_pull_request_as_bot", { request }, options),
+	/**
+	 *  Explicitly release idle backend caches, WebView resource caches, and allocator pages.
+	 * 
+	 *  Called by the frontend when leaving heavy views (Diff -> Graph), switching repositories,
+	 *  closing heavy overlays, or when the window becomes hidden/idle.
+	 */
+	releaseIdleMemory: (reason: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("release_idle_memory", { reason }, options),
 };
 
 /* Types */

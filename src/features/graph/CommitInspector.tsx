@@ -11,7 +11,7 @@ import {
   Sparkles,
   Tag,
 } from "lucide-react";
-import { type FormEvent, useEffect, useState } from "react";
+import { type FormEvent, useEffect, useRef, useState } from "react";
 import type {
   ChangedModuleSummary,
   CommitDetail,
@@ -167,6 +167,7 @@ export function CommitInspector({
   mutationBusy = false,
 }: CommitInspectorProps) {
   const [copiedSha, setCopiedSha] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [activeActionForm, setActiveActionForm] = useState<"branch" | "tag" | null>(null);
   const [branchName, setBranchName] = useState("");
   const [checkoutNewBranch, setCheckoutNewBranch] = useState(true);
@@ -175,9 +176,22 @@ export function CommitInspector({
 
   useEffect(() => {
     void selectedCommit?.oid;
+    if (copyTimerRef.current) {
+      clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
     setCopiedSha(false);
     setActiveActionForm(null);
   }, [selectedCommit?.oid]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   if (!open) {
     return (
@@ -259,12 +273,17 @@ export function CommitInspector({
       if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
         await navigator.clipboard.writeText(selectedCommit.oid);
       }
-      setCopiedSha(true);
-      setTimeout(() => setCopiedSha(false), 2000);
     } catch {
-      setCopiedSha(true);
-      setTimeout(() => setCopiedSha(false), 2000);
+      // Clipboard API may be unavailable in test environments.
     }
+    setCopiedSha(true);
+    if (copyTimerRef.current) {
+      clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = setTimeout(() => {
+      copyTimerRef.current = null;
+      setCopiedSha(false);
+    }, 2000);
   };
 
   const handleBranchSubmit = async (e: FormEvent) => {
@@ -408,9 +427,9 @@ export function CommitInspector({
               <h3 className="text-[13.5px] font-semibold leading-snug text-[var(--gb-fg)]">
                 {selectedCommit.message_subject}
               </h3>
-              {selectedCommit.message_body && (
+              {(commitDetail?.commit.message_body || selectedCommit.message_body) && (
                 <p className="whitespace-pre-wrap text-xs leading-relaxed text-[var(--gb-muted)]">
-                  {selectedCommit.message_body}
+                  {commitDetail?.commit.message_body || selectedCommit.message_body}
                 </p>
               )}
               <div className="flex items-center justify-between pt-1 text-xs text-[var(--gb-muted)]">

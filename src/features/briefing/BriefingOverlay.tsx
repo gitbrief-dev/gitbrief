@@ -242,7 +242,7 @@ export function BriefingOverlay({
         aria-label="背景をクリックして閉じる"
         tabIndex={-1}
         onClick={onClose}
-        className="fixed inset-0 bg-black/60 backdrop-blur-xs"
+        className="fixed inset-0 bg-black/70"
       />
       <div className="relative z-10 flex max-h-full w-full max-w-3xl flex-col overflow-hidden rounded-xl border border-[var(--gb-primary)]/50 bg-[var(--gb-surface)] text-[var(--gb-fg)] shadow-2xl">
         {/* Overlay Header */}

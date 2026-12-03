@@ -25,6 +25,12 @@ use self::model::{
 
 pub use self::whisper::WhisperVoiceAdapter;
 
+/// Release idle voice model context and stale download coordinator status.
+pub(crate) fn release_idle_voice_resources() -> bool {
+    global_coordinator().clear_idle_state();
+    WhisperVoiceAdapter::release_cached_context()
+}
+
 /// Abstraction for local speech-to-text engines with code-symbol initial_prompt.
 pub trait VoiceAdapter: Send + Sync {
     fn transcribe_wav_bytes(
@@ -87,7 +93,12 @@ pub async fn transcribe_audio(
     audio_path: String,
     initial_prompt: Option<String>,
 ) -> Result<TranscriptionResult, AppError> {
-    crate::run_blocking(move || transcribe_audio_sync(&app, audio_path, initial_prompt)).await
+    crate::run_blocking(move || {
+        let res = transcribe_audio_sync(&app, audio_path, initial_prompt);
+        let _ = crate::memory::maybe_trim_after_heavy_command();
+        res
+    })
+    .await
 }
 
 pub(crate) fn transcribe_audio_sync(
@@ -127,8 +138,12 @@ pub async fn transcribe_audio_base64(
     wav_base64: String,
     initial_prompt: Option<String>,
 ) -> Result<TranscriptionResult, AppError> {
-    crate::run_blocking(move || transcribe_audio_base64_sync(&app, wav_base64, initial_prompt))
-        .await
+    crate::run_blocking(move || {
+        let res = transcribe_audio_base64_sync(&app, wav_base64, initial_prompt);
+        let _ = crate::memory::maybe_trim_after_heavy_command();
+        res
+    })
+    .await
 }
 
 pub(crate) fn transcribe_audio_base64_sync(
@@ -202,8 +217,12 @@ pub async fn stop_and_transcribe_voice(
     recording_id: String,
     initial_prompt: Option<String>,
 ) -> Result<TranscriptionResult, AppError> {
-    crate::run_blocking(move || stop_and_transcribe_voice_sync(&app, recording_id, initial_prompt))
-        .await
+    crate::run_blocking(move || {
+        let res = stop_and_transcribe_voice_sync(&app, recording_id, initial_prompt);
+        let _ = crate::memory::maybe_trim_after_heavy_command();
+        res
+    })
+    .await
 }
 
 pub(crate) fn stop_and_transcribe_voice_sync(

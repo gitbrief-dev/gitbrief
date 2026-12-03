@@ -134,8 +134,8 @@ export interface FlattenedDiffResult {
   items: FlattenedDiffItem[];
   changeBlocks: ChangeBlock[];
   fileStartVirtualIndex: ReadonlyMap<string, number>;
-  streamRowToVirtualIndex: number[];
-  virtualIndexToStreamRow: number[];
+  streamRowToVirtualIndex: Int32Array;
+  virtualIndexToStreamRow: Int32Array;
   totalStreamRows: number;
   hiddenLineCount: number;
 }
@@ -253,12 +253,13 @@ export function getSplitRowCells(row: SplitDiffRow): SplitRowCells {
   const rightLineNo = row.right_line_no ?? null;
   const isLeftHatched = row.kind === "insert" || (row.kind !== "context" && leftLineNo === null);
   const isRightHatched = row.kind === "delete" || (row.kind !== "context" && rightLineNo === null);
+  const rightText = row.kind === "context" ? row.right_text || row.left_text : row.right_text;
 
   return {
     leftLineNo,
     rightLineNo,
     leftText: row.left_text,
-    rightText: row.right_text,
+    rightText,
     leftTokens: row.left_tokens,
     rightTokens: row.right_tokens,
     isLeftHatched,
@@ -356,19 +357,19 @@ export function flattenDiffStream(
   const items: FlattenedDiffItem[] = [];
   const changeBlocks: ChangeBlock[] = [];
   const fileStartVirtualIndex = new Map<string, number>();
-  const virtualIndexToStreamRow: number[] = [];
+  const virtualIndexToStreamRowBuf: number[] = [];
 
   let runningStreamRows = 0;
   for (const file of stream.files) {
     runningStreamRows += file.rows.length;
   }
   const totalStreamRows = Math.max(stream.total_rows, runningStreamRows);
-  const streamRowToVirtualIndex = new Array<number>(totalStreamRows).fill(-1);
+  const streamRowToVirtualIndex = new Int32Array(totalStreamRows).fill(-1);
 
   const pushItem = (item: FlattenedDiffItem, mapStreamRows?: readonly number[]) => {
     const virtualIndex = items.length;
     items.push(item);
-    virtualIndexToStreamRow.push(item.streamRowIndex);
+    virtualIndexToStreamRowBuf.push(item.streamRowIndex);
     if (mapStreamRows) {
       for (const sr of mapStreamRows) {
         if (sr >= 0 && sr < streamRowToVirtualIndex.length && streamRowToVirtualIndex[sr] === -1) {
@@ -381,11 +382,12 @@ export function flattenDiffStream(
 
   let fileStreamStart = 0;
 
-  for (const file of stream.files) {
+  for (let fileIndex = 0; fileIndex < stream.files.length; fileIndex += 1) {
+    const file = stream.files[fileIndex];
     fileStartVirtualIndex.set(file.path, items.length);
     pushItem({
       kind: "file-header",
-      id: `hdr:${file.path}`,
+      id: `hdr:${fileIndex}`,
       file,
       streamRowIndex: fileStreamStart,
     });
@@ -394,7 +396,7 @@ export function flattenDiffStream(
       const blockNumber = changeBlocks.length + 1;
       const vIdx = pushItem({
         kind: "binary-notice",
-        id: `bin:${file.path}`,
+        id: `bin:${fileIndex}`,
         file,
         streamRowIndex: fileStreamStart,
         changeBlockIndex: blockNumber,
@@ -415,7 +417,7 @@ export function flattenDiffStream(
     if (file.rows.length === 0) {
       pushItem({
         kind: "empty-file-notice",
-        id: `empty:${file.path}`,
+        id: `empty:${fileIndex}`,
         file,
         streamRowIndex: fileStreamStart,
       });
@@ -433,7 +435,7 @@ export function flattenDiffStream(
         pushItem(
           {
             kind: "collapsed-hunk",
-            id: `hunk:${slice.hunkId}`,
+            id: `hunk:${fileIndex}:${slice.start}:${slice.end}`,
             hunkId: slice.hunkId,
             file,
             hiddenCount: slice.end - slice.start,
@@ -449,6 +451,7 @@ export function flattenDiffStream(
       if (layoutMode === "split") {
         emitSplitSlice(
           file,
+          fileIndex,
           slice.start,
           slice.end,
           fileStreamStart,
@@ -457,7 +460,15 @@ export function flattenDiffStream(
           pushItem,
         );
       } else {
-        emitUnifiedSlice(file, slice.start, slice.end, fileStreamStart, changeBlocks, pushItem);
+        emitUnifiedSlice(
+          file,
+          fileIndex,
+          slice.start,
+          slice.end,
+          fileStreamStart,
+          changeBlocks,
+          pushItem,
+        );
       }
     }
 
@@ -478,7 +489,7 @@ export function flattenDiffStream(
     changeBlocks,
     fileStartVirtualIndex,
     streamRowToVirtualIndex,
-    virtualIndexToStreamRow,
+    virtualIndexToStreamRow: Int32Array.from(virtualIndexToStreamRowBuf),
     totalStreamRows,
     hiddenLineCount,
   };
@@ -486,6 +497,7 @@ export function flattenDiffStream(
 
 function emitSplitSlice(
   file: FullFileDiff,
+  fileIndex: number,
   start: number,
   end: number,
   fileStreamStart: number,
@@ -505,7 +517,7 @@ function emitSplitSlice(
       pushItem(
         {
           kind: "split-row",
-          id: `s:${file.path}:${row.row_index}`,
+          id: `s:${fileIndex}:${row.row_index}`,
           file,
           row,
           streamRowIndex,
@@ -522,7 +534,7 @@ function emitSplitSlice(
       const vIdx = pushItem(
         {
           kind: "split-row",
-          id: `s:${file.path}:${row.row_index}`,
+          id: `s:${fileIndex}:${row.row_index}`,
           file,
           row,
           streamRowIndex,
@@ -550,7 +562,7 @@ function emitSplitSlice(
       pushItem(
         {
           kind: "split-row",
-          id: `s:${file.path}:${row.row_index}`,
+          id: `s:${fileIndex}:${row.row_index}`,
           file,
           row,
           streamRowIndex,
@@ -564,6 +576,7 @@ function emitSplitSlice(
 
 function emitUnifiedSlice(
   file: FullFileDiff,
+  fileIndex: number,
   start: number,
   end: number,
   fileStreamStart: number,
@@ -578,7 +591,7 @@ function emitUnifiedSlice(
       pushItem(
         {
           kind: "unified-row",
-          id: `u:${file.path}:${row.row_index}:c`,
+          id: `u:${fileIndex}:${row.row_index}:c`,
           file,
           row,
           side: "context",
@@ -621,7 +634,7 @@ function emitUnifiedSlice(
       const vIdx = pushItem(
         {
           kind: "unified-row",
-          id: `u:${file.path}:${changeRow.row_index}:d`,
+          id: `u:${fileIndex}:${changeRow.row_index}:d`,
           file,
           row: changeRow,
           side: "delete",
@@ -651,7 +664,7 @@ function emitUnifiedSlice(
       const vIdx = pushItem(
         {
           kind: "unified-row",
-          id: `u:${file.path}:${changeRow.row_index}:i`,
+          id: `u:${fileIndex}:${changeRow.row_index}:i`,
           file,
           row: changeRow,
           side: "insert",
@@ -683,7 +696,7 @@ function emitUnifiedSlice(
   }
 }
 
-function fillUnmappedStreamRows(mapping: number[], totalItems: number): void {
+function fillUnmappedStreamRows(mapping: Int32Array, totalItems: number): void {
   if (mapping.length === 0) return;
   let lastValid = 0;
   for (let i = 0; i < mapping.length; i++) {
@@ -1033,7 +1046,7 @@ export function extractSelectedLinesText(
       if (row.kind === "delete") continue;
       const lineNo = row.right_line_no ?? null;
       if (lineNo !== null && lineNo >= startLine && lineNo <= endLine) {
-        lines.push(row.right_text);
+        lines.push(row.kind === "context" ? row.right_text || row.left_text : row.right_text);
       }
     }
   }
@@ -1135,24 +1148,36 @@ export function changedModulesToCatalog(modules: readonly ChangedModuleSummary[]
 }
 
 /**
- * Merges loaded `FullFileDiff` entries (with real additions/deletions/line counts)
- * into an existing lightweight catalog without dropping unloaded files.
+ * Strips full row arrays from a `FullFileDiff` so sidebar catalogs retain only lightweight
+ * file metadata and never accumulate previously opened file contents in memory.
+ */
+export function toCatalogSkeleton(file: FullFileDiff): FullFileDiff {
+  if (file.rows.length === 0) return file;
+  return {
+    ...file,
+    rows: [],
+  };
+}
+
+/**
+ * Merges loaded `FullFileDiff` metadata (additions/deletions/line counts) into an existing
+ * lightweight catalog while stripping `rows` so previously viewed files can be garbage collected.
  */
 export function mergeLoadedFilesIntoCatalog(
   catalog: readonly FullFileDiff[],
   loadedFiles: readonly FullFileDiff[],
 ): FullFileDiff[] {
-  if (catalog.length === 0) return [...loadedFiles];
-  if (loadedFiles.length === 0) return [...catalog];
+  if (catalog.length === 0) return loadedFiles.map(toCatalogSkeleton);
+  if (loadedFiles.length === 0) return catalog.map(toCatalogSkeleton);
   const byPath = new Map(loadedFiles.map((file) => [file.path, file]));
   let changed = false;
   const merged = catalog.map((item) => {
     const loaded = byPath.get(item.path);
-    if (!loaded) return item;
+    if (!loaded) return toCatalogSkeleton(item);
     changed = true;
-    return loaded;
+    return toCatalogSkeleton(loaded);
   });
-  return changed ? merged : [...catalog];
+  return changed ? merged : catalog.map(toCatalogSkeleton);
 }
 
 /**

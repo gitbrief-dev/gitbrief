@@ -156,7 +156,6 @@ pub(crate) trait GitHubAppApi: Send + Sync {
 
 pub(crate) struct ReqwestGitHubAppApi {
     base_url: String,
-    client: reqwest::blocking::Client,
 }
 
 impl Default for ReqwestGitHubAppApi {
@@ -171,15 +170,18 @@ impl ReqwestGitHubAppApi {
     }
 
     pub(crate) fn with_base_url(base_url: &str) -> Self {
-        let client = reqwest::blocking::Client::builder()
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(30))
-            .build()
-            .unwrap_or_else(|_| reqwest::blocking::Client::new());
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
-            client,
         }
+    }
+
+    fn build_ephemeral_client() -> Result<reqwest::blocking::Client, GitHubApiError> {
+        reqwest::blocking::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(30))
+            .pool_max_idle_per_host(0)
+            .build()
+            .map_err(|err| GitHubApiError::Transport(err.to_string()))
     }
 
     fn send_json<T: for<'de> Deserialize<'de>>(
@@ -190,9 +192,9 @@ impl ReqwestGitHubAppApi {
         body_json: Option<String>,
         secrets_to_redact: &[&str],
     ) -> Result<T, GitHubApiError> {
+        let client = Self::build_ephemeral_client()?;
         let url = format!("{}{}", self.base_url, path);
-        let mut req = self
-            .client
+        let mut req = client
             .request(method, &url)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", GH_API_VERSION)

@@ -70,6 +70,14 @@ pub async fn open_agent_installation(url: String) -> Result<(), AppError> {
 
 pub const MANIFEST_READY_EVENT: &str = "agent-auth://manifest-ready";
 
+/// Drop expired in-memory installation tokens during idle memory cleanup.
+pub(crate) fn prune_idle_token_cache() -> usize {
+    let Ok(now_secs) = current_unix_secs() else {
+        return 0;
+    };
+    global_token_cache().prune_expired_in_memory(now_secs)
+}
+
 const BOT_GIT_PUSH_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[tauri::command]

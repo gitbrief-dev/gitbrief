@@ -591,3 +591,33 @@ fn commit_graph_git_log_walker_matches_revwalk_on_multi_branch_dag() {
     assert_eq!(paged.commits.len(), 2);
     assert!(paged.has_more);
 }
+
+#[test]
+fn graph_snapshot_omits_message_body_while_commit_detail_preserves_it() {
+    let guard = TempRepoGuard::new("snapshot-body-omit");
+    let repo = init_test_repo(&guard);
+    let full_msg =
+        "feat: add lean graph snapshot\n\nDetailed body text kept only in commit detail.";
+    write_and_stage_bytes(&repo, "README.md", b"hello\n");
+    let oid = commit_index(&repo, full_msg, &[], 1_700_000_000);
+    repo.branch("main", &repo.find_commit(oid).unwrap(), true)
+        .unwrap();
+    repo.set_head("refs/heads/main").unwrap();
+
+    let snapshot = get_graph_snapshot_sync(guard.path_str(), 10).expect("snapshot");
+    assert_eq!(snapshot.commits.len(), 1);
+    assert_eq!(
+        snapshot.commits[0].message_subject,
+        "feat: add lean graph snapshot"
+    );
+    assert!(
+        snapshot.commits[0].message_body.is_empty(),
+        "graph snapshot should omit commit bodies to keep resident memory low"
+    );
+
+    let detail = get_commit_detail_sync(guard.path_str(), oid.to_string()).expect("commit detail");
+    assert_eq!(
+        detail.commit.message_body,
+        "Detailed body text kept only in commit detail."
+    );
+}

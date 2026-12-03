@@ -944,3 +944,39 @@ fn filters_handle_literal_bracket_paths_module_prefix_and_working_tree() {
     assert_eq!(wt_single.files[0].status, FileChangeStatus::Added);
     assert_eq!(wt_single.files[0].path, "app/jobs/[id]/draft.tsx");
 }
+
+#[test]
+fn context_rows_omit_duplicate_right_text_when_identical() {
+    let mut temp = TempRepo::new("context-dedup");
+    temp.write_file("src/a.rs", b"fn a() {}\nfn b() {}\nfn c() {}\n");
+    temp.stage_all();
+    temp.commit("initial");
+
+    temp.write_file("src/a.rs", b"fn a() {}\nfn b_changed() {}\nfn c() {}\n");
+    temp.stage_all();
+    let head = temp.commit("modify middle line");
+
+    let stream = get_module_diff_sync(DiffRequest {
+        repo_path: temp.path_str(),
+        target: DiffTarget::Commit { oid: head },
+        module_filter: None,
+        file_filter: Some("src/a.rs".to_string()),
+        ignore_whitespace: false,
+    })
+    .expect("context dedup diff");
+
+    let rows = &stream.files[0].rows;
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].kind, DiffRowKind::Context);
+    assert_eq!(rows[0].left_text, "fn a() {}");
+    assert!(
+        rows[0].right_text.is_empty(),
+        "identical context line should omit duplicate right_text"
+    );
+    assert_eq!(rows[1].kind, DiffRowKind::Modify);
+    assert_eq!(rows[1].left_text, "fn b() {}");
+    assert_eq!(rows[1].right_text, "fn b_changed() {}");
+    assert_eq!(rows[2].kind, DiffRowKind::Context);
+    assert_eq!(rows[2].left_text, "fn c() {}");
+    assert!(rows[2].right_text.is_empty());
+}

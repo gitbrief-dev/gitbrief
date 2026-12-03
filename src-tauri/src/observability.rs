@@ -119,7 +119,7 @@ fn build_otel_providers(
     SdkMeterProvider,
 )> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+        .worker_threads(1)
         .enable_all()
         .build()
         .ok()?;
@@ -233,7 +233,9 @@ pub fn init(app_data_dir: Option<&Path>, service_name: &str) -> ObservabilityGua
     let log_dir = default_log_dir(app_data_dir);
     let file_guard = if std::fs::create_dir_all(&log_dir).is_ok() {
         let file_appender = tracing_appender::rolling::daily(&log_dir, "gitbrief.log");
-        let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
+        let (non_blocking, guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
+            .buffered_lines_limit(256)
+            .finish(file_appender);
         Some((non_blocking, guard))
     } else {
         None
