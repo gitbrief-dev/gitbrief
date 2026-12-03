@@ -2210,6 +2210,8 @@ export function App() {
       )}
 
       <PrCompletionModal
+        key={`${repo?.path ?? ""}:${activeCompletionPr?.number ?? 0}`}
+        effort={effort}
         isOpen={prCompletionOpen}
         onClose={() => setPrCompletionOpen(false)}
         repoPath={repo?.path ?? null}
