@@ -47,10 +47,14 @@ const LINUX_DEFAULT_ENV_VARS: &[(&str, &str)] = &[
     ("MALLOC_MMAP_THRESHOLD_", "16384"),
     ("MALLOC_TRIM_THRESHOLD_", "16384"),
     // Continuously scavenge freed libpas/bMalloc pages and tune JSC GC to a 64 MiB RAM budget.
+    // Enable Baseline JIT only (DFG/FTL off) so virtualized Diff scrolling stays smooth while
+    // keeping executable JIT footprint around ~2 MiB and resident PrivDirty under 100 MiB.
     ("JSC_libpasScavengeContinuously", "1"),
     ("JSC_forceRAMSize", "67108864"),
     ("JSC_criticalGCMemoryThreshold", "0.5"),
-    ("JSC_useJIT", "0"),
+    ("JSC_useJIT", "1"),
+    ("JSC_useDFGJIT", "0"),
+    ("JSC_useFTLJIT", "0"),
     ("JSC_useWasm", "0"),
     ("JSC_numberOfGCMarkers", "2"),
 ];
@@ -408,5 +412,14 @@ mod tests {
         assert!(LINUX_DEFAULT_ENV_VARS
             .iter()
             .any(|(k, v)| *k == "JSC_forceRAMSize" && *v == "67108864"));
+        assert!(LINUX_DEFAULT_ENV_VARS
+            .iter()
+            .any(|(k, v)| *k == "JSC_useJIT" && *v == "1"));
+        assert!(LINUX_DEFAULT_ENV_VARS
+            .iter()
+            .any(|(k, v)| *k == "JSC_useDFGJIT" && *v == "0"));
+        assert!(LINUX_DEFAULT_ENV_VARS
+            .iter()
+            .any(|(k, v)| *k == "JSC_useFTLJIT" && *v == "0"));
     }
 }
