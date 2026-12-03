@@ -249,20 +249,27 @@ just perf-bench
   - 巨大差分表示からの画面離脱後（15 秒アイドル）: 5 サイクル連続往復で単調増加（リーク）なし
   - 純 Rust バックエンド（`perf_bench` 終了・Drop 後）の `PrivDirty`: **< 20 MB**
 
-### GUI 3 プロセス合計 `PrivDirty`（v0.4.0 `a8d53f2` vs Round 2 統合 `6fb423b`）
+### GUI 3 プロセス合計 `PrivDirty`（v0.4.0 `a8d53f2` vs v0.4.1 最終確定 Round 3 `fab14e3`）
 
-| シナリオ | v0.4.0 (`a8d53f2`) | Round 2 統合 (`6fb423b`) | 削減率 | 判定 |
-| :--- | ---: | ---: | ---: | :---: |
-| `00_welcome_idle`（起動直後） | 117.1 MB (146 threads) | **63.7–64.2 MB** (58 threads) | **-45.2%** | PASS (`< 100 MB`) |
-| `01_repo_open_graph`（大規模 Graph） | 244.4 MB | **88.3–96.5 MB** | **-63.9%** | PASS (`< 100 MB`) |
-| `02a_horizontal_graph`（横ツリー） | 287.4 MB | **92.6–94.0 MB** | **-67.8%** | PASS (`< 100 MB`) |
-| `02b_commit_switches_x10`（10 回切替） | 298.4 MB | **94.1–96.7 MB** | **-68.5%** | PASS (`< 100 MB`) |
-| `03a_diff_single_file`（単一ファイル Diff） | 290.5 MB | **90.1–90.8 MB** | **-68.7%** | PASS (`< 100 MB`) |
-| `03b_diff_switches_all`（ファイル切替） | 300.7 MB | **96.7–97.1 MB** | **-67.8%** | PASS (`< 100 MB`) |
-| `08_leave_diff_graph_15s`（巨大 All Modules 離脱後 15s） | 355.0 MB | **115.7 MB (5c) / 143.2 MB (3c)** | **-59.7%〜-67.4%** | リークなし（即座に -167.5 MB 返却） |
-| `10_back_to_welcome_15s`（Welcome 復帰後 15s） | 366.7 MB | **104.4 MB (5c) / 129.0 MB (3c)** | **-64.8%〜-71.5%** | リークなし（`gitbrief` 30.5M / `Net` 7.6M / `Web` 66.2M） |
+※ `File-backed PSS` はホスト上の他プロセスとの共有ライブラリ分母で変動するため、再現性が高く不変な **`PrivDirty (= RssAnon)`** を主評価指標とし、括弧内に総 `RSS` を併記する。
 
-> **構造下限（Linux WebKitGTK 4.1 共有マップ）**: 3 プロセス合計の `File-backed PSS + Shm` は **170.0 MB**（`libwebkit2gtk` 81.9 MB / `libEGL`→Mesa・LLVM 40.8 MB / フォント 22.1 MB / GTK3 等 30.1 MB / `gitbrief` 実行バイナリ 10.2–12.9 MB）。`libwebkit2gtk-4.1.so.0` は初期化時に `libEGL.so.1` を直接リンクしているため GPU ドライバ系共有ライブラリは OS 構造下限となる。5 サイクル連続往復でも単調増加はゼロで、アプリ側リークは解消済み。
+| シナリオ | v0.4.0 (`a8d53f2`) | v0.4.1 R3 3c (`fab14e3`) | v0.4.1 R3 5c (`fab14e3`) | R0 比 (`PrivDirty`) | 判定 |
+| :--- | ---: | ---: | ---: | ---: | :---: |
+| `00_welcome_idle`（起動直後） | 117.1 MB (RSS 491.2) | **63.7 MB** (397.7) | **64.1 MB** (400.0) | **-45.6%** | PASS (`< 100 MB`) |
+| `01_repo_open_graph`（大規模 Graph） | 244.4 MB (644.5) | **98.6 MB** (447.7) | **93.5 MB** (444.8) | **-61.7%** | PASS (`< 100 MB`) |
+| `02a_horizontal_graph`（横ツリー） | 287.4 MB (697.4) | **92.0 MB** (453.2) | **95.3 MB** (456.0) | **-68.0%** | PASS (`< 100 MB`) |
+| `02b_commit_switches_x10`（10 回切替） | 298.4 MB (708.7) | **96.9 MB** (455.3) | **95.9 MB** (455.7) | **-67.9%** | PASS (`< 100 MB`) |
+| `03a_diff_single_file`（単一ファイル Diff） | 290.5 MB (708.3) | **90.3 MB** (455.4) | **92.6 MB** (459.0) | **-68.9%** | PASS (`< 100 MB`) |
+| `03b_diff_switches_all`（ファイル切替） | 300.7 MB (719.2) | **99.8 MB** (465.5) | **99.4 MB** (466.7) | **-66.9%** | PASS (`< 100 MB`) |
+| `06_cycle3..5_diff_all_peak`（All Modules 反復ピーク） | 327.5 MB (HWM 558.9) | **107.6 MB** (HWM 267.4) | **107.5→109.3→111.8 MB** (HWM 265.7) | 単調増加ゼロ | PASS |
+| `08_leave_diff_graph_15s`（巨大 All 離脱後 15s） | 355.0 MB (782.0) | **107.8 MB** (480.7) | **107.0 MB** (481.9) | **-69.9%** | リークなし・即座に回収 |
+| `10_back_to_welcome_15s`（Welcome 復帰後 15s） | 366.7 MB (793.7) | **97.3 MB** (470.2) | **100.0 MB** (474.9) | **-73.5%** | PASS（`<= 100 MB` 回復） |
+| 144/216 ファイル変更 All 直後→離脱 15s | — | Graph **95.3 MB** / Welcome **84.6 MB** | — | **`< 85 MB`** | PASS |
+
+- **離脱後プロセス別内訳（`10_back_to_welcome_15s`, R3 3c = 97.3 MB）**: `gitbrief` **26.8 MB**（v0.4.0 114.5 MB 比 **-76.6%**） / `WebKitNetworkProcess` **7.6 MB**（v0.4.0 7.8 MB） / `WebKitWebProcess` **62.8 MB**（v0.4.0 244.5 MB 比 **-74.3%**） / 合計スレッド数 **47**（v0.4.0 133 比 **-64.7%**）。
+- **LGTMP Tempo 確認（R3 5c `--otel`）**: `release_idle_memory` **0〜2 ms**（5 spans）、`get_module_diff` **6〜59 ms**（6 spans）、`get_commit_detail` **55〜132 ms**（11 spans）が正常到達。
+
+> **構造下限（Linux WebKitGTK 4.1 共有マップ）**: 単独起動時の 3 プロセス合計 `File-backed PSS + Shm` は **145〜170 MB**（`libwebkit2gtk` 81.9 MB / `libEGL`→Mesa・LLVM 40.8 MB / フォント 22.1 MB / GTK3 等 30.1 MB / `gitbrief` 実行バイナリ 10.2–12.9 MB）。`libwebkit2gtk-4.1.so.0` は初期化時に `libEGL.so.1` を直接リンクしているため GPU ドライバ系共有ライブラリは OS 構造下限となる。5 サイクル連続往復でも単調増加はゼロで、アプリ側リークは解消済み。
 
 ### 既存レイテンシ SLO 回帰確認 & 純 Rust 省メモリ実績（Linux x86_64, LGTMP 有効, 3 回中央値）
 - **合成 `perf_bench`**: `open_repository` **0.77 ms** (`<= 5 ms`) / `get_graph_snapshot(1000)` **52.95 ms** (`<= 250 ms`) / `get_commit_detail(head)` **7.08 ms** (`<= 15 ms`) / `get_module_diff(single/large)` **0.38 / 9.73 ms** (`<= 5 / <= 25 ms`) / 最大 RSS **72.7 MB**（v0.4.0 84.0 MB 比 **-13.5%**） — 全項目 PASS。

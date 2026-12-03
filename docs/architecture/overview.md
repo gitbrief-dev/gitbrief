@@ -70,7 +70,7 @@ gitbrief/
   - **glibc アロケータ制御と OS 返却**: Linux glibc 環境では起動前に `mallopt`（`M_ARENA_MAX=2`, `M_MMAP_THRESHOLD=16 KiB`, `M_TRIM_THRESHOLD=16 KiB`, `M_TOP_PAD=32 KiB`）を適用し、重いバックエンドコマンド完了後にスロットル（500 ms）＋単一フライト末尾（600 ms 後）の `malloc_trim(0)` で解放済みヒープページを OS へ返却する。
   - **libgit2 上限と軽量ランタイム**: `git2::opts` をプロセス起動時に 1 回だけ制限（オブジェクトキャッシュ 4 MiB・Blob 非キャッシュ・Tree 128 KiB・packfile mmap 窓 1 MiB / 上限 16 MiB / 32 ファイル）し、GUI 用 Tokio ランタイムはワーカー 2 スレッド・blocking 上限 8・keep-alive 10 秒へ絞り込んで arena 増殖を防ぐ。`tracing_appender` の非同期バッファも 256 行へ縮小する。
   - **バックエンド機能別の常駐ゼロ化と IPC 圧縮**: Whisper 推論コンテキストは 60 秒アイドルで自動解放、`ReqwestGitHubAppApi` は都度生成のエフェメラルクライアント（`pool_max_idle_per_host(0)`）として接続プール常駐を廃止。Diff 生成はファイル単位ストリーミング（`for_each_changed_file`）＋`Context` 行の重複 `right_text` 省略、`get_graph_snapshot` は一覧で使わない `message_body` を空文字化して IPC/JS ヒープ負荷を抑える。
-  - **明示的解放コマンド（`release_idle_memory`）**: 画面遷移・バックグラウンド化・アイドル時にフロントエンドから呼び出し、Whisper キャッシュ／ダウンロード待機状態／期限切れ認証キャッシュの解放、WebKit キャッシュクリア、`malloc_trim(0)` を一括実行する。
+  - **明示的解放コマンド（`release_idle_memory`）とフロントエンド連携**: 画面遷移・リポジトリ切替・重いモーダル閉鎖・Diff 絞り込み・非表示化の直後に、フロントエンド側（`src/app/idleMemory.ts`）が次フレームの単発 `alternate` Fiber フラッシュ（1 回限り・ループ/常時タイマーなし）で React 内部の前世代参照を上書き解放したうえで、500 ms 後に生成済み IPC 契約 `commands.releaseIdleMemory` を呼び出し、Whisper キャッシュ／ダウンロード待機状態／期限切れ認証キャッシュの解放、WebKit キャッシュクリア、`malloc_trim(0)` を一括実行する。
   - **リリースビルド方針**: `[profile.release]` は `lto = "thin"`, `codegen-units = 1` を設定してコードサイズと実行時 `File PSS` を削減する一方、`--release --features profiling`（Pyroscope CPU Flamegraph）のシンボル解決を損なわないよう無条件 `strip` は入れない。
 
 ## Swarm 並行開発ワーカー分割ガイド
