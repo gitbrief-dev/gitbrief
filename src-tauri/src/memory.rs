@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Once, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -17,6 +17,8 @@ const LIBGIT2_MWINDOW_FILE_LIMIT: usize = 32;
 
 /// Minimum interval between automatic allocator trims after heavy backend commands.
 const AUTO_TRIM_COOLDOWN_MS: u64 = 500;
+/// Delay before running a trailing-edge trim after a burst of heavy commands.
+const TRAILING_TRIM_DELAY: Duration = Duration::from_millis(600);
 
 /// Compact Tokio runtime parameters for the GUI process.
 const TOKIO_WORKER_THREADS: usize = 2;
@@ -30,24 +32,26 @@ static LIBGIT2_OPTS_ONCE: Once = Once::new();
 static COMPACT_TOKIO_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 static PROCESS_START: OnceLock<Instant> = OnceLock::new();
 static LAST_TRIM_MS: AtomicU64 = AtomicU64::new(NEVER_TRIMMED_MS);
+static PENDING_TRAILING_TRIM: AtomicBool = AtomicBool::new(false);
 
 #[cfg(target_os = "linux")]
 const LINUX_DEFAULT_ENV_VARS: &[(&str, &str)] = &[
-    // Avoid DMA-BUF / GPU compositor / Mesa LLVM shader stack in WebKitGTK child processes.
+    // Avoid DMA-BUF / GPU compositor overhead in WebKitGTK child processes.
     ("WEBKIT_DISABLE_DMABUF_RENDERER", "1"),
     ("WEBKIT_DISABLE_COMPOSITING_MODE", "1"),
     ("WEBKIT_SKIA_ENABLE_CPU_RENDERING", "1"),
     ("WEBKIT_SKIA_CPU_PAINTING_THREADS", "1"),
-    // Route WebKit allocations through glibc malloc with bounded arenas and eager OS return.
-    ("Malloc", "1"),
+    // Keep glibc arenas bounded and return >=16 KiB allocations via munmap (do NOT set `Malloc`,
+    // which would disable WebKit's bMalloc/libpas scavenger and pin WebProcess heap pages).
     ("MALLOC_ARENA_MAX", "2"),
-    ("MALLOC_MMAP_THRESHOLD_", "131072"),
-    ("MALLOC_TRIM_THRESHOLD_", "131072"),
-    // Keep JSC responsive while disabling DFG/FTL/Wasm overhead and scaling GC to a lean RAM budget.
-    ("JSC_useDFGJIT", "0"),
-    ("JSC_useFTLJIT", "0"),
+    ("MALLOC_MMAP_THRESHOLD_", "16384"),
+    ("MALLOC_TRIM_THRESHOLD_", "16384"),
+    // Continuously scavenge freed libpas/bMalloc pages and tune JSC GC to a 64 MiB RAM budget.
+    ("JSC_libpasScavengeContinuously", "1"),
+    ("JSC_forceRAMSize", "67108864"),
+    ("JSC_criticalGCMemoryThreshold", "0.5"),
+    ("JSC_useJIT", "0"),
     ("JSC_useWasm", "0"),
-    ("JSC_forceRAMSize", "134217728"),
     ("JSC_numberOfGCMarkers", "2"),
 ];
 
@@ -60,9 +64,9 @@ mod glibc_malloc {
     const M_MMAP_THRESHOLD: c_int = -3;
     const M_ARENA_MAX: c_int = -8;
 
-    const TRIM_THRESHOLD_BYTES: c_int = 128 * 1024;
-    const TOP_PAD_BYTES: c_int = 64 * 1024;
-    const MMAP_THRESHOLD_BYTES: c_int = 128 * 1024;
+    const TRIM_THRESHOLD_BYTES: c_int = 16 * 1024;
+    const TOP_PAD_BYTES: c_int = 32 * 1024;
+    const MMAP_THRESHOLD_BYTES: c_int = 16 * 1024;
     const ARENA_MAX_COUNT: c_int = 2;
 
     extern "C" {
@@ -161,11 +165,13 @@ pub fn trim_allocator_memory() -> bool {
 }
 
 /// Throttled allocator trim intended for the end of heavy backend commands so bursty calls
-/// avoid repeated `malloc_trim` scans while still returning temporary heap spikes promptly.
+/// avoid repeated `malloc_trim` scans while scheduling a single trailing-edge trim to reclaim
+/// memory freed by the last command in a burst.
 pub(crate) fn maybe_trim_after_heavy_command() -> bool {
     let now_ms = elapsed_since_start_ms();
     let prev = LAST_TRIM_MS.load(Ordering::Relaxed);
     if !should_run_throttled_trim(prev, now_ms) {
+        schedule_trailing_trim();
         return false;
     }
     if LAST_TRIM_MS
@@ -175,11 +181,39 @@ pub(crate) fn maybe_trim_after_heavy_command() -> bool {
         let _ = trim_allocator_memory();
         return true;
     }
+    schedule_trailing_trim();
     false
 }
 
 fn should_run_throttled_trim(prev_ms: u64, now_ms: u64) -> bool {
     prev_ms == NEVER_TRIMMED_MS || now_ms.saturating_sub(prev_ms) >= AUTO_TRIM_COOLDOWN_MS
+}
+
+fn schedule_trailing_trim() {
+    if PENDING_TRAILING_TRIM
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let handle = tokio::runtime::Handle::try_current()
+        .ok()
+        .or_else(|| COMPACT_TOKIO_RUNTIME.get().map(|rt| rt.handle().clone()));
+    let Some(handle) = handle else {
+        PENDING_TRAILING_TRIM.store(false, Ordering::Release);
+        return;
+    };
+    let blocking_handle = handle.clone();
+    handle.spawn(async move {
+        tokio::time::sleep(TRAILING_TRIM_DELAY).await;
+        PENDING_TRAILING_TRIM.store(false, Ordering::Release);
+        let _ = blocking_handle
+            .spawn_blocking(|| {
+                let _ = trim_allocator_memory();
+                LAST_TRIM_MS.store(elapsed_since_start_ms(), Ordering::Release);
+            })
+            .await;
+    });
 }
 
 /// Configure WebKitGTK global memory pressure settings before the first WebView is created.
@@ -359,5 +393,20 @@ mod tests {
     fn idle_resource_cleanup_helpers_are_idempotent() {
         let _ = crate::features::voice::release_idle_voice_resources();
         let _ = crate::features::agent_auth::prune_idle_token_cache();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_env_defaults_preserve_bmalloc_scavenger_and_tune_jsc() {
+        assert!(
+            !LINUX_DEFAULT_ENV_VARS.iter().any(|(k, _)| *k == "Malloc"),
+            "setting Malloc disables WebKit's bMalloc/libpas scavenger and pins WebProcess heap"
+        );
+        assert!(LINUX_DEFAULT_ENV_VARS
+            .iter()
+            .any(|(k, v)| *k == "JSC_libpasScavengeContinuously" && *v == "1"));
+        assert!(LINUX_DEFAULT_ENV_VARS
+            .iter()
+            .any(|(k, v)| *k == "JSC_forceRAMSize" && *v == "67108864"));
     }
 }

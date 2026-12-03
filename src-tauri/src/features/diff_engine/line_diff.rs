@@ -63,13 +63,22 @@ pub(crate) fn diff_file_lines(
                 for offset in 0..len {
                     let left_raw = diff.old_slice(old_index + offset).unwrap_or("");
                     let right_raw = diff.new_slice(new_index + offset).unwrap_or("");
+                    let left_stripped = strip_line_ending(left_raw);
+                    let right_stripped = strip_line_ending(right_raw);
+                    // Avoid duplicating identical context lines across IPC; preserve `right_text`
+                    // only when `ignore_whitespace` yields differing text on the right side.
+                    let right_text = if left_stripped == right_stripped {
+                        String::new()
+                    } else {
+                        right_stripped.to_string()
+                    };
                     rows.push(SplitDiffRow {
                         row_index: 0,
                         kind: DiffRowKind::Context,
                         left_line_no: Some((old_index + offset + 1) as u32),
                         right_line_no: Some((new_index + offset + 1) as u32),
-                        left_text: strip_line_ending(left_raw).to_string(),
-                        right_text: strip_line_ending(right_raw).to_string(),
+                        left_text: left_stripped.to_string(),
+                        right_text,
                         left_tokens: Vec::new(),
                         right_tokens: Vec::new(),
                     });
