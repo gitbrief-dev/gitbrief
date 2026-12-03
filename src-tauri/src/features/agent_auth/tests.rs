@@ -2162,3 +2162,148 @@ fn acquire_installation_token_requests_workflows_only_when_granted_on_installati
         ])
     );
 }
+
+#[test]
+fn manifest_server_handles_large_non_utf8_cookies_and_idle_preconnect_sockets() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let guard = TempDirGuard::new("manifest-browser-quirks");
+    let paths = guard.paths();
+    let keypair = generate_test_rsa_key();
+    let browser = Arc::new(MockBrowserLauncher::default());
+
+    let api = Arc::new(MockGitHubAppApi::new(MockGitHubAppApiState {
+        manifest_conversion: Some(Ok(GitHubAppManifestConversion {
+            owner_login: None,
+            id: "778899".to_string(),
+            slug: "gitbrief-agent2".to_string(),
+            html_url: "https://github.com/apps/gitbrief-agent2".to_string(),
+            pem: keypair.pkcs8_pem.clone(),
+        })),
+        viewer_login: Some("dev-user".to_string()),
+        ..Default::default()
+    }));
+
+    let ready_slot: Arc<Mutex<Option<ManifestSetupReadyPayload>>> = Arc::new(Mutex::new(None));
+    let ready_tx = Arc::clone(&ready_slot);
+    let api_thread = Arc::clone(&api);
+    let browser_thread = Arc::clone(&browser);
+    let data_dir = paths.data_dir.clone();
+    let home_dir = paths.home_dir.clone();
+
+    let handle = std::thread::spawn(move || {
+        let p = TestAgentAuthPaths { data_dir, home_dir };
+        let s =
+            SystemSecretStore::with_os_backend(&p, Box::new(FailingOsSecretBackend { kind: None }));
+        let c = TokenCache::new();
+        let ctx = AgentAuthContext {
+            paths: &p,
+            secret_store: &s,
+            cache: &c,
+            api: api_thread.as_ref(),
+        };
+        run_manifest_setup_with_deps(
+            &ctx,
+            browser_thread.as_ref(),
+            &StartManifestSetupRequest {
+                app_name: Some("gitbrief-agent2".to_string()),
+                organization_login: None,
+            },
+            None,
+            Duration::from_secs(10),
+            |payload| {
+                *ready_tx.lock().unwrap() = Some(payload.clone());
+            },
+        )
+    });
+
+    let start_url = loop {
+        if let Some(payload) = ready_slot.lock().unwrap().clone() {
+            break payload.start_url;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let addr = start_url
+        .strip_prefix("http://")
+        .unwrap()
+        .strip_suffix("/start")
+        .unwrap()
+        .to_string();
+
+    // 1. Fetch /start to obtain the generated CSRF state
+    let start_html = reqwest::blocking::get(&start_url)
+        .expect("fetch /start")
+        .text()
+        .expect("read /start body");
+    let state_marker = "state=";
+    let state_start = start_html.find(state_marker).unwrap() + state_marker.len();
+    let state_end = start_html[state_start..].find('"').unwrap() + state_start;
+    let csrf_state = &start_html[state_start..state_end];
+
+    // 2. Open an empty socket and close it immediately (0 bytes), plus keep an idle
+    //    Chrome-style speculative preconnect socket open while sending /callback.
+    {
+        let _closed_immediately = TcpStream::connect(&addr).expect("connect empty socket");
+    }
+    let mut idle_preconnect = TcpStream::connect(&addr).expect("connect idle preconnect");
+    idle_preconnect
+        .set_read_timeout(Some(Duration::from_millis(250)))
+        .unwrap();
+
+    // 3. Send /callback with >24KB of cookies containing raw non-UTF-8 bytes (0xFF, 0xFE)
+    let started_callback = std::time::Instant::now();
+    let mut cb_stream = TcpStream::connect(&addr).expect("connect callback");
+    cb_stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut raw_req = Vec::with_capacity(28 * 1024);
+    raw_req.extend_from_slice(
+        format!(
+            "GET /callback?code=live_code_123&state={csrf_state} HTTP/1.1\r\n\
+             Host: {addr}\r\n\
+             Referer: https://github.com/\r\n\
+             Cookie: legacy_local="
+        )
+        .as_bytes(),
+    );
+    raw_req.extend_from_slice(&[0xFF, 0xFE, 0x80]);
+    raw_req.extend_from_slice(&vec![b'a'; 24 * 1024]);
+    raw_req.extend_from_slice(b"\r\nConnection: close\r\n\r\n");
+    cb_stream.write_all(&raw_req).expect("write raw callback");
+    cb_stream.flush().unwrap();
+
+    let mut resp = String::new();
+    cb_stream
+        .read_to_string(&mut resp)
+        .expect("read callback response");
+    assert!(
+        started_callback.elapsed() < Duration::from_secs(2),
+        "idle preconnect must not stall /callback"
+    );
+    assert!(
+        resp.starts_with("HTTP/1.1 200 OK"),
+        "expected 200 OK even with 24KB non-UTF-8 Cookie header, got: {resp}"
+    );
+    assert!(resp.contains("作成が完了しました"));
+
+    // Idle preconnect socket must not receive 400 Bad Request
+    let mut idle_buf = [0_u8; 64];
+    if let Ok(n) = idle_preconnect.read(&mut idle_buf) {
+        assert_eq!(n, 0, "idle preconnect should close silently without 400");
+    }
+
+    let conv = handle.join().unwrap().expect("manifest setup succeeds");
+    assert_eq!(conv.id, "778899");
+    assert_eq!(conv.slug, "gitbrief-agent2");
+    assert_eq!(
+        api.state.lock().unwrap().manifest_codes_seen,
+        vec!["live_code_123".to_string()]
+    );
+    let saved = AgentBotConfig::load(&paths).unwrap();
+    assert_eq!(saved.app_id.as_deref(), Some("778899"));
+    assert_eq!(
+        saved.bot_actor_login.as_deref(),
+        Some("gitbrief-agent2[bot]")
+    );
+}
