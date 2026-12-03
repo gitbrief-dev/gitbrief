@@ -127,6 +127,11 @@ pub(crate) trait GitHubAppApi: Send + Sync {
     ) -> Result<GitHubAppManifestConversion, GitHubApiError>;
     fn get_app(&self, jwt: &str) -> Result<GitHubAppInfo, GitHubApiError>;
     fn list_installations(&self, jwt: &str) -> Result<Vec<AgentBotInstallation>, GitHubApiError>;
+    fn get_active_org_installation(
+        &self,
+        jwt: &str,
+        organization: &str,
+    ) -> Result<AgentBotInstallation, GitHubApiError>;
     fn get_repo_installation(
         &self,
         jwt: &str,
@@ -285,6 +290,27 @@ impl GitHubAppApi for ReqwestGitHubAppApi {
             &[jwt],
         )?;
         raw.into_iter().map(convert_installation).collect()
+    }
+
+    fn get_active_org_installation(
+        &self,
+        jwt: &str,
+        organization: &str,
+    ) -> Result<AgentBotInstallation, GitHubApiError> {
+        let org = validate_url_segment(organization, "organization")?;
+        let raw: RawInstallation = self.send_json(
+            reqwest::Method::GET,
+            &format!("/orgs/{org}/installation"),
+            Some(jwt),
+            None,
+            &[jwt],
+        )?;
+        if raw.suspended_at.is_some() {
+            return Err(GitHubApiError::InvalidResponse(
+                "組織へのインストールが停止中です。組織の管理者に確認してください。".into(),
+            ));
+        }
+        convert_installation(raw)
     }
 
     fn get_repo_installation(
@@ -468,6 +494,7 @@ struct RawInstallationAccount {
 
 #[derive(Deserialize)]
 struct RawInstallation {
+    suspended_at: Option<String>,
     id: serde_json::Value,
     account: Option<RawInstallationAccount>,
     repository_selection: Option<String>,
@@ -838,6 +865,21 @@ pub(crate) mod mock {
                 .installations
                 .clone()
                 .unwrap_or_else(|| Ok(Vec::new()))
+        }
+
+        fn get_active_org_installation(
+            &self,
+            jwt: &str,
+            organization: &str,
+        ) -> Result<AgentBotInstallation, GitHubApiError> {
+            self.list_installations(jwt)?
+                .into_iter()
+                .find(|installation| {
+                    installation
+                        .account_login
+                        .eq_ignore_ascii_case(organization)
+                })
+                .ok_or_else(|| GitHubApiError::NotFound("missing organization installation".into()))
         }
 
         fn get_repo_installation(

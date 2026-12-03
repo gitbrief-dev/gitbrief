@@ -70,6 +70,8 @@ export const commands = {
 	getAgentBotStatus: (options?: InvokeOptions) => __TAURI_INVOKE<AgentBotStatus_Serialize>("get_agent_bot_status", undefined, options),
 	getAccountBotStatus: (organization: string | null, repoPath: string | null, refresh: boolean, options?: InvokeOptions) => __TAURI_INVOKE<AgentBotStatus_Serialize>("get_account_bot_status", { organization, repoPath, refresh }, options),
 	listBotAccounts: (repoPath: string | null, options?: InvokeOptions) => __TAURI_INVOKE<BotAccounts_Serialize>("list_bot_accounts", { repoPath }, options),
+	listOrganizationBotCandidates: (organization: string, options?: InvokeOptions) => __TAURI_INVOKE<InstalledBotCandidate[]>("list_organization_bot_candidates", { organization }, options),
+	connectSharedBot: (organization: string, request: RegisterManualAppRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<AgentBotStatus_Serialize>("connect_shared_bot", { organization, request }, options),
 	/**  Open the installation flow for a GitHub App without accepting an arbitrary external URL. */
 	openAgentInstallation: (url: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("open_agent_installation", { url }, options),
 	refreshAgentBotStatus: (options?: InvokeOptions) => __TAURI_INVOKE<AgentBotStatus_Serialize>("refresh_agent_bot_status", undefined, options),
@@ -673,6 +675,12 @@ export type HunkWalkthroughGuide = {
 export type InstallCliHooksRequest = {
 	clients: AgentCliClient[],
 	policy: HookExecutionPolicy,
+};
+
+/**  Public identifiers returned for an App installed on the selected organization. */
+export type InstalledBotCandidate = {
+	app_id: string,
+	app_slug: string,
 };
 
 export type KeyStorageBackend = "mac_os_keychain" | "linux_secret_service" | "protected_local_file";

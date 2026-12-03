@@ -1180,6 +1180,7 @@ fn headless_cli_status_test_and_run_inject_env_and_never_leak_token() {
             app_slug: None,
             private_key_pem: keypair.pkcs1_pem.clone(),
         },
+        super::RegistrationPurpose::Setup,
     )
     .unwrap();
 
@@ -1296,6 +1297,7 @@ fn manual_registration_disconnect_policy_and_validation_guards_work() {
             app_slug: None,
             private_key_pem: keypair.pkcs8_pem.clone(),
         },
+        super::RegistrationPurpose::Setup,
     )
     .unwrap();
     assert!(status.configured);
@@ -1607,4 +1609,148 @@ fn migrates_existing_organization_registration_by_app_owner_and_preserves_key() 
     let global = AgentBotConfig::load(&paths).unwrap();
     assert!(global.app_id.is_none());
     assert_eq!(global.policy, HookExecutionPolicy::BlockAiPush);
+}
+
+#[test]
+fn shared_bot_registration_on_two_devices_verifies_app_and_installation_before_storing_keys() {
+    use super::accounts::AccountPaths;
+    use super::RegistrationPurpose::SharedOrganization;
+    let home = TempDirGuard::new("shared-home");
+    let office = TempDirGuard::new("shared-office");
+    let home_base = home.paths();
+    let office_base = office.paths();
+    let home_paths = AccountPaths::new(&home_base, Some("team")).unwrap();
+    let office_paths = AccountPaths::new(&office_base, Some("team")).unwrap();
+    let home_store = SystemSecretStore::with_os_backend(
+        &home_base,
+        Box::new(InMemoryOsSecretBackend {
+            kind: Some(KeyStorageBackend::MacOsKeychain),
+            ..Default::default()
+        }),
+    );
+    let office_store = SystemSecretStore::with_os_backend(
+        &office_base,
+        Box::new(InMemoryOsSecretBackend {
+            kind: Some(KeyStorageBackend::LinuxSecretService),
+            ..Default::default()
+        }),
+    );
+    let api = MockGitHubAppApi::new(MockGitHubAppApiState {
+        app_info: Some(Ok(GitHubAppInfo {
+            organization_owned: true,
+            owner_login: Some("team".into()),
+            id: "7331".into(),
+            slug: "team-review".into(),
+            html_url: "https://github.com/apps/team-review".into(),
+        })),
+        installations: Some(Ok(vec![AgentBotInstallation {
+            installation_id: "5500".into(),
+            account_login: "team".into(),
+            account_type: "Organization".into(),
+            scope: BotInstallationScope::SelectedRepositories,
+            html_url: None,
+        }])),
+        ..Default::default()
+    });
+    let cache = TokenCache::new();
+    let home_key = RegisterManualAppRequest {
+        app_id: "7331".into(),
+        app_slug: None,
+        private_key_pem: generate_test_rsa_key().pkcs8_pem,
+    };
+    let office_key = RegisterManualAppRequest {
+        app_id: "7331".into(),
+        app_slug: None,
+        private_key_pem: generate_test_rsa_key().pkcs8_pem,
+    };
+    let register = |paths: &dyn AgentAuthPaths,
+                    store: &dyn SecretStore,
+                    request: &RegisterManualAppRequest| {
+        register_github_app_manual_with_deps(
+            paths,
+            store,
+            &cache,
+            &api,
+            "gitbrief",
+            request,
+            SharedOrganization,
+        )
+    };
+    let home_status = register(&home_paths, &home_store, &home_key).unwrap();
+    let office_status = register(&office_paths, &office_store, &office_key).unwrap();
+    assert!(home_status.configured && office_status.configured);
+    assert_eq!(home_status.app_id, office_status.app_id);
+    assert_eq!(
+        office_status.bot_actor_login.as_deref(),
+        Some("team-review[bot]")
+    );
+    assert_eq!(office_status.installations[0].installation_id, "5500");
+    assert_eq!(
+        home_status.key_storage,
+        Some(KeyStorageBackend::MacOsKeychain)
+    );
+    assert_eq!(
+        office_status.key_storage,
+        Some(KeyStorageBackend::LinuxSecretService)
+    );
+    let other = AccountPaths::new(&office_base, Some("other-org")).unwrap();
+    assert!(register(&other, &office_store, &office_key).is_err());
+    assert!(!other.config_path().exists());
+    let invalid_key = RegisterManualAppRequest {
+        private_key_pem: "malformed".into(),
+        ..office_key.clone()
+    };
+    assert!(register(&office_paths, &office_store, &invalid_key).is_err());
+    let wrong_id = RegisterManualAppRequest {
+        app_id: "7000".into(),
+        ..office_key.clone()
+    };
+    assert!(register(&office_paths, &office_store, &wrong_id).is_err());
+
+    api.state.lock().unwrap().installations = Some(Ok(vec![]));
+    assert!(register(&office_paths, &office_store, &home_key).is_err());
+    assert!(
+        office_store
+            .load_private_key("7331", office_status.key_storage)
+            .unwrap()
+            .as_deref()
+            == Some(office_key.private_key_pem.as_str())
+    );
+    assert!(
+        home_store
+            .load_private_key("7331", home_status.key_storage)
+            .unwrap()
+            .as_deref()
+            == Some(home_key.private_key_pem.as_str())
+    );
+}
+
+#[test]
+fn organization_candidate_query_uses_the_requested_org_and_handles_empty_or_unavailable_lists() {
+    use super::accounts::organization_bot_candidates;
+    use crate::features::briefing::gh::{GhCliFailure, GhRunner};
+    struct Catalog(Result<String, GhCliFailure>);
+    impl GhRunner for Catalog {
+        fn run(&self, _: &Path, args: &[&str]) -> Result<String, GhCliFailure> {
+            assert!(args.contains(&"--paginate"));
+            assert!(args.contains(&"orgs/example-org/installations?per_page=100"));
+            self.0.clone()
+        }
+    }
+    let raw =
+        "{\"app_id\":\"303\",\"app_slug\":\"z-bot\"}\n{\"app_id\":\"101\",\"app_slug\":\"a-bot\"}";
+    let apps = organization_bot_candidates("example-org", &Catalog(Ok(raw.into()))).unwrap();
+    assert_eq!(apps.len(), 2);
+    assert_eq!(apps[0].app_id, "101");
+    assert!(
+        organization_bot_candidates("example-org", &Catalog(Ok(String::new())))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(organization_bot_candidates(
+        "example-org",
+        &Catalog(Err(GhCliFailure::NotAuthenticated))
+    )
+    .is_err());
+    assert!(organization_bot_candidates("../invalid", &Catalog(Ok(String::new()))).is_err());
 }

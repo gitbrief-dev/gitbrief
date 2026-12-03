@@ -1,5 +1,5 @@
 mod accounts;
-pub use accounts::{get_account_bot_status, list_bot_accounts};
+pub use accounts::{get_account_bot_status, list_bot_accounts, list_organization_bot_candidates};
 mod cli;
 mod github_api;
 mod integrations;
@@ -169,6 +169,35 @@ pub async fn register_github_app_manual(
     organization: Option<String>,
     request: RegisterManualAppRequest,
 ) -> Result<AgentBotStatus, AppError> {
+    register_app(organization, request, RegistrationPurpose::Setup).await
+}
+
+#[tauri::command]
+#[specta::specta]
+#[tracing::instrument(skip_all)]
+pub async fn connect_shared_bot(
+    organization: String,
+    request: RegisterManualAppRequest,
+) -> Result<AgentBotStatus, AppError> {
+    register_app(
+        Some(organization),
+        request,
+        RegistrationPurpose::SharedOrganization,
+    )
+    .await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RegistrationPurpose {
+    Setup,
+    SharedOrganization,
+}
+
+async fn register_app(
+    organization: Option<String>,
+    request: RegisterManualAppRequest,
+    purpose: RegistrationPurpose,
+) -> Result<AgentBotStatus, AppError> {
     crate::run_blocking(move || {
         let base = DefaultAgentAuthPaths;
         let paths = accounts::AccountPaths::new(&base, organization.as_deref())?;
@@ -176,7 +205,9 @@ pub async fn register_github_app_manual(
         let cache = global_token_cache();
         let api = ReqwestGitHubAppApi::new();
         let exe_path = resolve_current_executable_path();
-        register_github_app_manual_with_deps(&paths, &store, cache, &api, &exe_path, &request)
+        register_github_app_manual_with_deps(
+            &paths, &store, cache, &api, &exe_path, &request, purpose,
+        )
     })
     .await
 }
@@ -399,6 +430,7 @@ pub(crate) fn register_github_app_manual_with_deps(
     api: &dyn GitHubAppApi,
     exe_path: &str,
     request: &RegisterManualAppRequest,
+    purpose: RegistrationPurpose,
 ) -> Result<AgentBotStatus, AppError> {
     let app_id = validate_app_id(&request.app_id)?;
     let jwt = generate_github_app_jwt(&app_id, &request.private_key_pem)?;
@@ -428,7 +460,20 @@ pub(crate) fn register_github_app_manual_with_deps(
             app_info.id
         )));
     }
-    let installations = api.list_installations(&jwt).unwrap_or_default();
+    let installations = match purpose {
+        RegistrationPurpose::Setup => api.list_installations(&jwt).unwrap_or_default(),
+        RegistrationPurpose::SharedOrganization => {
+            let org = paths.organization().ok_or_else(|| {
+                AppError::GitError("共通 Bot の Organization を選択してください。".into())
+            })?;
+            let installation = api.get_active_org_installation(&jwt, org).map_err(|err| {
+                err.into_app_error(&format!(
+                    "{org} への GitHub App のインストールを確認できませんでした"
+                ))
+            })?;
+            vec![installation]
+        }
+    };
 
     let mut config = AgentBotConfig::load(paths)?;
     if config
