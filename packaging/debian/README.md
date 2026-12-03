@@ -12,7 +12,7 @@ Tauri バンドラーは `productName: "GitBrief"` から `Package: git-brief` �
 | :--- | :--- |
 | Package | `gitbrief` (`Provides: git-brief`) |
 | Product Name | `GitBrief` |
-| Version | `0.4.0` |
+| Version | `0.4.1` |
 | Section | `devel` |
 | Priority | `optional` |
 | Binary | `/usr/bin/gitbrief` |
