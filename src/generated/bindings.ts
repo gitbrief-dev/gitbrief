@@ -1154,6 +1154,12 @@ export type RefItem_Deserialize = {
 	target_oid: string,
 	is_head: boolean,
 	lane_hint?: number | null,
+	/**  ISO-8601 UTC timestamp of the target commit for recency sorting. */
+	committed_at?: string | null,
+	/**  True when this branch matches the repository's resolved default branch. */
+	is_default_branch?: boolean,
+	/**  True when a local branch has a configured upstream whose remote-tracking ref no longer exists. */
+	upstream_gone?: boolean,
 };
 
 export type RefItem_Serialize = {
@@ -1163,6 +1169,12 @@ export type RefItem_Serialize = {
 	target_oid: string,
 	is_head: boolean,
 	lane_hint: number | null,
+	/**  ISO-8601 UTC timestamp of the target commit for recency sorting. */
+	committed_at: string | null,
+	/**  True when this branch matches the repository's resolved default branch. */
+	is_default_branch: boolean,
+	/**  True when a local branch has a configured upstream whose remote-tracking ref no longer exists. */
+	upstream_gone: boolean,
 };
 
 export type RefKind = "local_branch" | "remote_branch" | "tag" | "stash" | "worktree";

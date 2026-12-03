@@ -27,6 +27,15 @@ pub struct RefItem {
     pub target_oid: String,
     pub is_head: bool,
     pub lane_hint: Option<u32>,
+    /// ISO-8601 UTC timestamp of the target commit for recency sorting.
+    #[serde(default)]
+    pub committed_at: Option<String>,
+    /// True when this branch matches the repository's resolved default branch.
+    #[serde(default)]
+    pub is_default_branch: bool,
+    /// True when a local branch has a configured upstream whose remote-tracking ref no longer exists.
+    #[serde(default)]
+    pub upstream_gone: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]

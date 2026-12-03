@@ -1,9 +1,10 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use git2::{BranchType, Oid, ReferenceType, Repository};
 
 use crate::contracts::{AppError, RefItem, RefKind};
+use crate::features::repo_graph::dag::format_unix_utc;
 use crate::features::repo_graph::worktree::{dir_basename, parse_git_worktree_porcelain};
 
 /// Collected repository references and root commit OIDs for DAG traversal.
@@ -29,6 +30,7 @@ pub(crate) fn collect_refs(
     repo_root: &Path,
 ) -> Result<CollectedRefs, AppError> {
     let head_ref_name = resolve_head_ref_name(repo);
+    let default_branch_name = resolve_default_branch_name(repo);
     let head_oid = repo
         .head()
         .ok()
@@ -42,15 +44,26 @@ pub(crate) fn collect_refs(
         walk_roots.push(oid);
     }
 
+    // Collect remote branches first so local branch `upstream_gone` checks use an O(1) lookup.
+    let mut remote_ref_names = HashSet::new();
+    let remote_count = collect_branches(
+        repo,
+        BranchType::Remote,
+        None,
+        default_branch_name.as_deref(),
+        &mut remote_ref_names,
+        &mut items,
+        &mut walk_roots,
+    )?;
     let local_count = collect_branches(
         repo,
         BranchType::Local,
         head_ref_name.as_deref(),
+        default_branch_name.as_deref(),
+        &mut remote_ref_names,
         &mut items,
         &mut walk_roots,
     )?;
-    let remote_count =
-        collect_branches(repo, BranchType::Remote, None, &mut items, &mut walk_roots)?;
     let tag_count = collect_tags(repo, &mut items, &mut walk_roots)?;
     let worktree_count = collect_worktrees(repo, repo_root, &mut items, &mut walk_roots)?;
     let stash_count = collect_stashes(repo, &mut items)?;
@@ -75,6 +88,11 @@ pub(crate) fn collect_refs_for_oid(
     target_oid: Oid,
 ) -> Result<Vec<RefItem>, AppError> {
     let head_ref_name = resolve_head_ref_name(repo);
+    let default_branch_name = resolve_default_branch_name(repo);
+    let committed_at = repo
+        .find_commit(target_oid)
+        .ok()
+        .map(|c| format_unix_utc(c.time().seconds()));
     let mut items = Vec::new();
 
     let refs = repo
@@ -96,6 +114,9 @@ pub(crate) fn collect_refs_for_oid(
                     target_oid: target_oid.to_string(),
                     is_head: head_ref_name.as_deref() == Some(full_name),
                     lane_hint: None,
+                    committed_at: committed_at.clone(),
+                    is_default_branch: default_branch_name.as_deref() == Some(short),
+                    upstream_gone: is_branch_upstream_gone_direct(repo, full_name),
                 });
             }
         } else if let Some(short) = full_name.strip_prefix("refs/remotes/") {
@@ -109,6 +130,12 @@ pub(crate) fn collect_refs_for_oid(
                     target_oid: target_oid.to_string(),
                     is_head: false,
                     lane_hint: None,
+                    committed_at: committed_at.clone(),
+                    is_default_branch: is_remote_default_branch(
+                        short,
+                        default_branch_name.as_deref(),
+                    ),
+                    upstream_gone: false,
                 });
             }
         } else if let Some(short) = full_name.strip_prefix("refs/tags/") {
@@ -128,6 +155,9 @@ pub(crate) fn collect_refs_for_oid(
                     target_oid: target_oid.to_string(),
                     is_head: false,
                     lane_hint: None,
+                    committed_at: committed_at.clone(),
+                    is_default_branch: false,
+                    upstream_gone: false,
                 });
             }
         }
@@ -187,10 +217,78 @@ fn resolve_head_ref_name(repo: &Repository) -> Option<String> {
     }
 }
 
+pub(crate) fn resolve_default_branch_name(repo: &Repository) -> Option<String> {
+    if let Ok(origin_head) = repo.find_reference("refs/remotes/origin/HEAD") {
+        if let Ok(Some(target)) = origin_head.symbolic_target() {
+            if let Some(name) = target.strip_prefix("refs/remotes/origin/") {
+                if !name.is_empty() {
+                    return Some(name.to_string());
+                }
+            }
+        }
+    }
+    for candidate in ["main", "master"] {
+        if repo
+            .find_reference(&format!("refs/heads/{candidate}"))
+            .is_ok()
+        {
+            return Some(candidate.to_string());
+        }
+    }
+    for candidate in ["main", "master"] {
+        if repo
+            .find_reference(&format!("refs/remotes/origin/{candidate}"))
+            .is_ok()
+        {
+            return Some(candidate.to_string());
+        }
+    }
+    None
+}
+
+fn is_remote_default_branch(short_name: &str, default_branch_name: Option<&str>) -> bool {
+    let Some(default_name) = default_branch_name else {
+        return false;
+    };
+    short_name
+        .strip_prefix("origin/")
+        .is_some_and(|rest| rest == default_name)
+}
+
+fn is_branch_upstream_gone(
+    repo: &Repository,
+    local_full_name: &str,
+    remote_ref_names: &HashSet<String>,
+) -> bool {
+    let Ok(upstream_buf) = repo.branch_upstream_name(local_full_name) else {
+        return false;
+    };
+    let Ok(upstream_ref) = upstream_buf.as_str() else {
+        return false;
+    };
+    if upstream_ref.starts_with("refs/remotes/") {
+        !remote_ref_names.contains(upstream_ref)
+    } else {
+        repo.find_reference(upstream_ref).is_err()
+    }
+}
+
+fn is_branch_upstream_gone_direct(repo: &Repository, local_full_name: &str) -> bool {
+    let Ok(upstream_buf) = repo.branch_upstream_name(local_full_name) else {
+        return false;
+    };
+    let Ok(upstream_ref) = upstream_buf.as_str() else {
+        return false;
+    };
+    repo.find_reference(upstream_ref).is_err()
+}
+
 fn collect_branches(
     repo: &Repository,
     branch_type: BranchType,
     head_ref_name: Option<&str>,
+    default_branch_name: Option<&str>,
+    remote_ref_names: &mut HashSet<String>,
     items: &mut Vec<RefItem>,
     walk_roots: &mut Vec<Oid>,
 ) -> Result<usize, AppError> {
@@ -224,7 +322,20 @@ fn collect_branches(
             .unwrap_or(full_name)
             .to_string();
 
+        if branch_type == BranchType::Remote {
+            remote_ref_names.insert(full_name.to_string());
+        }
+
         let target_oid = commit.id();
+        let committed_at = Some(format_unix_utc(commit.time().seconds()));
+        let is_default_branch = match branch_type {
+            BranchType::Local => default_branch_name == Some(short_name.as_str()),
+            BranchType::Remote => is_remote_default_branch(&short_name, default_branch_name),
+        };
+        let upstream_gone = match branch_type {
+            BranchType::Local => is_branch_upstream_gone(repo, full_name, remote_ref_names),
+            BranchType::Remote => false,
+        };
         walk_roots.push(target_oid);
 
         items.push(RefItem {
@@ -234,6 +345,9 @@ fn collect_branches(
             target_oid: target_oid.to_string(),
             is_head: head_ref_name == Some(full_name),
             lane_hint: None,
+            committed_at,
+            is_default_branch,
+            upstream_gone,
         });
         count += 1;
     }
@@ -264,6 +378,7 @@ fn collect_tags(
             .unwrap_or(full_name)
             .to_string();
         let target_oid = commit.id();
+        let committed_at = Some(format_unix_utc(commit.time().seconds()));
         walk_roots.push(target_oid);
 
         items.push(RefItem {
@@ -273,6 +388,9 @@ fn collect_tags(
             target_oid: target_oid.to_string(),
             is_head: false,
             lane_hint: None,
+            committed_at,
+            is_default_branch: false,
+            upstream_gone: false,
         });
         count += 1;
     }
@@ -290,6 +408,10 @@ fn collect_stashes(repo: &mut Repository, items: &mut Vec<RefItem>) -> Result<us
 
     let count = stashes.len();
     for (index, oid) in stashes {
+        let committed_at = repo
+            .find_commit(oid)
+            .ok()
+            .map(|c| format_unix_utc(c.time().seconds()));
         items.push(RefItem {
             name: format!("refs/stash@{{{index}}}"),
             short_name: format!("stash@{{{index}}}"),
@@ -297,6 +419,9 @@ fn collect_stashes(repo: &mut Repository, items: &mut Vec<RefItem>) -> Result<us
             target_oid: oid.to_string(),
             is_head: false,
             lane_hint: None,
+            committed_at,
+            is_default_branch: false,
+            upstream_gone: false,
         });
     }
 
@@ -313,7 +438,7 @@ fn collect_worktrees(
     let canonical_root = repo_root
         .canonicalize()
         .unwrap_or_else(|_| repo_root.to_path_buf());
-    let mut worktrees: BTreeMap<PathBuf, (String, Oid)> = BTreeMap::new();
+    let mut worktrees: BTreeMap<PathBuf, (String, Oid, Option<String>)> = BTreeMap::new();
 
     if let Ok(names) = repo.worktrees() {
         for idx in 0..names.len() {
@@ -334,7 +459,8 @@ fn collect_worktrees(
                 if let Ok(head) = wt_repo.head() {
                     if let Ok(commit) = head.peel_to_commit() {
                         let short_name = dir_basename(&wt_path, name);
-                        worktrees.insert(wt_path, (short_name, commit.id()));
+                        let committed_at = Some(format_unix_utc(commit.time().seconds()));
+                        worktrees.insert(wt_path, (short_name, commit.id(), committed_at));
                     }
                 }
             }
@@ -358,7 +484,11 @@ fn collect_worktrees(
                     .unwrap_or_else(|_| entry.path.clone());
                 worktrees.entry(wt_path.clone()).or_insert_with(|| {
                     let fallback = wt_path.to_string_lossy().into_owned();
-                    (dir_basename(&wt_path, &fallback), head_oid)
+                    let committed_at = repo
+                        .find_commit(head_oid)
+                        .ok()
+                        .map(|c| format_unix_utc(c.time().seconds()));
+                    (dir_basename(&wt_path, &fallback), head_oid, committed_at)
                 });
             }
         }
@@ -371,7 +501,7 @@ fn collect_worktrees(
     }
 
     let mut count = 0usize;
-    for (wt_path, (short_name, oid)) in worktrees {
+    for (wt_path, (short_name, oid, committed_at)) in worktrees {
         walk_roots.push(oid);
         items.push(RefItem {
             name: wt_path.to_string_lossy().into_owned(),
@@ -380,6 +510,9 @@ fn collect_worktrees(
             target_oid: oid.to_string(),
             is_head: wt_path == canonical_root,
             lane_hint: None,
+            committed_at,
+            is_default_branch: false,
+            upstream_gone: false,
         });
         count += 1;
     }
@@ -398,12 +531,59 @@ fn ref_kind_rank(kind: RefKind) -> u8 {
     }
 }
 
+fn primary_branch_rank(item: &RefItem) -> u8 {
+    if item.is_default_branch {
+        0
+    } else if matches!(item.short_name.as_str(), "main" | "master" | "develop") {
+        1
+    } else {
+        2
+    }
+}
+
+fn parse_stash_index(item: &RefItem) -> u32 {
+    let source = if item.name.contains("stash@{") {
+        item.name.as_str()
+    } else {
+        item.short_name.as_str()
+    };
+    source
+        .split_once("stash@{")
+        .and_then(|(_, rest)| rest.split_once('}'))
+        .and_then(|(digits, _)| digits.parse::<u32>().ok())
+        .unwrap_or(u32::MAX)
+}
+
 pub(crate) fn sort_ref_items(items: &mut [RefItem]) {
     items.sort_by(|a, b| {
         (!a.is_head)
             .cmp(&(!b.is_head))
             .then_with(|| ref_kind_rank(a.kind).cmp(&ref_kind_rank(b.kind)))
-            .then_with(|| a.short_name.cmp(&b.short_name))
-            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| match a.kind {
+                RefKind::LocalBranch => primary_branch_rank(a)
+                    .cmp(&primary_branch_rank(b))
+                    .then_with(|| b.committed_at.cmp(&a.committed_at))
+                    .then_with(|| a.short_name.cmp(&b.short_name))
+                    .then_with(|| a.name.cmp(&b.name)),
+                RefKind::RemoteBranch => b
+                    .committed_at
+                    .cmp(&a.committed_at)
+                    .then_with(|| (!a.is_default_branch).cmp(&(!b.is_default_branch)))
+                    .then_with(|| a.short_name.cmp(&b.short_name))
+                    .then_with(|| a.name.cmp(&b.name)),
+                RefKind::Tag => b
+                    .committed_at
+                    .cmp(&a.committed_at)
+                    .then_with(|| b.short_name.cmp(&a.short_name))
+                    .then_with(|| a.name.cmp(&b.name)),
+                RefKind::Stash => parse_stash_index(a)
+                    .cmp(&parse_stash_index(b))
+                    .then_with(|| b.committed_at.cmp(&a.committed_at)),
+                RefKind::Worktree => b
+                    .committed_at
+                    .cmp(&a.committed_at)
+                    .then_with(|| a.short_name.cmp(&b.short_name))
+                    .then_with(|| a.name.cmp(&b.name)),
+            })
     });
 }
