@@ -43,9 +43,11 @@ jobs:
         include:
           - name: Ubuntu 24.04 (amd64)
             os: ubuntu-24.04
+            arch: amd64
             artifact_name: release-deb-amd64
           - name: Ubuntu 24.04 (arm64)
             os: ubuntu-24.04-arm
+            arch: arm64
             artifact_name: release-deb-arm64
     runs-on: ${{ matrix.os }}
     steps:
@@ -89,12 +91,77 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+          shared-key: portable-ggml-v1
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
       - name: Build Tauri bundles (deb)
-        run: pnpm tauri build --bundles deb
+        run: |
+          set -euo pipefail
+          export GGML_NATIVE=OFF
+          if [[ "${{ matrix.arch }}" == "amd64" ]]; then
+            # Target portable x86-64-v3 (SSE4.2/AVX/AVX2/FMA/F16C/BMI2) and explicitly
+            # forbid host-only AVX-VNNI / AVX-512 / AMX extensions that SIGILL on other CPUs.
+            export GGML_SSE42=ON
+            export GGML_AVX=ON
+            export GGML_AVX2=ON
+            export GGML_BMI2=ON
+            export GGML_FMA=ON
+            export GGML_F16C=ON
+            export GGML_AVX_VNNI=OFF
+            export GGML_AVX512=OFF
+            export GGML_AVX512_VBMI=OFF
+            export GGML_AVX512_VNNI=OFF
+            export GGML_AVX512_BF16=OFF
+            export GGML_AMX_TILE=OFF
+            export GGML_AMX_INT8=OFF
+            export GGML_AMX_BF16=OFF
+          elif [[ "${{ matrix.arch }}" == "arm64" ]]; then
+            # Target baseline ARMv8-A so runner-specific dotprod/i8mm/SVE instructions never leak.
+            export GGML_CPU_ARM_ARCH=armv8-a
+          fi
+          pnpm tauri build --bundles deb
+
+      - name: Verify portable ggml/whisper CPU instruction set
+        run: |
+          set -euo pipefail
+          tmp_disasm="$(mktemp)"
+          trap 'rm -f "${tmp_disasm}"' EXIT
+          mapfile -t ggml_archives < <(find src-tauri/target -path '*/release/build/whisper-rs-sys-*' \( -name 'libggml*.a' -o -name 'libwhisper*.a' \) -type f)
+          if [[ "${#ggml_archives[@]}" -eq 0 ]]; then
+            echo "Error: No compiled libggml*/libwhisper* static archives found." >&2
+            exit 1
+          fi
+          if [[ "${{ matrix.arch }}" == "amd64" ]]; then
+            for archive in "${ggml_archives[@]}"; do
+              objdump -d "${archive}" > "${tmp_disasm}"
+              if grep -E -q '(vpdpbusd|%zmm|vpternlog)' "${tmp_disasm}"; then
+                echo "Error: Forbidden non-portable x86 SIMD instructions found in ${archive}:" >&2
+                grep -E -m 20 '(vpdpbusd|%zmm|vpternlog)' "${tmp_disasm}" >&2
+                exit 1
+              fi
+            done
+            mapfile -t release_bins < <(find src-tauri/target -path '*/release/gitbrief' -type f)
+            for release_bin in "${release_bins[@]}"; do
+              objdump -d --disassemble=ggml_vec_dot_q5_0_q8_0 "${release_bin}" > "${tmp_disasm}"
+              if grep -E -q '(vpdpbusd|%zmm|vpternlog)' "${tmp_disasm}"; then
+                echo "Error: Forbidden non-portable x86 SIMD instructions found in ${release_bin} (ggml_vec_dot_q5_0_q8_0):" >&2
+                grep -E -m 20 '(vpdpbusd|%zmm|vpternlog)' "${tmp_disasm}" >&2
+                exit 1
+              fi
+            done
+          elif [[ "${{ matrix.arch }}" == "arm64" ]]; then
+            for archive in "${ggml_archives[@]}"; do
+              objdump -d "${archive}" > "${tmp_disasm}"
+              if grep -E -q '\b(ptrue|whilelt|smmla|ummla|sdot|udot)\b' "${tmp_disasm}"; then
+                echo "Error: Forbidden non-portable ARM64 SIMD instructions found in ${archive}:" >&2
+                grep -E -m 20 '\b(ptrue|whilelt|smmla|ummla|sdot|udot)\b' "${tmp_disasm}" >&2
+                exit 1
+              fi
+            done
+          fi
+          echo "Portable CPU instruction set verified across ${#ggml_archives[@]} archive(s)."
 
       - name: Stage Linux .deb artifacts
         run: |
@@ -139,6 +206,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+          shared-key: portable-ggml-v1
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
@@ -147,6 +215,7 @@ jobs:
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
           CMAKE_OSX_DEPLOYMENT_TARGET: "11.0"
+          GGML_NATIVE: "OFF"
         run: pnpm tauri build --bundles dmg,app
 
       - name: Stage macOS .dmg and .app artifacts
