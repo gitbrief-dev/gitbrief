@@ -42,6 +42,7 @@ import {
   executeGraphBotPush,
   GraphScreen,
   INITIAL_COLLAPSED_SECTIONS,
+  resolveCleanupModalLaunch,
   resolveCommitClickTransition,
   resolveInitialSelectedCommitOid,
   resolveRangeToHeadTransition,
@@ -997,6 +998,51 @@ describe("GraphScreen & subcomponents", () => {
     expect(modalHtml).toContain('disabled="" aria-label="選択: gitbrief"');
     expect(modalHtml).toContain('aria-label="個別削除: merged-branch"');
     expect(`${sidebarHtml}${modalHtml}`).not.toMatch(/whisper/i);
+
+    // Sidebar header "整理" launches the branches tab; WORKTREES "掃除" and PR completion launch worktrees tab
+    const headerLaunch = resolveCleanupModalLaunch("sidebar_header");
+    expect(headerLaunch).toEqual({ initialTab: "branches", branchFilter: null });
+    const branchesTabModalHtml = renderToStaticMarkup(
+      <WorktreeCleanupModal
+        isOpen={true}
+        onClose={vi.fn()}
+        repoPath="/repo/gitbrief"
+        worktrees={worktrees}
+        initialBranchFilter={headerLaunch.branchFilter}
+        initialTab={headerLaunch.initialTab}
+        onAnyCleanupCompleted={vi.fn()}
+      />,
+    );
+    expect(branchesTabModalHtml).toContain(
+      'role="tab" aria-selected="true" data-testid="cleanup-tab-branches"',
+    );
+    expect(branchesTabModalHtml).toContain(
+      'role="tab" aria-selected="false" data-testid="cleanup-tab-worktrees"',
+    );
+
+    const worktreeLaunch = resolveCleanupModalLaunch("worktrees_section");
+    expect(worktreeLaunch).toEqual({ initialTab: "worktrees", branchFilter: null });
+    const worktreesTabModalHtml = renderToStaticMarkup(
+      <WorktreeCleanupModal
+        isOpen={true}
+        onClose={vi.fn()}
+        repoPath="/repo/gitbrief"
+        worktrees={worktrees}
+        initialBranchFilter={worktreeLaunch.branchFilter}
+        initialTab={worktreeLaunch.initialTab}
+        onAnyCleanupCompleted={vi.fn()}
+      />,
+    );
+    expect(worktreesTabModalHtml).toContain(
+      'role="tab" aria-selected="true" data-testid="cleanup-tab-worktrees"',
+    );
+    expect(worktreesTabModalHtml).toContain(
+      'role="tab" aria-selected="false" data-testid="cleanup-tab-branches"',
+    );
+    expect(resolveCleanupModalLaunch("pr_completion", "feat/dirty-branch")).toEqual({
+      initialTab: "worktrees",
+      branchFilter: "feat/dirty-branch",
+    });
 
     const cleanupRes: CleanupWorktreesResult = {
       removed_paths: ["/repo/worktrees/merged-branch"],

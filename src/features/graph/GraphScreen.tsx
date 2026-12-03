@@ -344,6 +344,18 @@ export async function executeGraphBotPush(params: {
   }
 }
 
+export type CleanupModalLaunchSource = "sidebar_header" | "worktrees_section" | "pr_completion";
+
+export function resolveCleanupModalLaunch(
+  source: CleanupModalLaunchSource,
+  headRef?: string | null,
+): { initialTab: RepoCleanupTab; branchFilter: string | null } {
+  if (source === "sidebar_header") {
+    return { initialTab: "branches", branchFilter: null };
+  }
+  return { initialTab: "worktrees", branchFilter: headRef ?? null };
+}
+
 export const INITIAL_COLLAPSED_SECTIONS: Record<SidebarSectionKey, boolean> = {
   local: false,
   worktrees: false,
@@ -483,7 +495,7 @@ export function GraphScreen({
   const [worktreesLoading, setWorktreesLoading] = useState<boolean>(false);
   const [cleanupModalOpen, setCleanupModalOpen] = useState<boolean>(false);
   const [cleanupBranchFilter, setCleanupBranchFilter] = useState<string | null>(null);
-  const [_cleanupInitialTab, setCleanupInitialTab] = useState<RepoCleanupTab>("branches");
+  const [cleanupInitialTab, setCleanupInitialTab] = useState<RepoCleanupTab>("branches");
   const lastCleanupNonceRef = useRef<number | null>(null);
 
   const [syncBusyAction, setSyncBusyAction] = useState<GraphSyncBusyAction>(null);
@@ -551,8 +563,9 @@ export function GraphScreen({
     if (!worktreeCleanupRequest) return;
     if (lastCleanupNonceRef.current === worktreeCleanupRequest.nonce) return;
     lastCleanupNonceRef.current = worktreeCleanupRequest.nonce;
-    setCleanupInitialTab("worktrees");
-    setCleanupBranchFilter(worktreeCleanupRequest.headRef ?? null);
+    const launch = resolveCleanupModalLaunch("pr_completion", worktreeCleanupRequest.headRef);
+    setCleanupInitialTab(launch.initialTab);
+    setCleanupBranchFilter(launch.branchFilter);
     setCleanupModalOpen(true);
   }, [worktreeCleanupRequest]);
 
@@ -1561,8 +1574,16 @@ export function GraphScreen({
         worktrees={effectiveWorktrees}
         worktreesLoading={worktreesLoading}
         onRemoveWorktree={handleRemoveWorktree}
-        onOpenWorktreeCleanup={() => handleOpenRepoCleanup("worktrees", null)}
-        onOpenRepoCleanup={(tab) => handleOpenRepoCleanup(tab ?? "branches", null)}
+        onOpenWorktreeCleanup={() => {
+          const launch = resolveCleanupModalLaunch("worktrees_section");
+          handleOpenRepoCleanup(launch.initialTab, launch.branchFilter);
+        }}
+        onOpenRepoCleanup={(tab) => {
+          const launch = resolveCleanupModalLaunch(
+            tab === "worktrees" ? "worktrees_section" : "sidebar_header",
+          );
+          handleOpenRepoCleanup(tab ?? launch.initialTab, launch.branchFilter);
+        }}
         mutationBusy={mutationBusy || syncBusyAction !== null || Boolean(botSyncBusy)}
       />
 
@@ -1836,12 +1857,17 @@ export function GraphScreen({
           repoPath={activeRepo?.path ?? null}
           worktrees={effectiveWorktrees}
           initialBranchFilter={cleanupBranchFilter}
+          initialTab={cleanupInitialTab}
           loading={worktreesLoading}
           onRefreshWorktrees={() => setReloadNonce((n) => n + 1)}
           onCleanupCompleted={async (result) => {
             setSyncStatusMessage(result.summary || "Worktree を整理しました");
             await refreshAfterMutation();
             await onWorktreesMutated?.(result);
+          }}
+          onAnyCleanupCompleted={async (summary) => {
+            setSyncStatusMessage(summary || "リポジトリを整理しました");
+            await refreshAfterMutation();
           }}
         />
       )}
