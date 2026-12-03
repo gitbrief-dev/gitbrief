@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import {
   type MouseEvent,
+  memo,
   type ReactNode,
   useCallback,
   useEffect,
@@ -34,13 +35,15 @@ import {
   type SplitDiffRow,
   type WorkingTreeStatus,
 } from "../../generated/bindings";
-import { DiffMinimap } from "./DiffMinimap";
+import { DiffMinimap, type DiffMinimapHandle } from "./DiffMinimap";
 import {
   changedModulesToCatalog,
+  clearStaleDiffSelection,
+  computeCenteredMinimapScrollOffset,
   computeDraggedAnchor,
   computeMinimapLayout,
+  computePreciseViewportBand,
   computeUpdatedAnchor,
-  computeViewportBand,
   createEmptyDiffStream,
   type DiffLayoutMode,
   type DiffSelectionMode,
@@ -60,6 +63,7 @@ import {
   isSameAnchor,
   mergeLoadedFilesIntoCatalog,
   minimapRatioToVirtualIndex,
+  resolveMinimapMaxRow,
   resolveNextChangeBlockIndex,
   resolvePreferredInitialSelection,
   resolveRowLineNumber,
@@ -247,9 +251,17 @@ export function DiffScreen({
 
   const [activeFilePath, setActiveFilePath] = useState<string | null>(null);
   const [currentChangeBlock, setCurrentChangeBlock] = useState(0);
-  const [viewportBand, setViewportBand] = useState({ topPct: 0, heightPct: 100 });
 
   const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const virtualListRef = useRef<HTMLDivElement>(null);
+  const minimapRef = useRef<DiffMinimapHandle>(null);
+  const scrollSyncRafRef = useRef<number | null>(null);
+  const lastScrollTopRef = useRef(0);
+  const activeFilePathRef = useRef<string | null>(null);
+  activeFilePathRef.current = activeFilePath;
+  const currentChangeBlockRef = useRef(0);
+  currentChangeBlockRef.current = currentChangeBlock;
+  const stickyFileRef = useRef<FullFileDiff | null>(null);
   const catalogSeqRef = useRef(0);
   const requestSeqRef = useRef(0);
   const prevStreamFileCountRef = useRef(0);
@@ -267,6 +279,10 @@ export function DiffScreen({
   onStreamFilesChangeRef.current = onStreamFilesChange;
   const onSelectionChangeRef = useRef(onSelectionChange);
   onSelectionChangeRef.current = onSelectionChange;
+  const onSelectAnchorRef = useRef(onSelectAnchor);
+  onSelectAnchorRef.current = onSelectAnchor;
+  const selectedAnchorPropRef = useRef(selectedAnchor);
+  selectedAnchorPropRef.current = selectedAnchor;
   const lastReportedStatusRef = useRef<{ current: number; total: number }>({
     current: -1,
     total: -1,
@@ -321,30 +337,31 @@ export function DiffScreen({
     onSelectionChangeRef.current?.(next);
   }, []);
 
-  const commitAnchor = useCallback(
-    (next: CodeAnchor | null, side?: DiffSelectionSide) => {
-      const resolvedSide: DiffSelectionSide = side ?? activeSideRef.current;
-      if (next) {
-        setInternalAnchorSide({
-          anchorKey: `${next.file_path}:${next.start_line}-${next.end_line}`,
-          side: resolvedSide,
-        });
-      } else {
-        setInternalAnchorSide(null);
-      }
-      if (selectedAnchor === undefined) {
-        setInternalAnchor(next);
-      }
-      onSelectAnchor?.(next, resolvedSide);
-    },
-    [onSelectAnchor, selectedAnchor],
-  );
+  const commitAnchor = useCallback((next: CodeAnchor | null, side?: DiffSelectionSide) => {
+    const resolvedSide: DiffSelectionSide = side ?? activeSideRef.current;
+    if (next) {
+      setInternalAnchorSide({
+        anchorKey: `${next.file_path}:${next.start_line}-${next.end_line}`,
+        side: resolvedSide,
+      });
+    } else {
+      setInternalAnchorSide(null);
+    }
+    if (selectedAnchorPropRef.current === undefined) {
+      setInternalAnchor(next);
+    }
+    onSelectAnchorRef.current?.(next, resolvedSide);
+  }, []);
 
-  // Release parent-held stream references and pending drag-suppression timers on unmount.
+  // Release parent-held stream references and pending timers/rAF handles on unmount.
   useEffect(() => {
     return () => {
       catalogSeqRef.current += 1;
       requestSeqRef.current += 1;
+      if (scrollSyncRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(scrollSyncRafRef.current);
+        scrollSyncRafRef.current = null;
+      }
       if (suppressLineClickTimerRef.current) {
         clearTimeout(suppressLineClickTimerRef.current);
         suppressLineClickTimerRef.current = null;
@@ -553,25 +570,22 @@ export function DiffScreen({
     return computeMinimapLayout(stream.minimap, flattened.totalStreamRows);
   }, [stream, flattened.totalStreamRows]);
 
+  const minimapMaxRow = useMemo(() => {
+    if (!stream) return Math.max(1, flattened.totalStreamRows);
+    return resolveMinimapMaxRow(stream.minimap, flattened.totalStreamRows);
+  }, [stream, flattened.totalStreamRows]);
+
   const virtualizer = useVirtualizer({
     count: flattened.items.length,
     getScrollElement: () => scrollContainerRef.current,
     estimateSize: (index) => estimateFlattenedItemHeight(flattened.items[index]),
-    overscan: 8,
+    overscan: 12,
     paddingEnd: 72,
     scrollPaddingStart: FILE_HEADER_HEIGHT,
     getItemKey: (index) => flattened.items[index].id,
   });
 
   const virtualItems = virtualizer.getVirtualItems();
-  const scrollTopNow = scrollContainerRef.current?.scrollTop ?? 0;
-  const firstVisibleIdx = virtualItems[0]?.index ?? -1;
-  const lastVisibleIdx = virtualItems[virtualItems.length - 1]?.index ?? -1;
-  const topItemIdx =
-    (virtualItems.find((vi) => vi.end > scrollTopNow + 2) ?? virtualItems[0])?.index ?? 0;
-  const contentItemIdx =
-    (virtualItems.find((vi) => vi.end > scrollTopNow + FILE_HEADER_HEIGHT + 2) ?? virtualItems[0])
-      ?.index ?? 0;
 
   const reportBlockStatus = useCallback((current: number, total: number) => {
     const prev = lastReportedStatusRef.current;
@@ -581,46 +595,117 @@ export function DiffScreen({
     }
   }, []);
 
-  // Synchronize sticky file header, minimap viewport band, and active change block.
-  useEffect(() => {
-    if (flattened.items.length === 0) {
-      setActiveFilePath(null);
-      setCurrentChangeBlock(0);
-      setViewportBand((prev) =>
-        prev.topPct === 0 && prev.heightPct === 100 ? prev : { topPct: 0, heightPct: 100 },
-      );
+  const flattenedRef = useRef(flattened);
+  flattenedRef.current = flattened;
+  const minimapMaxRowRef = useRef(minimapMaxRow);
+  minimapMaxRowRef.current = minimapMaxRow;
+  const virtualizerRef = useRef(virtualizer);
+  virtualizerRef.current = virtualizer;
+
+  // Synchronize minimap viewport band (direct DOM update, zero React re-render),
+  // sticky file header, and active change block from the actual visible pixel window.
+  const syncViewportMetrics = useCallback(() => {
+    const currentFlattened = flattenedRef.current;
+    if (currentFlattened.items.length === 0) {
+      if (activeFilePathRef.current !== null) {
+        activeFilePathRef.current = null;
+        setActiveFilePath(null);
+      }
+      if (currentChangeBlockRef.current !== 0) {
+        currentChangeBlockRef.current = 0;
+        setCurrentChangeBlock(0);
+      }
+      minimapRef.current?.setViewportBand({ topPct: 0, heightPct: 100 });
       reportBlockStatus(0, 0);
       return;
     }
 
-    const stickyFile = findActiveFileAtVirtualIndex(topItemIdx, flattened.items);
-    const nextFilePath = stickyFile?.path ?? null;
-    setActiveFilePath((prev) => (prev === nextFilePath ? prev : nextFilePath));
-    onActiveFileChangeRef.current?.(nextFilePath);
+    const container = scrollContainerRef.current;
+    const scrollTopNow = container?.scrollTop ?? 0;
+    const clientHeightNow = container?.clientHeight ?? 0;
+    const items = virtualizerRef.current.getVirtualItems();
+    const stickyHeight = stickyFileRef.current ? FILE_HEADER_HEIGHT : 0;
 
-    const startIdx = Math.max(firstVisibleIdx, 0);
-    const endIdx = lastVisibleIdx >= 0 ? lastVisibleIdx : startIdx;
-    const nextBand = computeViewportBand(startIdx, endIdx, flattened);
-    setViewportBand((prev) =>
-      prev.topPct === nextBand.topPct && prev.heightPct === nextBand.heightPct ? prev : nextBand,
-    );
+    const topItem = items.find((vi) => vi.end > scrollTopNow + 2) ?? items[0];
+    const topItemIdx = topItem?.index ?? 0;
+    const contentItem = items.find((vi) => vi.end > scrollTopNow + stickyHeight + 2) ?? items[0];
+    const contentItemIdx = contentItem?.index ?? 0;
 
-    const totalBlocks = flattened.changeBlocks.length;
+    const activeStickyFile = findActiveFileAtVirtualIndex(topItemIdx, currentFlattened.items);
+    const nextFilePath = activeStickyFile?.path ?? null;
+    if (activeFilePathRef.current !== nextFilePath) {
+      activeFilePathRef.current = nextFilePath;
+      setActiveFilePath(nextFilePath);
+      onActiveFileChangeRef.current?.(nextFilePath);
+    }
+
+    const nextBand = computePreciseViewportBand({
+      virtualItems: items,
+      scrollTop: scrollTopNow,
+      clientHeight: clientHeightNow,
+      stickyHeaderHeight: stickyHeight,
+      result: currentFlattened,
+      maxRow: minimapMaxRowRef.current,
+    });
+    minimapRef.current?.setViewportBand(nextBand);
+
+    const totalBlocks = currentFlattened.changeBlocks.length;
     if (programmaticJumpBlockRef.current !== null) {
       const pinned = programmaticJumpBlockRef.current;
-      setCurrentChangeBlock((prev) => (prev === pinned ? prev : pinned));
+      if (currentChangeBlockRef.current !== pinned) {
+        currentChangeBlockRef.current = pinned;
+        setCurrentChangeBlock(pinned);
+      }
       reportBlockStatus(pinned, totalBlocks);
       return;
     }
 
     const activeBlock = findActiveChangeBlock(
       contentItemIdx,
-      flattened.items,
-      flattened.changeBlocks,
+      currentFlattened.items,
+      currentFlattened.changeBlocks,
     );
-    setCurrentChangeBlock((prev) => (prev === activeBlock ? prev : activeBlock));
+    if (currentChangeBlockRef.current !== activeBlock) {
+      currentChangeBlockRef.current = activeBlock;
+      setCurrentChangeBlock(activeBlock);
+    }
     reportBlockStatus(activeBlock, totalBlocks);
-  }, [flattened, firstVisibleIdx, lastVisibleIdx, topItemIdx, contentItemIdx, reportBlockStatus]);
+  }, [reportBlockStatus]);
+
+  const scheduleViewportSync = useCallback(() => {
+    if (typeof requestAnimationFrame !== "function") {
+      syncViewportMetrics();
+      return;
+    }
+    if (scrollSyncRafRef.current !== null) return;
+    scrollSyncRafRef.current = requestAnimationFrame(() => {
+      scrollSyncRafRef.current = null;
+      syncViewportMetrics();
+    });
+  }, [syncViewportMetrics]);
+
+  // Sync viewport band and active metadata whenever stream/layout changes or scroll viewport resizes.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: virtualItems.length catches initial measurement population after mount
+  useEffect(() => {
+    syncViewportMetrics();
+  }, [flattened, minimapMaxRow, wrapLines, layoutMode, virtualItems.length, syncViewportMetrics]);
+
+  const hasDiffViewport = Boolean(
+    repo && !error && !(loading && !stream) && flattened.items.length > 0,
+  );
+
+  useEffect(() => {
+    if (!hasDiffViewport) return;
+    const container = scrollContainerRef.current;
+    if (!container || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      scheduleViewportSync();
+    });
+    observer.observe(container);
+    return () => {
+      observer.disconnect();
+    };
+  }, [hasDiffViewport, scheduleViewportSync]);
 
   const scrollToVirtualIndex = useCallback(
     (virtualIndex: number) => {
@@ -739,9 +824,26 @@ export function DiffScreen({
     (ratio: number) => {
       programmaticJumpBlockRef.current = null;
       const vIdx = minimapRatioToVirtualIndex(ratio, flattened);
-      scrollToVirtualIndex(vIdx);
+      if (flattened.items.length === 0) return;
+      const safeIdx = Math.max(0, Math.min(flattened.items.length - 1, vIdx));
+      const offsetInfo = virtualizer.getOffsetForIndex(safeIdx, "start");
+      const container = scrollContainerRef.current;
+      if (offsetInfo && container && container.clientHeight > 0) {
+        const itemHeight = estimateFlattenedItemHeight(flattened.items[safeIdx]);
+        const stickyHeight = stickyFileRef.current ? FILE_HEADER_HEIGHT : 0;
+        const targetTop = computeCenteredMinimapScrollOffset({
+          itemOffset: offsetInfo[0],
+          itemHeight,
+          clientHeight: container.clientHeight,
+          stickyHeaderHeight: stickyHeight,
+        });
+        virtualizer.scrollToOffset(targetTop, { align: "start" });
+      } else {
+        scrollToVirtualIndex(safeIdx);
+      }
+      scheduleViewportSync();
     },
-    [flattened, scrollToVirtualIndex],
+    [flattened, virtualizer, scrollToVirtualIndex, scheduleViewportSync],
   );
 
   const handleSelectLine = useCallback(
@@ -754,11 +856,27 @@ export function DiffScreen({
       const resolvedSide: DiffSelectionSide = side ?? "right";
       const sameSide = activeSideRef.current === resolvedSide;
       const next = sameSide
-        ? computeUpdatedAnchor(filePath, lineNo, e.shiftKey, activeAnchor)
+        ? computeUpdatedAnchor(filePath, lineNo, e.shiftKey, activeAnchorRef.current)
         : { file_path: filePath, start_line: lineNo, end_line: lineNo };
       commitAnchor(next, resolvedSide);
     },
-    [activeAnchor, commitAnchor],
+    [commitAnchor],
+  );
+
+  const handleSelectUnifiedContextLine = useCallback(
+    (filePath: string, e: MouseEvent, lineNoOld: number | null, lineNoNew: number | null) => {
+      const extendingLeft =
+        e.shiftKey &&
+        activeAnchorRef.current?.file_path === filePath &&
+        activeSideRef.current === "left" &&
+        lineNoOld !== null;
+      if (extendingLeft) {
+        handleSelectLine(filePath, e, lineNoOld, "left");
+      } else {
+        handleSelectLine(filePath, e, lineNoNew ?? lineNoOld, "right");
+      }
+    },
+    [handleSelectLine],
   );
 
   const startInlineThreadFromLine = useCallback(
@@ -806,6 +924,13 @@ export function DiffScreen({
   const handleLineGutterMouseDown = useCallback(
     (filePath: string, _e: MouseEvent, lineNo: number | null, side?: DiffSelectionSide) => {
       if (lineNo === null) return;
+      if (typeof window !== "undefined") {
+        clearStaleDiffSelection(
+          virtualListRef.current,
+          window.getSelection?.(),
+          typeof document !== "undefined" ? document.activeElement : null,
+        );
+      }
       dragSelectionRef.current = {
         kind: "gutter",
         filePath,
@@ -821,6 +946,13 @@ export function DiffScreen({
 
   const handlePlusDragStart = useCallback(
     (filePath: string, _e: MouseEvent, lineNo: number, side?: DiffSelectionSide) => {
+      if (typeof window !== "undefined") {
+        clearStaleDiffSelection(
+          virtualListRef.current,
+          window.getSelection?.(),
+          typeof document !== "undefined" ? document.activeElement : null,
+        );
+      }
       dragSelectionRef.current = {
         kind: "plus",
         filePath,
@@ -998,6 +1130,37 @@ export function DiffScreen({
     }
     return stream.files[0];
   }, [stream, activeFilePath]);
+  stickyFileRef.current = stickyFile;
+
+  const handleSidebarSelect = useCallback(
+    (nextSelection: ModuleSelection) => {
+      programmaticJumpBlockRef.current = null;
+      updateSelection(nextSelection);
+    },
+    [updateSelection],
+  );
+
+  const handleCloseWorkingTree = useCallback(() => {
+    setWorkingTreeOpen(false);
+  }, []);
+
+  const handleViewportScroll = useCallback(() => {
+    const container = scrollContainerRef.current;
+    if (container) {
+      const nextTop = container.scrollTop;
+      if (nextTop !== lastScrollTopRef.current) {
+        lastScrollTopRef.current = nextTop;
+        if (typeof window !== "undefined") {
+          clearStaleDiffSelection(
+            virtualListRef.current,
+            window.getSelection?.(),
+            typeof document !== "undefined" ? document.activeElement : null,
+          );
+        }
+      }
+    }
+    scheduleViewportSync();
+  }, [scheduleViewportSync]);
 
   const targetLabel = formatDiffTargetLabel(stream?.target ?? effectiveTarget);
   const sidebarFiles = catalogFiles.length > 0 ? catalogFiles : (stream?.files ?? []);
@@ -1014,10 +1177,7 @@ export function DiffScreen({
         sidebarOpen={sidebarOpen}
         tourStepsByPath={tourStepsByPath}
         onToggleSidebar={onToggleSidebar}
-        onSelect={(nextSelection) => {
-          programmaticJumpBlockRef.current = null;
-          updateSelection(nextSelection);
-        }}
+        onSelect={handleSidebarSelect}
       />
 
       {/* Main Full-Width Diff Pane */}
@@ -1247,15 +1407,19 @@ export function DiffScreen({
 
               <div
                 ref={scrollContainerRef}
+                onScroll={handleViewportScroll}
                 onWheel={() => {
                   programmaticJumpBlockRef.current = null;
                 }}
                 onPointerDown={() => {
                   programmaticJumpBlockRef.current = null;
                 }}
-                className="h-full w-full overflow-y-auto overflow-x-hidden bg-[var(--gb-bg)]"
+                className={`h-full w-full overflow-y-auto overflow-x-hidden bg-[var(--gb-bg)] selection:bg-[var(--gb-primary)]/30 selection:text-[var(--gb-fg)] ${
+                  isDraggingSelection ? "select-none" : ""
+                }`}
               >
                 <div
+                  ref={virtualListRef}
                   style={{
                     height: `${virtualizer.getTotalSize() + 96}px`,
                     position: "relative",
@@ -1274,6 +1438,8 @@ export function DiffScreen({
                           top: 0,
                           left: 0,
                           width: "100%",
+                          height: hasDynamicMeasurement ? undefined : `${virtualItem.size}px`,
+                          contain: hasDynamicMeasurement ? "layout style" : "layout style paint",
                           transform: `translateY(${virtualItem.start}px)`,
                         }}
                       >
@@ -1286,6 +1452,7 @@ export function DiffScreen({
                           highlightedAnchor={highlightedAnchor}
                           wrapLines={wrapLines}
                           onSelectLine={handleSelectLine}
+                          onSelectUnifiedContextLine={handleSelectUnifiedContextLine}
                           onStartInlineThread={handleStartInlineThread}
                           onStartRangeInlineThread={handleStartRangeInlineThread}
                           onLineGutterMouseDown={handleLineGutterMouseDown}
@@ -1305,9 +1472,9 @@ export function DiffScreen({
 
             {/* Interactive Right-Edge Change Minimap */}
             <DiffMinimap
+              ref={minimapRef}
               bars={minimapBars}
-              viewportBand={viewportBand}
-              totalRows={flattened.totalStreamRows}
+              totalRows={minimapMaxRow}
               onJumpRatio={handleMinimapJumpRatio}
             />
           </div>
@@ -1328,7 +1495,7 @@ export function DiffScreen({
             provider={provider}
             modelId={modelId}
             availableModelIds={availableModelIds}
-            onClose={() => setWorkingTreeOpen(false)}
+            onClose={handleCloseWorkingTree}
             onJumpToFile={handleJumpToFile}
             onStageFile={onStageFile}
             onUnstageFile={onUnstageFile}
@@ -1356,7 +1523,11 @@ interface FileStreamHeaderProps {
   sticky?: boolean;
 }
 
-export function FileStreamHeader({ file, targetLabel, sticky = false }: FileStreamHeaderProps) {
+export const FileStreamHeader = memo(function FileStreamHeader({
+  file,
+  targetLabel,
+  sticky = false,
+}: FileStreamHeaderProps) {
   const meta = getFileStatusMeta(file.status);
   const [copied, setCopied] = useState(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1453,7 +1624,7 @@ export function FileStreamHeader({ file, targetLabel, sticky = false }: FileStre
       </div>
     </div>
   );
-}
+});
 
 interface VirtualizedDiffRowProps {
   item: ReturnType<typeof flattenDiffStream>["items"][number];
@@ -1468,6 +1639,12 @@ interface VirtualizedDiffRowProps {
     e: MouseEvent,
     lineNo: number | null,
     side?: DiffSelectionSide,
+  ) => void;
+  onSelectUnifiedContextLine: (
+    filePath: string,
+    e: MouseEvent,
+    lineNoOld: number | null,
+    lineNoNew: number | null,
   ) => void;
   onStartInlineThread: (filePath: string, lineNo: number, side?: DiffSelectionSide) => void;
   onStartRangeInlineThread: () => void;
@@ -1495,7 +1672,171 @@ interface VirtualizedDiffRowProps {
   renderHunkAfterAnchorSlot?: (filePath: string, row: SplitDiffRow) => ReactNode;
 }
 
-function VirtualizedDiffRow({
+interface RowVisualSnapshot {
+  mode: DiffSelectionMode;
+  isStart: boolean;
+  isEnd: boolean;
+  side: DiffSelectionSide | undefined;
+  rangeActionLabel: string | undefined;
+  isHighlighted: boolean;
+  showHighlightedBadge: boolean;
+}
+
+function resolveVirtualizedRowVisual(
+  item: VirtualizedDiffRowProps["item"],
+  activeAnchor: CodeAnchor | null | undefined,
+  activeSide: DiffSelectionSide,
+  isDraggingSelection: boolean,
+  highlightedAnchor: CodeAnchor | null | undefined,
+): RowVisualSnapshot {
+  if (item.kind === "split-row") {
+    const activeFileMatch = activeAnchor?.file_path === item.file.path;
+    const selectionLineNo = activeFileMatch
+      ? resolveRowLineNumberForSide(item.row, activeSide)
+      : null;
+    const selState = activeFileMatch
+      ? getLineSelectionState(item.file.path, selectionLineNo, activeAnchor)
+      : { mode: "none" as DiffSelectionMode, isStart: false, isEnd: false };
+    const highlightLineNo = resolveRowLineNumber(item.row);
+    const isHighlighted = isLineInAnchor(item.file.path, highlightLineNo, highlightedAnchor);
+    const showHighlightedBadge =
+      isHighlighted &&
+      highlightedAnchor !== null &&
+      highlightedAnchor !== undefined &&
+      highlightLineNo === highlightedAnchor.start_line;
+    const rangeActionLabel =
+      selState.mode === "range" &&
+      selState.isEnd &&
+      activeAnchor &&
+      isMultiLineAnchor(activeAnchor) &&
+      !isDraggingSelection
+        ? `${formatAnchorLineRangeLabel(activeAnchor)} にコメント / AI質問`
+        : undefined;
+    return {
+      mode: selState.mode,
+      isStart: selState.isStart,
+      isEnd: selState.isEnd,
+      side: selState.mode !== "none" ? activeSide : undefined,
+      rangeActionLabel,
+      isHighlighted,
+      showHighlightedBadge,
+    };
+  }
+
+  if (item.kind === "unified-row") {
+    const rowMatchesActiveSide =
+      (item.side === "delete" && activeSide === "left") ||
+      (item.side === "insert" && activeSide === "right") ||
+      item.side === "context";
+    const selectionLineNo = rowMatchesActiveSide
+      ? activeSide === "left"
+        ? item.lineNoOld
+        : item.lineNoNew
+      : null;
+    const selState =
+      activeAnchor && activeAnchor.file_path === item.file.path && rowMatchesActiveSide
+        ? getLineSelectionState(item.file.path, selectionLineNo, activeAnchor)
+        : { mode: "none" as DiffSelectionMode, isStart: false, isEnd: false };
+    const highlightLineNo = resolveRowLineNumber(item.row, item.side);
+    const isHighlighted = isLineInAnchor(item.file.path, highlightLineNo, highlightedAnchor);
+    const showHighlightedBadge =
+      isHighlighted &&
+      highlightedAnchor !== null &&
+      highlightedAnchor !== undefined &&
+      highlightLineNo === highlightedAnchor.start_line &&
+      (item.side !== "delete" || item.isLastRowOfSplit);
+    const rangeActionLabel =
+      selState.mode === "range" &&
+      selState.isEnd &&
+      activeAnchor &&
+      isMultiLineAnchor(activeAnchor) &&
+      !isDraggingSelection
+        ? `${formatAnchorLineRangeLabel(activeAnchor)} にコメント / AI質問`
+        : undefined;
+    return {
+      mode: selState.mode,
+      isStart: selState.isStart,
+      isEnd: selState.isEnd,
+      side: selState.mode !== "none" ? activeSide : undefined,
+      rangeActionLabel,
+      isHighlighted,
+      showHighlightedBadge,
+    };
+  }
+
+  return {
+    mode: "none",
+    isStart: false,
+    isEnd: false,
+    side: undefined,
+    rangeActionLabel: undefined,
+    isHighlighted: false,
+    showHighlightedBadge: false,
+  };
+}
+
+function areVirtualizedDiffRowPropsEqual(
+  prev: VirtualizedDiffRowProps,
+  next: VirtualizedDiffRowProps,
+): boolean {
+  if (
+    prev.item !== next.item ||
+    prev.targetLabel !== next.targetLabel ||
+    prev.wrapLines !== next.wrapLines ||
+    prev.onSelectLine !== next.onSelectLine ||
+    prev.onSelectUnifiedContextLine !== next.onSelectUnifiedContextLine ||
+    prev.onStartInlineThread !== next.onStartInlineThread ||
+    prev.onStartRangeInlineThread !== next.onStartRangeInlineThread ||
+    prev.onLineGutterMouseDown !== next.onLineGutterMouseDown ||
+    prev.onPlusDragStart !== next.onPlusDragStart ||
+    prev.onSplitRowMouseEnter !== next.onSplitRowMouseEnter ||
+    prev.onUnifiedRowMouseEnter !== next.onUnifiedRowMouseEnter ||
+    prev.onExpandHunk !== next.onExpandHunk ||
+    prev.renderInlineSlot !== next.renderInlineSlot ||
+    prev.renderHunkAfterAnchorSlot !== next.renderHunkAfterAnchorSlot
+  ) {
+    return false;
+  }
+
+  if (prev.item.kind !== "split-row" && prev.item.kind !== "unified-row") {
+    return true;
+  }
+
+  if (
+    prev.activeAnchor === next.activeAnchor &&
+    prev.activeSide === next.activeSide &&
+    prev.isDraggingSelection === next.isDraggingSelection &&
+    prev.highlightedAnchor === next.highlightedAnchor
+  ) {
+    return true;
+  }
+
+  const prevVis = resolveVirtualizedRowVisual(
+    prev.item,
+    prev.activeAnchor,
+    prev.activeSide,
+    prev.isDraggingSelection,
+    prev.highlightedAnchor,
+  );
+  const nextVis = resolveVirtualizedRowVisual(
+    next.item,
+    next.activeAnchor,
+    next.activeSide,
+    next.isDraggingSelection,
+    next.highlightedAnchor,
+  );
+  return (
+    prevVis.mode === nextVis.mode &&
+    prevVis.isStart === nextVis.isStart &&
+    prevVis.isEnd === nextVis.isEnd &&
+    prevVis.side === nextVis.side &&
+    prevVis.rangeActionLabel === nextVis.rangeActionLabel &&
+    prevVis.isHighlighted === nextVis.isHighlighted &&
+    prevVis.showHighlightedBadge === nextVis.showHighlightedBadge
+  );
+}
+
+const VirtualizedDiffRow = memo(function VirtualizedDiffRow({
   item,
   targetLabel,
   activeAnchor,
@@ -1504,6 +1845,7 @@ function VirtualizedDiffRow({
   highlightedAnchor,
   wrapLines,
   onSelectLine,
+  onSelectUnifiedContextLine,
   onStartInlineThread,
   onStartRangeInlineThread,
   onLineGutterMouseDown,
@@ -1519,28 +1861,13 @@ function VirtualizedDiffRow({
       return <FileStreamHeader file={item.file} targetLabel={targetLabel} />;
 
     case "split-row": {
-      const activeFileMatch = activeAnchor?.file_path === item.file.path;
-      const selectionLineNo = activeFileMatch
-        ? resolveRowLineNumberForSide(item.row, activeSide)
-        : null;
-      const selState = activeFileMatch
-        ? getLineSelectionState(item.file.path, selectionLineNo, activeAnchor)
-        : { mode: "none" as DiffSelectionMode, isStart: false, isEnd: false };
-      const highlightLineNo = resolveRowLineNumber(item.row);
-      const isHighlighted = isLineInAnchor(item.file.path, highlightLineNo, highlightedAnchor);
-      const showHighlightedBadge =
-        isHighlighted &&
-        highlightedAnchor !== null &&
-        highlightedAnchor !== undefined &&
-        highlightLineNo === highlightedAnchor.start_line;
-      const rangeActionLabel =
-        selState.mode === "range" &&
-        selState.isEnd &&
-        activeAnchor &&
-        isMultiLineAnchor(activeAnchor) &&
-        !isDraggingSelection
-          ? `${formatAnchorLineRangeLabel(activeAnchor)} にコメント / AI質問`
-          : undefined;
+      const vis = resolveVirtualizedRowVisual(
+        item,
+        activeAnchor,
+        activeSide,
+        isDraggingSelection,
+        highlightedAnchor,
+      );
       const hunkSlot = renderHunkAfterAnchorSlot?.(item.file.path, item.row) ?? null;
       const slot = renderInlineSlot?.(item.file.path, item.row) ?? null;
 
@@ -1548,14 +1875,14 @@ function VirtualizedDiffRow({
         <div>
           <SplitDiffRowView
             row={item.row}
-            isSelected={selState.mode !== "none"}
-            selectionMode={selState.mode}
-            selectionSide={selState.mode !== "none" ? activeSide : undefined}
-            isSelectionStart={selState.isStart}
-            isSelectionEnd={selState.isEnd}
-            isHighlighted={isHighlighted}
-            showHighlightedBadge={showHighlightedBadge}
-            rangeActionLabel={rangeActionLabel}
+            isSelected={vis.mode !== "none"}
+            selectionMode={vis.mode}
+            selectionSide={vis.side}
+            isSelectionStart={vis.isStart}
+            isSelectionEnd={vis.isEnd}
+            isHighlighted={vis.isHighlighted}
+            showHighlightedBadge={vis.showHighlightedBadge}
+            rangeActionLabel={vis.rangeActionLabel}
             onRangeActionClick={onStartRangeInlineThread}
             wrapLines={wrapLines}
             onSelectLine={(e, clickedLine, side) =>
@@ -1572,43 +1899,24 @@ function VirtualizedDiffRow({
             }
             onRowMouseEnter={() => onSplitRowMouseEnter(item.file.path, item.row)}
           />
-          {hunkSlot}
-          {slot}
+          {(hunkSlot || slot) && (
+            <div data-diff-inline-slot="true">
+              {hunkSlot}
+              {slot}
+            </div>
+          )}
         </div>
       );
     }
 
     case "unified-row": {
-      const rowMatchesActiveSide =
-        (item.side === "delete" && activeSide === "left") ||
-        (item.side === "insert" && activeSide === "right") ||
-        item.side === "context";
-      const selectionLineNo = rowMatchesActiveSide
-        ? activeSide === "left"
-          ? item.lineNoOld
-          : item.lineNoNew
-        : null;
-      const selState =
-        activeAnchor && activeAnchor.file_path === item.file.path && rowMatchesActiveSide
-          ? getLineSelectionState(item.file.path, selectionLineNo, activeAnchor)
-          : { mode: "none" as DiffSelectionMode, isStart: false, isEnd: false };
-
-      const highlightLineNo = resolveRowLineNumber(item.row, item.side);
-      const isHighlighted = isLineInAnchor(item.file.path, highlightLineNo, highlightedAnchor);
-      const showHighlightedBadge =
-        isHighlighted &&
-        highlightedAnchor !== null &&
-        highlightedAnchor !== undefined &&
-        highlightLineNo === highlightedAnchor.start_line &&
-        (item.side !== "delete" || item.isLastRowOfSplit);
-      const rangeActionLabel =
-        selState.mode === "range" &&
-        selState.isEnd &&
-        activeAnchor &&
-        isMultiLineAnchor(activeAnchor) &&
-        !isDraggingSelection
-          ? `${formatAnchorLineRangeLabel(activeAnchor)} にコメント / AI質問`
-          : undefined;
+      const vis = resolveVirtualizedRowVisual(
+        item,
+        activeAnchor,
+        activeSide,
+        isDraggingSelection,
+        highlightedAnchor,
+      );
       const hunkSlot = item.isLastRowOfSplit
         ? (renderHunkAfterAnchorSlot?.(item.file.path, item.row) ?? null)
         : null;
@@ -1625,28 +1933,19 @@ function VirtualizedDiffRow({
             marker={item.marker}
             text={item.text}
             tokens={item.tokens}
-            isSelected={selState.mode !== "none"}
-            selectionMode={selState.mode}
-            selectionSide={selState.mode !== "none" ? activeSide : undefined}
-            isSelectionStart={selState.isStart}
-            isSelectionEnd={selState.isEnd}
-            isHighlighted={isHighlighted}
-            showHighlightedBadge={showHighlightedBadge}
-            rangeActionLabel={rangeActionLabel}
+            isSelected={vis.mode !== "none"}
+            selectionMode={vis.mode}
+            selectionSide={vis.side}
+            isSelectionStart={vis.isStart}
+            isSelectionEnd={vis.isEnd}
+            isHighlighted={vis.isHighlighted}
+            showHighlightedBadge={vis.showHighlightedBadge}
+            rangeActionLabel={vis.rangeActionLabel}
             onRangeActionClick={onStartRangeInlineThread}
             wrapLines={wrapLines}
             onSelectLine={(e, clickedLine, side) => {
               if (item.side === "context") {
-                const extendingLeft =
-                  e.shiftKey &&
-                  activeAnchor?.file_path === item.file.path &&
-                  activeSide === "left" &&
-                  item.lineNoOld !== null;
-                if (extendingLeft) {
-                  onSelectLine(item.file.path, e, item.lineNoOld, "left");
-                } else {
-                  onSelectLine(item.file.path, e, item.lineNoNew ?? item.lineNoOld, "right");
-                }
+                onSelectUnifiedContextLine(item.file.path, e, item.lineNoOld, item.lineNoNew);
                 return;
               }
               onSelectLine(item.file.path, e, clickedLine, side);
@@ -1664,8 +1963,12 @@ function VirtualizedDiffRow({
               onUnifiedRowMouseEnter(item.file.path, item.side, item.lineNoOld, item.lineNoNew)
             }
           />
-          {hunkSlot}
-          {slot}
+          {(hunkSlot || slot) && (
+            <div data-diff-inline-slot="true">
+              {hunkSlot}
+              {slot}
+            </div>
+          )}
         </div>
       );
     }
@@ -1696,7 +1999,7 @@ function VirtualizedDiffRow({
         </div>
       );
   }
-}
+}, areVirtualizedDiffRowPropsEqual);
 
 interface EmptyDiffPlaceholderProps {
   title: string;

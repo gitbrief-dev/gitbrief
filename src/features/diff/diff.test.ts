@@ -20,13 +20,18 @@ import {
 import {
   buildModuleTree,
   changedModulesToCatalog,
+  clearStaleDiffSelection,
+  computeCenteredMinimapScrollOffset,
   computeDraggedAnchor,
   computeMinimapLayout,
+  computePreciseViewportBand,
   computeUpdatedAnchor,
   computeViewportBand,
   createEmptyDiffStream,
+  DIFF_ROW_HEIGHT,
   type DiffSelectionSide,
   extractSelectedLinesText,
+  FILE_HEADER_HEIGHT,
   findActiveChangeBlock,
   flattenDiffStream,
   formatAnchorLineRangeLabel,
@@ -40,11 +45,13 @@ import {
   isSameAnchor,
   mergeLoadedFilesIntoCatalog,
   minimapRatioToVirtualIndex,
+  resolveMinimapMaxRow,
   resolveNextChangeBlockIndex,
   resolvePreferredInitialSelection,
   resolveRowLineNumberForSide,
   splitModuleAndName,
   toCatalogSkeleton,
+  type VirtualItemViewportRange,
   workingTreeFilesToCatalog,
 } from "./diffModel";
 import { ModuleSidebar } from "./ModuleSidebar";
@@ -1455,5 +1462,244 @@ describe("diffModel: memory-bounded catalog, context dedup fallback & typed inde
         hasHunkAfterAnchorSlot: true,
       }),
     ).toBe(true);
+  });
+});
+
+describe("diffModel: pixel-accurate minimap viewport band & WebKitGTK selection leak guard", () => {
+  function makeLargeSingleFileStream(totalRows: number): ModuleDiffStream {
+    const rows: SplitDiffRow[] = [];
+    for (let i = 0; i < totalRows; i += 1) {
+      const isModifyBeforeViewport = i >= 995 && i <= 999;
+      const isModifyInsideViewport = i === 1024;
+      const isModifyAfterViewport = i === 1050;
+      if (isModifyBeforeViewport || isModifyInsideViewport || isModifyAfterViewport) {
+        rows.push({
+          row_index: i,
+          kind: "modify",
+          left_line_no: i + 1,
+          right_line_no: i + 1,
+          left_text: `const oldVal_${i} = 1;`,
+          right_text: `const newVal_${i} = 2;`,
+          left_tokens: [],
+          right_tokens: [],
+        });
+      } else {
+        rows.push(makeContextRow(i, i + 1, `const unchanged_${i} = true;`));
+      }
+    }
+    return {
+      target: { kind: "working_tree" },
+      files: [
+        {
+          path: "src/large/module.ts",
+          old_path: null,
+          module_path: "src/large",
+          file_name: "module.ts",
+          status: "modified",
+          is_binary: false,
+          old_line_count: totalRows,
+          new_line_count: totalRows,
+          additions: 7,
+          deletions: 7,
+          hidden_lines: 0,
+          rows,
+        },
+      ],
+      total_rows: totalRows,
+      total_additions: 7,
+      total_deletions: 7,
+      minimap: [
+        { row_offset: 0, row_span: 1, kind: "file_boundary", file_path: "src/large/module.ts" },
+        { row_offset: 995, row_span: 5, kind: "modify", file_path: "src/large/module.ts" },
+        { row_offset: 1024, row_span: 1, kind: "modify", file_path: "src/large/module.ts" },
+        { row_offset: 1050, row_span: 1, kind: "modify", file_path: "src/large/module.ts" },
+      ],
+    };
+  }
+
+  it("excludes overscan rows and sticky header occlusion so markers outside visible lines never enter the minimap frame", () => {
+    const totalRows = 1700;
+    const stream = makeLargeSingleFileStream(totalRows);
+    const flattened = flattenDiffStream(stream, { layoutMode: "split" });
+    const maxRow = resolveMinimapMaxRow(stream.minimap, flattened.totalStreamRows);
+    const bars = computeMinimapLayout(stream.minimap, flattened.totalStreamRows);
+
+    // Viewport displays lines 1005..1045 (0-based streamRow 1004..1044, 41 rows) below 36px sticky header.
+    // Virtualizer mounts 12 overscan rows above and below (virtual indices 993..1057).
+    const firstVisibleStreamRow = 1004;
+    const visibleLineCount = 41;
+    const firstVisibleRowStartPx = FILE_HEADER_HEIGHT + firstVisibleStreamRow * DIFF_ROW_HEIGHT;
+    const scrollTop = firstVisibleRowStartPx - FILE_HEADER_HEIGHT;
+    const clientHeight = FILE_HEADER_HEIGHT + visibleLineCount * DIFF_ROW_HEIGHT;
+
+    const virtualItems: VirtualItemViewportRange[] = [];
+    for (let vIdx = 993; vIdx <= 1057; vIdx += 1) {
+      const start = FILE_HEADER_HEIGHT + (vIdx - 1) * DIFF_ROW_HEIGHT;
+      virtualItems.push({
+        index: vIdx,
+        start,
+        end: start + DIFF_ROW_HEIGHT,
+        size: DIFF_ROW_HEIGHT,
+      });
+    }
+
+    const band = computePreciseViewportBand({
+      virtualItems,
+      scrollTop,
+      clientHeight,
+      stickyHeaderHeight: FILE_HEADER_HEIGHT,
+      result: flattened,
+      maxRow,
+    });
+
+    expect(band.topPct).toBeCloseTo((1004 / totalRows) * 100, 4);
+    expect(band.heightPct).toBeCloseTo((41 / totalRows) * 100, 4);
+    // Must not inflate a 2.41% viewport to 4%
+    expect(band.heightPct).toBeLessThan(3);
+
+    const beforeBar = bars[1]; // rows 995..999 (above visible line 1005, inside overscan!)
+    const insideBar = bars[2]; // row 1024 (visible line 1025)
+    const afterBar = bars[3]; // row 1050 (below visible line 1045, inside bottom overscan!)
+
+    expect(beforeBar.topPct + beforeBar.heightPct).toBeLessThan(band.topPct);
+    expect(insideBar.topPct).toBeGreaterThanOrEqual(band.topPct);
+    expect(insideBar.topPct).toBeLessThanOrEqual(band.topPct + band.heightPct);
+    expect(afterBar.topPct).toBeGreaterThan(band.topPct + band.heightPct);
+  });
+
+  it("centers minimap click jumps in the visible code area below the sticky header", () => {
+    const clientHeight = FILE_HEADER_HEIGHT + 40 * DIFF_ROW_HEIGHT;
+    const targetRowOffsetPx = FILE_HEADER_HEIGHT + 1000 * DIFF_ROW_HEIGHT;
+    const centeredScrollTop = computeCenteredMinimapScrollOffset({
+      itemOffset: targetRowOffsetPx,
+      itemHeight: DIFF_ROW_HEIGHT,
+      clientHeight,
+      stickyHeaderHeight: FILE_HEADER_HEIGHT,
+    });
+
+    // Visible code center should align with the target row midpoint.
+    const visibleCodeCenterPx =
+      centeredScrollTop + FILE_HEADER_HEIGHT + (clientHeight - FILE_HEADER_HEIGHT) / 2;
+    expect(visibleCodeCenterPx).toBeCloseTo(targetRowOffsetPx + DIFF_ROW_HEIGHT / 2, 4);
+  });
+
+  it("maps unified modify rows and collapsed hunks accurately in computePreciseViewportBand", () => {
+    const stream = makeSampleStream();
+    const unified = flattenDiffStream(stream, { layoutMode: "unified" });
+    let cursorY = 0;
+    const allVirtualItems: VirtualItemViewportRange[] = unified.items.map((item, idx) => {
+      const size =
+        item.kind === "file-header"
+          ? FILE_HEADER_HEIGHT
+          : item.kind === "binary-notice" || item.kind === "empty-file-notice"
+            ? 56
+            : DIFF_ROW_HEIGHT;
+      const range = { index: idx, start: cursorY, end: cursorY + size, size };
+      cursorY += size;
+      return range;
+    });
+
+    const topBand = computePreciseViewportBand({
+      virtualItems: allVirtualItems,
+      scrollTop: 0,
+      clientHeight: FILE_HEADER_HEIGHT + 5 * DIFF_ROW_HEIGHT,
+      stickyHeaderHeight: FILE_HEADER_HEIGHT,
+      result: unified,
+    });
+    expect(topBand.topPct).toBeCloseTo(0, 4);
+    expect(topBand.heightPct).toBeGreaterThan(0);
+    expect(topBand.topPct + topBand.heightPct).toBeLessThanOrEqual(100);
+  });
+
+  it("renders DiffMinimap with overflow-hidden, minimum frame height, and no transition lag", () => {
+    const stream = makeSampleStream();
+    const html = renderToStaticMarkup(
+      createElement(DiffMinimap, {
+        bars: computeMinimapLayout(stream.minimap, stream.total_rows),
+        viewportBand: { topPct: 10, heightPct: 2.5 },
+        totalRows: stream.total_rows,
+        onJumpRatio: vi.fn(),
+      }),
+    );
+    expect(html).toContain('data-testid="minimap-viewport-frame"');
+    expect(html).toContain("overflow-hidden");
+    expect(html).toContain("min-height:6px");
+    expect(html).not.toContain("transition-[top,height]");
+  });
+
+  it("clears native selections inside the virtualized diff container while preserving sidebar and inline input selections", () => {
+    const makeNode = (tagName: string, inInlineSlot = false): Node => {
+      const node = {
+        nodeType: 1,
+        tagName,
+        isContentEditable: false,
+        closest: (selector: string) => {
+          if (inInlineSlot && selector.includes("data-diff-inline-slot")) return {};
+          if (tagName === "TEXTAREA" && selector.includes("textarea")) return {};
+          if (tagName === "INPUT" && selector.includes("input")) return {};
+          return null;
+        },
+      };
+      return node as unknown as Node;
+    };
+
+    const codeSpan = makeNode("SPAN");
+    const inlineTextarea = makeNode("TEXTAREA", true);
+    const outsideSpan = makeNode("SPAN");
+    const container = {
+      contains: (node: Node | null) => node === codeSpan || node === inlineTextarea,
+    };
+
+    // 1. Selection inside code row -> cleared
+    const removeCodeRanges = vi.fn();
+    expect(
+      clearStaleDiffSelection(container, {
+        rangeCount: 1,
+        anchorNode: codeSpan,
+        focusNode: codeSpan,
+        removeAllRanges: removeCodeRanges,
+      }),
+    ).toBe(true);
+    expect(removeCodeRanges).toHaveBeenCalledTimes(1);
+
+    // 2. Selection promoted directly to container node (WebKitGTK detached row leak) -> cleared
+    const removeContainerRanges = vi.fn();
+    expect(
+      clearStaleDiffSelection(container, {
+        rangeCount: 1,
+        anchorNode: container as unknown as Node,
+        focusNode: codeSpan,
+        removeAllRanges: removeContainerRanges,
+      }),
+    ).toBe(true);
+    expect(removeContainerRanges).toHaveBeenCalledTimes(1);
+
+    // 3. Selection inside inline review card textarea -> preserved
+    const removeInlineRanges = vi.fn();
+    expect(
+      clearStaleDiffSelection(
+        container,
+        {
+          rangeCount: 1,
+          anchorNode: inlineTextarea,
+          focusNode: inlineTextarea,
+          removeAllRanges: removeInlineRanges,
+        },
+        inlineTextarea as unknown as Element,
+      ),
+    ).toBe(false);
+    expect(removeInlineRanges).not.toHaveBeenCalled();
+
+    // 4. Selection outside diff container (e.g. sidebar) -> preserved
+    const removeOutsideRanges = vi.fn();
+    expect(
+      clearStaleDiffSelection(container, {
+        rangeCount: 1,
+        anchorNode: outsideSpan,
+        focusNode: outsideSpan,
+        removeAllRanges: removeOutsideRanges,
+      }),
+    ).toBe(false);
+    expect(removeOutsideRanges).not.toHaveBeenCalled();
   });
 });

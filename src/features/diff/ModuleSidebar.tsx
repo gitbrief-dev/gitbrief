@@ -11,7 +11,7 @@ import {
   SkipForward,
   X,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import type { FullFileDiff } from "../../generated/bindings";
 import {
   buildModuleTree,
@@ -48,7 +48,7 @@ const DEFAULT_SELECTION: ModuleSelection = { kind: "all" };
 /**
  * Collapsible left `MODULES` sidebar matching the fullscreen Diff specification.
  */
-export function ModuleSidebar({
+export const ModuleSidebar = memo(function ModuleSidebar({
   files,
   selection,
   activeFilePath,
@@ -190,7 +190,7 @@ export function ModuleSidebar({
       </nav>
     </aside>
   );
-}
+});
 
 interface ModuleBranchProps {
   node: ModuleTreeNode;
