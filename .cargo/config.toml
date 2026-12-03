@@ -1,0 +1,6 @@
+# Keep bundled local speech-recognition (ggml / whisper.cpp) builds portable by
+# default instead of emitting host-specific `-march=native` instructions
+# (such as AVX-VNNI `vpdpbusd` or AVX-512 `zmm`) that trigger SIGILL on other
+# CPUs. Developers can opt into host-tuned local builds via `GGML_NATIVE=ON`.
+[env]
+GGML_NATIVE = { value = "OFF", force = false }
