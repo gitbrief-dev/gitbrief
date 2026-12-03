@@ -120,6 +120,39 @@ impl GitHubApiError {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct RepoInstallationInfo {
+    pub installation: AgentBotInstallation,
+    pub permissions: BTreeMap<String, String>,
+}
+
+pub(crate) fn build_requested_token_permissions(
+    granted: &BTreeMap<String, String>,
+) -> BTreeMap<&'static str, &'static str> {
+    let mut requested = BTreeMap::new();
+    requested.insert("contents", "write");
+    requested.insert("pull_requests", "write");
+    if granted.get("workflows").map(String::as_str) == Some("write") {
+        requested.insert("workflows", "write");
+    }
+    if granted.get("issues").map(String::as_str) == Some("write") {
+        requested.insert("issues", "write");
+    }
+    if matches!(
+        granted.get("actions").map(String::as_str),
+        Some("read" | "write")
+    ) {
+        requested.insert("actions", "read");
+    }
+    if matches!(
+        granted.get("checks").map(String::as_str),
+        Some("read" | "write")
+    ) {
+        requested.insert("checks", "read");
+    }
+    requested
+}
+
 pub(crate) trait GitHubAppApi: Send + Sync {
     fn exchange_manifest_code(
         &self,
@@ -137,12 +170,13 @@ pub(crate) trait GitHubAppApi: Send + Sync {
         jwt: &str,
         owner: &str,
         repo: &str,
-    ) -> Result<AgentBotInstallation, GitHubApiError>;
+    ) -> Result<RepoInstallationInfo, GitHubApiError>;
     fn create_installation_access_token(
         &self,
         jwt: &str,
         installation_id: &str,
         repo_name: &str,
+        requested_permissions: &BTreeMap<&'static str, &'static str>,
     ) -> Result<GitHubInstallationAccessToken, GitHubApiError>;
     fn create_pull_request(
         &self,
@@ -320,13 +354,18 @@ impl GitHubAppApi for ReqwestGitHubAppApi {
         jwt: &str,
         owner: &str,
         repo: &str,
-    ) -> Result<AgentBotInstallation, GitHubApiError> {
+    ) -> Result<RepoInstallationInfo, GitHubApiError> {
         let clean_owner = validate_url_segment(owner, "owner")?;
         let clean_repo = validate_url_segment(repo, "repo")?;
         let path = format!("/repos/{clean_owner}/{clean_repo}/installation");
         let raw: RawInstallation =
             self.send_json(reqwest::Method::GET, &path, Some(jwt), None, &[jwt])?;
-        convert_installation(raw)
+        let permissions = raw.permissions.clone().unwrap_or_default();
+        let installation = convert_installation(raw)?;
+        Ok(RepoInstallationInfo {
+            installation,
+            permissions,
+        })
     }
 
     fn create_installation_access_token(
@@ -334,16 +373,14 @@ impl GitHubAppApi for ReqwestGitHubAppApi {
         jwt: &str,
         installation_id: &str,
         repo_name: &str,
+        requested_permissions: &BTreeMap<&'static str, &'static str>,
     ) -> Result<GitHubInstallationAccessToken, GitHubApiError> {
         let clean_inst = validate_url_segment(installation_id, "installation_id")?;
         let clean_repo = validate_url_segment(repo_name, "repository")?;
         let path = format!("/app/installations/{clean_inst}/access_tokens");
         let body = serde_json::to_string(&CreateAccessTokenBody {
             repositories: [clean_repo],
-            permissions: AccessTokenPermissionsBody {
-                contents: "write",
-                pull_requests: "write",
-            },
+            permissions: requested_permissions,
         })
         .map_err(|err| GitHubApiError::InvalidResponse(err.to_string()))?;
 
@@ -501,18 +538,13 @@ struct RawInstallation {
     account: Option<RawInstallationAccount>,
     repository_selection: Option<String>,
     html_url: Option<String>,
-}
-
-#[derive(Serialize)]
-struct AccessTokenPermissionsBody<'a> {
-    contents: &'a str,
-    pull_requests: &'a str,
+    permissions: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Serialize)]
 struct CreateAccessTokenBody<'a> {
     repositories: [&'a str; 1],
-    permissions: AccessTokenPermissionsBody<'a>,
+    permissions: &'a BTreeMap<&'static str, &'static str>,
 }
 
 #[derive(Deserialize)]
@@ -717,7 +749,7 @@ pub(crate) fn acquire_installation_token_at(
         })?;
     let jwt = generate_github_app_jwt(app_id, &pem)?;
 
-    let installation = ctx
+    let repo_installation = ctx
         .api
         .get_repo_installation(&jwt, owner, repo)
         .map_err(|err| match err {
@@ -740,9 +772,15 @@ pub(crate) fn acquire_installation_token_at(
             )),
         })?;
 
+    let requested_permissions = build_requested_token_permissions(&repo_installation.permissions);
     let issued = ctx
         .api
-        .create_installation_access_token(&jwt, &installation.installation_id, repo)
+        .create_installation_access_token(
+            &jwt,
+            &repo_installation.installation.installation_id,
+            repo,
+            &requested_permissions,
+        )
         .map_err(|err| {
             err.into_app_error(&format!(
                 "リポジトリ {owner}/{repo} 向け短期アクセストークンの発行に失敗しました"
@@ -752,7 +790,7 @@ pub(crate) fn acquire_installation_token_at(
     let expires_at_unix = parse_rfc3339_utc_unix_secs(&issued.expires_at).unwrap_or(0);
     let entry = CachedInstallationToken {
         app_id: app_id.to_string(),
-        installation_id: installation.installation_id,
+        installation_id: repo_installation.installation.installation_id,
         repo_slug: format!("{owner}/{repo}"),
         token: issued.token,
         expires_at: issued.expires_at,
@@ -813,6 +851,7 @@ pub(crate) mod mock {
         pub app_info: Option<Result<GitHubAppInfo, GitHubApiError>>,
         pub installations: Option<Result<Vec<AgentBotInstallation>, GitHubApiError>>,
         pub repo_installation: Option<Result<AgentBotInstallation, GitHubApiError>>,
+        pub repo_installation_permissions: BTreeMap<String, String>,
         pub access_token_queue: VecDeque<Result<GitHubInstallationAccessToken, GitHubApiError>>,
         pub create_pr_queue: VecDeque<Result<GitHubCreatedPullRequest, GitHubApiError>>,
         pub viewer_login: Option<String>,
@@ -820,6 +859,7 @@ pub(crate) mod mock {
         pub create_pr_tokens_seen: Vec<String>,
         pub manifest_codes_seen: Vec<String>,
         pub last_installation_repo_requested: Option<(String, String)>,
+        pub last_token_permissions_requested: Option<BTreeMap<String, String>>,
     }
 
     #[derive(Default)]
@@ -889,13 +929,18 @@ pub(crate) mod mock {
             _jwt: &str,
             owner: &str,
             repo: &str,
-        ) -> Result<AgentBotInstallation, GitHubApiError> {
+        ) -> Result<RepoInstallationInfo, GitHubApiError> {
             let mut guard = self.state.lock().unwrap();
             guard.last_installation_repo_requested = Some((owner.to_string(), repo.to_string()));
-            guard.repo_installation.clone().unwrap_or_else(|| {
+            let permissions = guard.repo_installation_permissions.clone();
+            let installation = guard.repo_installation.clone().unwrap_or_else(|| {
                 Err(GitHubApiError::NotFound(
                     "mock repo installation not found".to_string(),
                 ))
+            })?;
+            Ok(RepoInstallationInfo {
+                installation,
+                permissions,
             })
         }
 
@@ -904,9 +949,16 @@ pub(crate) mod mock {
             _jwt: &str,
             _installation_id: &str,
             _repo_name: &str,
+            requested_permissions: &BTreeMap<&'static str, &'static str>,
         ) -> Result<GitHubInstallationAccessToken, GitHubApiError> {
             let mut guard = self.state.lock().unwrap();
             guard.issued_token_count += 1;
+            guard.last_token_permissions_requested = Some(
+                requested_permissions
+                    .iter()
+                    .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                    .collect(),
+            );
             guard.access_token_queue.pop_front().unwrap_or_else(|| {
                 Err(GitHubApiError::InvalidResponse(
                     "mock access_token_queue empty".to_string(),

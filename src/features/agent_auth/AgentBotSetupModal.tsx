@@ -1060,8 +1060,8 @@ export function AgentBotSetupModal({
                   </div>
                 ) : (
                   <div className="rounded-lg border border-dashed border-[var(--gb-border)] bg-[var(--gb-surface)]/50 px-3 py-2 text-[11px] text-[var(--gb-muted)]">
-                    対象リポジトリでの Installation Token 発給可否と権限（contents:write /
-                    pull_requests:write）を確認します。
+                    対象リポジトリでの Installation Token 発給可否と付与権限（contents:write /
+                    pull_requests:write・付与済みの workflows:write 等）を確認します。
                   </div>
                 )}
               </section>
