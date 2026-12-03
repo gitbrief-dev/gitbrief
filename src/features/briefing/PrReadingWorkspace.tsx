@@ -1,4 +1,5 @@
 import {
+  ChevronDown,
   CircleDot,
   CornerDownLeft,
   ExternalLink,
@@ -341,21 +342,32 @@ export function PrReadingWorkspace({ repoPath, prNumber, ...settings }: Props) {
   const issueControls = (
     <>
       {docs.issues.length > 1 && (
-        <select
-          aria-label="関連 Issue を選択"
-          value={selected}
-          onChange={(e) => {
-            setSelected(e.target.value);
-            setIssue(null);
-            setIssueError("");
-          }}
-        >
-          {docs.issues.map((i) => (
-            <option key={i.url} value={i.url}>
-              {new URL(i.url).pathname.split("/").slice(1, 3).join("/")} #{i.number} {i.title}
-            </option>
-          ))}
-        </select>
+        <div className="relative inline-block max-w-full">
+          <select
+            aria-label="関連 Issue を選択"
+            value={selected}
+            onChange={(e) => {
+              setSelected(e.target.value);
+              setIssue(null);
+              setIssueError("");
+            }}
+            className="w-full appearance-none rounded border border-[var(--gb-border)] bg-[var(--gb-bg)] py-1 pr-7 pl-2 text-xs text-[var(--gb-fg)] outline-none [color-scheme:dark] focus:border-[var(--gb-primary)]"
+          >
+            {docs.issues.map((i) => (
+              <option
+                key={i.url}
+                value={i.url}
+                className="bg-[var(--gb-surface)] text-[var(--gb-fg)]"
+              >
+                {new URL(i.url).pathname.split("/").slice(1, 3).join("/")} #{i.number} {i.title}
+              </option>
+            ))}
+          </select>
+          <ChevronDown
+            className="pointer-events-none absolute top-1/2 right-2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--gb-muted)]"
+            aria-hidden="true"
+          />
+        </div>
       )}
       {!currentIssue && (
         <p role="status">

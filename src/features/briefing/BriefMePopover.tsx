@@ -1,4 +1,5 @@
 import {
+  ChevronDown,
   FileCode2,
   GitCommitHorizontal,
   GitPullRequest,
@@ -173,6 +174,14 @@ export function BriefMePopover({
   const containerRef = useRef<HTMLElement>(null);
 
   const effectiveGhItems = ghItems ?? fetchedGhItems;
+  const displayGhItems = useMemo(() => {
+    if (!selectedGhItem) return effectiveGhItems;
+    const selectedKey = ghItemToKey(selectedGhItem);
+    if (effectiveGhItems.some((item) => ghItemToKey(item) === selectedKey)) {
+      return effectiveGhItems;
+    }
+    return [selectedGhItem, ...effectiveGhItems];
+  }, [effectiveGhItems, selectedGhItem]);
   const effectiveScope = scope ?? internalScope;
   const effectiveMode = mode ?? internalMode;
   const effectiveGranularity = granularity ?? internalGranularity;
@@ -185,8 +194,8 @@ export function BriefMePopover({
       : internalSelectedKey;
 
   const selectedItem = useMemo(
-    () => findGhItemByKey(effectiveGhItems, effectiveSelectedKey),
-    [effectiveGhItems, effectiveSelectedKey],
+    () => findGhItemByKey(displayGhItems, effectiveSelectedKey),
+    [displayGhItems, effectiveSelectedKey],
   );
   const canUseUnit = canUseUnitGranularity(target, selectedItem);
   const resolvedGranularity: BriefingGranularity = canUseUnit ? effectiveGranularity : "by_file";
@@ -324,26 +333,38 @@ export function BriefMePopover({
 
       {/* PR / Issue Context Dropdown */}
       <div className="mb-3.5 space-y-1.5">
-        <select
-          aria-label="PR または Issue を選択"
-          data-testid="brief-me-gh-select"
-          value={effectiveSelectedKey}
-          onChange={(e) => {
-            const nextItem = findGhItemByKey(effectiveGhItems, e.target.value);
-            updateSelectedContext(nextItem);
-          }}
-          className="w-full rounded-md border border-[var(--gb-border)] bg-[var(--gb-bg)] px-2.5 py-1.5 text-xs text-[var(--gb-fg)] outline-none focus:border-[var(--gb-primary)]"
-        >
-          <option value="none">Diff のみ（{formatTargetBadge(target)}）</option>
-          {effectiveGhItems.map((item) => {
-            const key = ghItemToKey(item);
-            return (
-              <option key={key} value={key}>
-                {formatGhItemOptionLabel(item)}
-              </option>
-            );
-          })}
-        </select>
+        <div className="relative">
+          <select
+            aria-label="PR または Issue を選択"
+            data-testid="brief-me-gh-select"
+            value={effectiveSelectedKey}
+            onChange={(e) => {
+              const nextItem = findGhItemByKey(displayGhItems, e.target.value);
+              updateSelectedContext(nextItem);
+            }}
+            className="w-full appearance-none rounded-md border border-[var(--gb-border)] bg-[var(--gb-bg)] py-1.5 pr-8 pl-2.5 text-xs text-[var(--gb-fg)] outline-none [color-scheme:dark] focus:border-[var(--gb-primary)]"
+          >
+            <option value="none" className="bg-[var(--gb-surface)] text-[var(--gb-fg)]">
+              Diff のみ（{formatTargetBadge(target)}）
+            </option>
+            {displayGhItems.map((item) => {
+              const key = ghItemToKey(item);
+              return (
+                <option
+                  key={key}
+                  value={key}
+                  className="bg-[var(--gb-surface)] text-[var(--gb-fg)]"
+                >
+                  {formatGhItemOptionLabel(item)}
+                </option>
+              );
+            })}
+          </select>
+          <ChevronDown
+            className="pointer-events-none absolute top-1/2 right-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[var(--gb-muted)]"
+            aria-hidden="true"
+          />
+        </div>
         <div className="flex items-center justify-between text-[10px] text-[var(--gb-muted)]">
           <span>
             使用 AI: {PROVIDER_SHORT_NAMES[provider]} {effectiveModelId} ·{" "}

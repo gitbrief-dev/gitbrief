@@ -2,6 +2,7 @@ import {
   AlertTriangle,
   Archive,
   CheckCircle2,
+  ChevronDown,
   CloudOff,
   FolderGit2,
   GitBranch,
@@ -650,23 +651,33 @@ export function RepoCleanupModal({
               <div className="flex items-center gap-1.5">
                 <label className="inline-flex items-center gap-1 text-[10.5px] text-[var(--gb-muted)]">
                   <span>未更新判定</span>
-                  <select
-                    aria-label="未更新判定日数"
-                    value={staleDays}
-                    disabled={scanLoading || busy}
-                    onChange={(e) => {
-                      const next = Number(e.target.value);
-                      setStaleDays(next);
-                      void runFullScan(next);
-                    }}
-                    className="rounded border border-[var(--gb-border)] bg-[var(--gb-bg)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--gb-fg)]"
-                  >
-                    {STALE_DAY_OPTIONS.map((days) => (
-                      <option key={days} value={days}>
-                        {days}日
-                      </option>
-                    ))}
-                  </select>
+                  <span className="relative inline-flex items-center">
+                    <select
+                      aria-label="未更新判定日数"
+                      value={staleDays}
+                      disabled={scanLoading || busy}
+                      onChange={(e) => {
+                        const next = Number(e.target.value);
+                        setStaleDays(next);
+                        void runFullScan(next);
+                      }}
+                      className="appearance-none rounded border border-[var(--gb-border)] bg-[var(--gb-bg)] py-0.5 pr-5 pl-1.5 font-mono text-[10.5px] text-[var(--gb-fg)] outline-none [color-scheme:dark] focus:border-[var(--gb-primary)]"
+                    >
+                      {STALE_DAY_OPTIONS.map((days) => (
+                        <option
+                          key={days}
+                          value={days}
+                          className="bg-[var(--gb-surface)] text-[var(--gb-fg)]"
+                        >
+                          {days}日
+                        </option>
+                      ))}
+                    </select>
+                    <ChevronDown
+                      className="pointer-events-none absolute top-1/2 right-1 h-3 w-3 -translate-y-1/2 text-[var(--gb-muted)]"
+                      aria-hidden="true"
+                    />
+                  </span>
                 </label>
               </div>
             </div>

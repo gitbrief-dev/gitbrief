@@ -1,6 +1,7 @@
 @import "tailwindcss";
 
 :root {
+  color-scheme: dark;
   --gb-bg: #0f1117;
   --gb-surface: #161922;
   --gb-elevated: #1c202b;
@@ -24,4 +25,18 @@ body,
 #root {
   height: 100%;
   overflow: hidden;
+  color-scheme: dark;
+}
+
+select {
+  color-scheme: dark;
+  background-color: var(--gb-bg);
+  color: var(--gb-fg);
+}
+
+option,
+optgroup {
+  color-scheme: dark;
+  background-color: var(--gb-surface);
+  color: var(--gb-fg);
 }

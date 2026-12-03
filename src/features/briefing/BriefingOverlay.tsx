@@ -2,6 +2,7 @@ import {
   AlertCircle,
   ArrowUpRight,
   CheckCircle2,
+  ChevronDown,
   ExternalLink,
   FolderGit2,
   GitBranch,
@@ -300,29 +301,41 @@ export function BriefingOverlay({
               >
                 PR / Issue 文脈:
               </label>
-              <select
-                id="briefing-gh-context"
-                aria-label="PR または Issue を選択"
-                value={effectiveSelectedKey}
-                disabled={!repoPath && effectiveGhItems.length === 0}
-                onChange={(e) => {
-                  const nextKey = e.target.value as SelectedGhKey;
-                  const nextItem =
-                    effectiveGhItems.find((item) => ghItemToKey(item) === nextKey) ?? null;
-                  handleSelectContext(nextItem);
-                }}
-                className="min-w-0 max-w-md flex-1 rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2 py-1 text-xs text-[var(--gb-fg)] outline-none focus:border-[var(--gb-primary)] disabled:opacity-50"
-              >
-                <option value="none">Diff のみ（PR / Issue 指定なし）</option>
-                {effectiveGhItems.map((item) => {
-                  const key = ghItemToKey(item);
-                  return (
-                    <option key={key} value={key}>
-                      {formatGhItemOptionLabel(item)}
-                    </option>
-                  );
-                })}
-              </select>
+              <div className="relative min-w-0 max-w-md flex-1">
+                <select
+                  id="briefing-gh-context"
+                  aria-label="PR または Issue を選択"
+                  value={effectiveSelectedKey}
+                  disabled={!repoPath && effectiveGhItems.length === 0}
+                  onChange={(e) => {
+                    const nextKey = e.target.value as SelectedGhKey;
+                    const nextItem =
+                      effectiveGhItems.find((item) => ghItemToKey(item) === nextKey) ?? null;
+                    handleSelectContext(nextItem);
+                  }}
+                  className="w-full appearance-none rounded border border-[var(--gb-border)] bg-[var(--gb-bg)] py-1 pr-7 pl-2 text-xs text-[var(--gb-fg)] outline-none [color-scheme:dark] focus:border-[var(--gb-primary)] disabled:opacity-50"
+                >
+                  <option value="none" className="bg-[var(--gb-surface)] text-[var(--gb-fg)]">
+                    Diff のみ（PR / Issue 指定なし）
+                  </option>
+                  {effectiveGhItems.map((item) => {
+                    const key = ghItemToKey(item);
+                    return (
+                      <option
+                        key={key}
+                        value={key}
+                        className="bg-[var(--gb-surface)] text-[var(--gb-fg)]"
+                      >
+                        {formatGhItemOptionLabel(item)}
+                      </option>
+                    );
+                  })}
+                </select>
+                <ChevronDown
+                  className="pointer-events-none absolute top-1/2 right-2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--gb-muted)]"
+                  aria-hidden="true"
+                />
+              </div>
             </div>
             <span className="font-mono text-[10px] text-[var(--gb-muted)]">
               {effectiveGhItems.length} items

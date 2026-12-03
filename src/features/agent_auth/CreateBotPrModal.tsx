@@ -2,6 +2,7 @@ import {
   AlertCircle,
   Bot,
   CheckCircle2,
+  ChevronDown,
   ExternalLink,
   GitBranch,
   GitPullRequest,
@@ -411,24 +412,36 @@ export function CreateBotPrModal({
                   作業ブランチ (Head)
                 </label>
                 {candidates.length > 0 && (
-                  <select
-                    aria-label="作業ブランチ候補"
-                    value={candidates.includes(headBranch) ? headBranch : ""}
-                    onChange={(e) => {
-                      if (e.target.value) {
-                        setHeadBranch(e.target.value);
-                      }
-                    }}
-                    data-testid="bot-pr-head-select"
-                    className="max-w-[160px] rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--gb-fg)] outline-none focus:border-[var(--gb-primary)]"
-                  >
-                    <option value="">候補から選択...</option>
-                    {candidates.map((branch) => (
-                      <option key={branch} value={branch}>
-                        {branch}
+                  <div className="relative">
+                    <select
+                      aria-label="作業ブランチ候補"
+                      value={candidates.includes(headBranch) ? headBranch : ""}
+                      onChange={(e) => {
+                        if (e.target.value) {
+                          setHeadBranch(e.target.value);
+                        }
+                      }}
+                      data-testid="bot-pr-head-select"
+                      className="max-w-[160px] appearance-none rounded border border-[var(--gb-border)] bg-[var(--gb-bg)] py-0.5 pr-6 pl-1.5 font-mono text-[10px] text-[var(--gb-fg)] outline-none [color-scheme:dark] focus:border-[var(--gb-primary)]"
+                    >
+                      <option value="" className="bg-[var(--gb-surface)] text-[var(--gb-fg)]">
+                        候補から選択...
                       </option>
-                    ))}
-                  </select>
+                      {candidates.map((branch) => (
+                        <option
+                          key={branch}
+                          value={branch}
+                          className="bg-[var(--gb-surface)] text-[var(--gb-fg)]"
+                        >
+                          {branch}
+                        </option>
+                      ))}
+                    </select>
+                    <ChevronDown
+                      className="pointer-events-none absolute top-1/2 right-1.5 h-3 w-3 -translate-y-1/2 text-[var(--gb-muted)]"
+                      aria-hidden="true"
+                    />
+                  </div>
                 )}
               </div>
               <div className="flex items-center gap-1.5 rounded-md border border-[var(--gb-border)] bg-[var(--gb-bg)] px-2.5 py-1.5 focus-within:border-[var(--gb-primary)]">
@@ -454,24 +467,36 @@ export function CreateBotPrModal({
                   マージ先ブランチ (Base)
                 </label>
                 {baseCandidates.length > 1 && (
-                  <select
-                    aria-label="マージ先ブランチ候補"
-                    value={baseCandidates.includes(baseBranch) ? baseBranch : ""}
-                    onChange={(e) => {
-                      if (e.target.value) {
-                        setBaseBranch(e.target.value);
-                      }
-                    }}
-                    data-testid="bot-pr-base-select"
-                    className="max-w-[140px] rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--gb-fg)] outline-none focus:border-[var(--gb-primary)]"
-                  >
-                    <option value="">候補...</option>
-                    {baseCandidates.map((branch) => (
-                      <option key={branch} value={branch}>
-                        {branch}
+                  <div className="relative">
+                    <select
+                      aria-label="マージ先ブランチ候補"
+                      value={baseCandidates.includes(baseBranch) ? baseBranch : ""}
+                      onChange={(e) => {
+                        if (e.target.value) {
+                          setBaseBranch(e.target.value);
+                        }
+                      }}
+                      data-testid="bot-pr-base-select"
+                      className="max-w-[140px] appearance-none rounded border border-[var(--gb-border)] bg-[var(--gb-bg)] py-0.5 pr-6 pl-1.5 font-mono text-[10px] text-[var(--gb-fg)] outline-none [color-scheme:dark] focus:border-[var(--gb-primary)]"
+                    >
+                      <option value="" className="bg-[var(--gb-surface)] text-[var(--gb-fg)]">
+                        候補...
                       </option>
-                    ))}
-                  </select>
+                      {baseCandidates.map((branch) => (
+                        <option
+                          key={branch}
+                          value={branch}
+                          className="bg-[var(--gb-surface)] text-[var(--gb-fg)]"
+                        >
+                          {branch}
+                        </option>
+                      ))}
+                    </select>
+                    <ChevronDown
+                      className="pointer-events-none absolute top-1/2 right-1.5 h-3 w-3 -translate-y-1/2 text-[var(--gb-muted)]"
+                      aria-hidden="true"
+                    />
+                  </div>
                 )}
               </div>
               <input

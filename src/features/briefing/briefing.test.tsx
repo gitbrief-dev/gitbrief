@@ -1047,7 +1047,55 @@ describe("4-Stage Walkthrough UI Components (Plans 1–4) & PR Completion Modal"
     expect(popoverHtml).toContain("選んだ範囲を最初から一括で生成する");
     expect(popoverHtml).toContain("案内を開始");
     expect(popoverHtml).toContain("PR レビュー提出 / マージ");
+    expect(popoverHtml).toContain("appearance-none");
+    expect(popoverHtml).toContain("[color-scheme:dark]");
+    expect(popoverHtml).toContain("bg-[var(--gb-surface)] text-[var(--gb-fg)]");
     assertCleanReviewUi(popoverHtml);
+
+    // Merged linked PR not in open ghItems is still rendered as selected option in BriefMePopover
+    const mergedLinkedPr = {
+      number: 777,
+      kind: "pull_request" as const,
+      title: "Historical merged PR",
+      head_ref: null,
+      base_ref: null,
+      url: null,
+      state: "MERGED",
+      author_login: null,
+      is_bot_author: false,
+    };
+    const mergedPopoverHtml = renderToStaticMarkup(
+      createElement(BriefMePopover, {
+        isOpen: true,
+        onClose: vi.fn(),
+        repoPath: "/repo/gitbrief",
+        target: { kind: "commit", oid: "abcdef1234567890" },
+        provider: "agy",
+        effort: "high",
+        ghItems: SAMPLE_GH_ITEMS,
+        selectedGhItem: mergedLinkedPr,
+        onStartWalkthrough: vi.fn(),
+        onOpenPrCompletion: vi.fn(),
+      }),
+    );
+    expect(mergedPopoverHtml).toContain("PR #777");
+    expect(mergedPopoverHtml).toContain("Historical merged PR");
+
+    // Non-PR commit selection defaults BriefMePopover to "Diff のみ (Commit abcdef1)"
+    const commitOnlyPopoverHtml = renderToStaticMarkup(
+      createElement(BriefMePopover, {
+        isOpen: true,
+        onClose: vi.fn(),
+        repoPath: "/repo/gitbrief",
+        target: { kind: "commit", oid: "abcdef1234567890" },
+        provider: "agy",
+        effort: "high",
+        ghItems: SAMPLE_GH_ITEMS,
+        selectedGhItem: null,
+        onStartWalkthrough: vi.fn(),
+      }),
+    );
+    expect(commitOnlyPopoverHtml).toContain("Diff のみ（abcdef1）");
   });
 
   it("renders Plan 2 GuidedTourBar and PrOverviewGuidePanel", () => {

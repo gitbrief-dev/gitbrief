@@ -139,6 +139,7 @@ pub fn build_specta_builder() -> Builder<tauri::Wry> {
 fn apply_platform_titlebar<'a, R: tauri::Runtime, M: Manager<R>>(
     builder: WebviewWindowBuilder<'a, R, M>,
 ) -> WebviewWindowBuilder<'a, R, M> {
+    let builder = builder.theme(Some(tauri::Theme::Dark));
     #[cfg(target_os = "linux")]
     {
         builder.decorations(false)
