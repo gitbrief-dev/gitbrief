@@ -2958,7 +2958,7 @@ fn sanitize_anchor(anchor: CodeAnchor) -> Option<CodeAnchor> {
     })
 }
 
-fn extract_json_candidate(text: &str) -> Option<String> {
+pub(super) fn extract_json_candidate(text: &str) -> Option<String> {
     if text.starts_with('{') && text.ends_with('}') {
         return Some(text.to_string());
     }
