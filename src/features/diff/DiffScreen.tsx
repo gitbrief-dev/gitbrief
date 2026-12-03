@@ -22,6 +22,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { scheduleIdleMemoryRelease } from "../../app/idleMemory";
 import {
   type AiProviderKind,
   type CodeAnchor,
@@ -251,6 +252,7 @@ export function DiffScreen({
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const catalogSeqRef = useRef(0);
   const requestSeqRef = useRef(0);
+  const prevStreamFileCountRef = useRef(0);
   const lastJumpNonceRef = useRef<number | null>(null);
   const lastAnchorJumpNonceRef = useRef<number | null>(null);
   const pendingFileJumpRef = useRef<string | null>(null);
@@ -442,6 +444,7 @@ export function DiffScreen({
       })
       .catch((err) => {
         if (catalogSeqRef.current !== catSeq) return;
+        prevStreamFileCountRef.current = 0;
         setStream(null);
         onStreamFilesChangeRef.current?.([]);
         setCatalogFiles([]);
@@ -489,6 +492,10 @@ export function DiffScreen({
       })
       .then((result) => {
         if (requestSeqRef.current !== reqId) return;
+        if (prevStreamFileCountRef.current > 1 && result.files.length <= 1) {
+          scheduleIdleMemoryRelease("diff_scope_narrow");
+        }
+        prevStreamFileCountRef.current = result.files.length;
         setStream(result);
         setExpandedHunkIds(new Set());
         programmaticJumpBlockRef.current = null;
@@ -501,6 +508,7 @@ export function DiffScreen({
       })
       .catch((err) => {
         if (requestSeqRef.current !== reqId) return;
+        prevStreamFileCountRef.current = 0;
         setStream(null);
         onStreamFilesChangeRef.current?.([]);
         setError(formatAppError(err));

@@ -1367,6 +1367,16 @@ describe("diffModel: memory-bounded catalog, context dedup fallback & typed inde
     expect(cells.leftText).toBe("const shared = computeValue();");
     expect(cells.rightText).toBe("const shared = computeValue();");
 
+    // Split view renders the deduplicated context text on both left and right panes
+    const splitHtml = renderToStaticMarkup(
+      createElement(SplitDiffRowView, {
+        row: dedupContextRow,
+        isSelected: false,
+        onSelectLine: vi.fn(),
+      }),
+    );
+    expect((splitHtml.match(/const shared = computeValue\(\);/g) ?? []).length).toBe(2);
+
     const file: FullFileDiff = {
       ...makeSampleStream().files[0],
       rows: [dedupContextRow],
@@ -1378,6 +1388,27 @@ describe("diffModel: memory-bounded catalog, context dedup fallback & typed inde
         "right",
       ),
     ).toBe("const shared = computeValue();");
+    expect(
+      extractSelectedLinesText(
+        file,
+        { file_path: file.path, start_line: 12, end_line: 12 },
+        "left",
+      ),
+    ).toBe("const shared = computeValue();");
+
+    // Unified mode flattening also recovers text from left_text when right_text is empty
+    const unified = flattenDiffStream(
+      {
+        ...makeSampleStream(),
+        files: [file],
+        total_rows: 1,
+      },
+      { layoutMode: "unified" },
+    );
+    const unifiedRow = unified.items.find((item) => item.kind === "unified-row");
+    expect(unifiedRow?.kind === "unified-row" ? unifiedRow.text : "").toBe(
+      "const shared = computeValue();",
+    );
   });
 
   it("uses compact file-indexed item IDs and Int32Array row mappings in flattenDiffStream", () => {

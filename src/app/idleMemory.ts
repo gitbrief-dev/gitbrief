@@ -4,8 +4,9 @@ import { commands } from "../generated/bindings";
 
 type ReleaseIdleMemoryFn = (reason: string | null) => Promise<null>;
 
-const DEFAULT_IDLE_RELEASE_DEBOUNCE_MS = 300;
+export const DEFAULT_IDLE_RELEASE_DEBOUNCE_MS = 500;
 
+let pendingRaf: number | null = null;
 let pendingTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingReason: string | null = null;
 
@@ -34,31 +35,44 @@ export async function triggerIdleMemoryReleaseNow(reason: string | null): Promis
 }
 
 /**
- * Schedules a debounced backend idle-memory release, coalescing rapid screen/modal
- * transitions into a single IPC call.
+ * Schedules a debounced backend idle-memory release after the next browser paint
+ * (`requestAnimationFrame` + `delayMs`) so React unmounts and DOM detachment finish
+ * before WebKit caches and allocator pages are trimmed.
  */
 export function scheduleIdleMemoryRelease(
   reason: string,
   delayMs = DEFAULT_IDLE_RELEASE_DEBOUNCE_MS,
 ): void {
   if (!isTauriRuntime()) return;
+  cancelPendingIdleMemoryRelease();
   pendingReason = reason;
-  if (pendingTimer !== null) {
-    clearTimeout(pendingTimer);
+
+  const armTimer = () => {
+    pendingRaf = null;
+    pendingTimer = setTimeout(
+      () => {
+        const targetReason = pendingReason;
+        pendingTimer = null;
+        pendingReason = null;
+        void triggerIdleMemoryReleaseNow(targetReason);
+      },
+      Math.max(0, delayMs),
+    );
+  };
+
+  if (typeof requestAnimationFrame === "function") {
+    pendingRaf = requestAnimationFrame(armTimer);
+  } else {
+    armTimer();
   }
-  pendingTimer = setTimeout(
-    () => {
-      const targetReason = pendingReason;
-      pendingTimer = null;
-      pendingReason = null;
-      void triggerIdleMemoryReleaseNow(targetReason);
-    },
-    Math.max(0, delayMs),
-  );
 }
 
-/** Cancels any pending debounced idle-memory release timer. */
+/** Cancels any pending paint-deferred or debounced idle-memory release. */
 export function cancelPendingIdleMemoryRelease(): void {
+  if (pendingRaf !== null && typeof cancelAnimationFrame === "function") {
+    cancelAnimationFrame(pendingRaf);
+  }
+  pendingRaf = null;
   if (pendingTimer !== null) {
     clearTimeout(pendingTimer);
     pendingTimer = null;

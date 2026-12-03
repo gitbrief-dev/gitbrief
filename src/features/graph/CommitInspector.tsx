@@ -427,9 +427,9 @@ export function CommitInspector({
               <h3 className="text-[13.5px] font-semibold leading-snug text-[var(--gb-fg)]">
                 {selectedCommit.message_subject}
               </h3>
-              {selectedCommit.message_body && (
+              {(commitDetail?.commit.message_body || selectedCommit.message_body) && (
                 <p className="whitespace-pre-wrap text-xs leading-relaxed text-[var(--gb-muted)]">
-                  {selectedCommit.message_body}
+                  {commitDetail?.commit.message_body || selectedCommit.message_body}
                 </p>
               )}
               <div className="flex items-center justify-between pt-1 text-xs text-[var(--gb-muted)]">

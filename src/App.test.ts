@@ -182,6 +182,59 @@ describe("GitBrief v0.2.0 contracts, runtime & inline window policy", () => {
       releaseSpy.mockRejectedValueOnce(new Error("ipc unavailable"));
       await expect(triggerIdleMemoryReleaseNow("window_hidden")).resolves.toBeUndefined();
       expect(releaseSpy).toHaveBeenCalledTimes(2);
+
+      // Paint-deferred scheduling waits for requestAnimationFrame before arming debounce timer
+      const rafQueue = new Map<number, FrameRequestCallback>();
+      let rafIdSeq = 0;
+      const prevRaf = globalThis.requestAnimationFrame;
+      const prevCaf = globalThis.cancelAnimationFrame;
+      globalThis.requestAnimationFrame = (cb: FrameRequestCallback) => {
+        const id = ++rafIdSeq;
+        rafQueue.set(id, cb);
+        return id;
+      };
+      globalThis.cancelAnimationFrame = (id: number) => {
+        rafQueue.delete(id);
+      };
+
+      try {
+        scheduleIdleMemoryRelease("welcome_return", 500);
+        expect(rafQueue.size).toBe(1);
+        vi.advanceTimersByTime(1000);
+        await Promise.resolve();
+        // Still waiting for browser paint frame
+        expect(releaseSpy).toHaveBeenCalledTimes(2);
+
+        // Flush rAF -> arms 500ms timer
+        const [[firstId, firstCb]] = Array.from(rafQueue.entries());
+        rafQueue.delete(firstId);
+        firstCb(16);
+        vi.advanceTimersByTime(499);
+        await Promise.resolve();
+        expect(releaseSpy).toHaveBeenCalledTimes(2);
+
+        vi.advanceTimersByTime(1);
+        await Promise.resolve();
+        expect(releaseSpy).toHaveBeenCalledTimes(3);
+        expect(releaseSpy).toHaveBeenLastCalledWith("welcome_return");
+
+        // Cancelling while awaiting rAF aborts cleanly
+        scheduleIdleMemoryRelease("leave:diff->graph", 500);
+        expect(rafQueue.size).toBe(1);
+        cancelPendingIdleMemoryRelease();
+        expect(rafQueue.size).toBe(0);
+      } finally {
+        if (prevRaf === undefined) {
+          Reflect.deleteProperty(globalThis, "requestAnimationFrame");
+        } else {
+          globalThis.requestAnimationFrame = prevRaf;
+        }
+        if (prevCaf === undefined) {
+          Reflect.deleteProperty(globalThis, "cancelAnimationFrame");
+        } else {
+          globalThis.cancelAnimationFrame = prevCaf;
+        }
+      }
     } finally {
       if (prevProp === undefined) {
         Reflect.deleteProperty(mutableCommands, "releaseIdleMemory");

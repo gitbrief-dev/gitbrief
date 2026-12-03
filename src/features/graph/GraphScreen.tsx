@@ -83,8 +83,8 @@ export type GraphScreenProps = BaseGraphScreenProps & GraphScreenBotProps;
 export type { TreeOrientation } from "./types";
 
 const DEFAULT_SNAPSHOT_LIMIT = 500;
-const MAX_COMMIT_DETAIL_CACHE = 4;
-const MAX_RANGE_DETAIL_CACHE = 2;
+const MAX_COMMIT_DETAIL_CACHE = 1;
+const MAX_RANGE_DETAIL_CACHE = 1;
 
 /**
  * Inserts/promotes `key` in a plain object cache while evicting oldest entries beyond `maxEntries`
@@ -522,6 +522,8 @@ export function GraphScreen({
     setSyncStatusMessage(null);
     setSyncErrorMessage(null);
     setInternalWtStatus(null);
+    setInternalPrIssues([]);
+    setInternalPrIssuesError(null);
     setInternalWorktrees(null);
     setCleanupModalOpen(false);
     setCleanupBranchFilter(null);
@@ -758,9 +760,15 @@ export function GraphScreen({
     return resolveCompareBaseTarget(snapshot.commits, snapshot.refs, selectedCommit);
   }, [snapshot, selectedCommit]);
 
-  // Fetch commit detail whenever selectedCommitOid changes (only in live Tauri mode)
+  // Fetch commit detail whenever selectedCommitOid changes (only in live Tauri mode).
+  // Release cached detail immediately when selection clears (e.g. horizontal idle state).
   useEffect(() => {
-    if (detailOverride || !selectedCommitOid) return;
+    if (!selectedCommitOid) {
+      setDetailCache((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+      setDetailError(null);
+      return;
+    }
+    if (detailOverride) return;
     if (detailCache[selectedCommitOid]) {
       setDetailError(null);
       return;
@@ -811,7 +819,12 @@ export function GraphScreen({
     : null;
 
   useEffect(() => {
-    if (rangeDetailOverride || !activeRangeTarget || !rangeKey) {
+    if (!activeRangeTarget || !rangeKey) {
+      setRangeCache((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+      setRangeError(null);
+      return;
+    }
+    if (rangeDetailOverride) {
       return;
     }
     if (rangeCache[rangeKey]) {

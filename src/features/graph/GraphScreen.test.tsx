@@ -1752,5 +1752,30 @@ describe("GraphScreen & subcomponents", () => {
     );
     expect(horizontalLargeHtml).not.toContain("feGaussianBlur");
     expect(horizontalLargeHtml).not.toContain("backdrop-blur");
+
+    // 4. CommitInspector renders commitDetail.commit.message_body even when snapshot omits message_body
+    const snapshotCommitNoBody = {
+      ...PREVIEW_GRAPH_SNAPSHOT.commits[0],
+      message_body: "",
+    };
+    const fullDetail = buildPreviewCommitDetail(PREVIEW_GRAPH_SNAPSHOT.commits[0]);
+    const inspectorWithDetailBody = renderToStaticMarkup(
+      <CommitInspector
+        open={true}
+        onToggleOpen={vi.fn()}
+        selectedCommit={snapshotCommitNoBody}
+        commitDetail={fullDetail}
+        detailLoading={false}
+        detailError={null}
+        compareMode={false}
+        compareTarget={null}
+        rangeDetail={null}
+        rangeLoading={false}
+        rangeError={null}
+        onToggleCompare={vi.fn()}
+        onOpenDiff={vi.fn()}
+      />,
+    );
+    expect(inspectorWithDetailBody).toContain(fullDetail.commit.message_body);
   });
 });
