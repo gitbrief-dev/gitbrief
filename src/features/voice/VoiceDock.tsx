@@ -25,11 +25,13 @@ import {
   invokeStopAndTranscribeVoice,
   isTauriRuntime,
   normalizeNativeWaveformBars,
+  resolveVoiceDockTranscript,
   shouldUseNativeVoiceCapture,
   VOICE_PROGRESS_EVENT,
   VOICE_WAVEFORM_EVENT,
   type VoiceDockPhase,
   WAVEFORM_BAR_SLOTS,
+  withVoiceTranscriptionTimeout,
 } from "./voiceModel";
 import { buildInitialPrompt } from "./wavEncoder";
 
@@ -49,6 +51,7 @@ export interface VoiceDockProps {
   initialModelStatus?: VoiceModelStatus;
   onPrepareModel?: () => Promise<VoiceModelStatus>;
   initialPhase?: VoiceDockPhase;
+  initialInfoMsg?: string | null;
   initialTextInputOpen?: boolean;
   activateVoiceSignal?: { nonce: number; anchor?: CodeAnchor | null };
 }
@@ -70,6 +73,7 @@ export function VoiceDock({
   initialModelStatus,
   onPrepareModel,
   initialPhase = "idle",
+  initialInfoMsg = null,
   initialTextInputOpen = false,
   activateVoiceSignal,
 }: VoiceDockProps) {
@@ -81,6 +85,7 @@ export function VoiceDock({
   const [textInputOpen, setTextInputOpen] = useState(initialTextInputOpen);
   const [textDraft, setTextDraft] = useState("");
   const [lastTranscript, setLastTranscript] = useState<string | null>(null);
+  const [infoMsg, setInfoMsg] = useState<string | null>(initialInfoMsg);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const recorderRef = useRef<LiveAudioRecorder | null>(null);
@@ -187,6 +192,7 @@ export function VoiceDock({
 
   const handlePrepareModel = useCallback(async () => {
     setErrorMsg(null);
+    setInfoMsg(null);
     setModelStatus((prev) => ({ ...prev, state: "downloading", progress_pct: prev.progress_pct }));
     try {
       const next = onPrepareModel
@@ -246,9 +252,13 @@ export function VoiceDock({
         } else if (activeRecorder) {
           const recorded = await activeRecorder.stop();
           if (onTranscribe) {
-            result = await onTranscribe(recorded.wavBase64, hintPrompt);
+            result = await withVoiceTranscriptionTimeout(
+              onTranscribe(recorded.wavBase64, hintPrompt),
+            );
           } else if (isTauriRuntime()) {
-            result = await commands.transcribeAudioBase64(recorded.wavBase64, hintPrompt);
+            result = await withVoiceTranscriptionTimeout(
+              commands.transcribeAudioBase64(recorded.wavBase64, hintPrompt),
+            );
           } else {
             throw new Error(
               "ローカル音声認識は Tauri デスクトップ起動時（just dev）に動作します。",
@@ -259,17 +269,22 @@ export function VoiceDock({
           return;
         }
 
-        const spokenText = result.text.trim();
+        const outcome = resolveVoiceDockTranscript(result.text);
         if (unmountedRef.current) return;
-        if (spokenText) {
-          setLastTranscript(spokenText);
-          await onSubmitQuestion?.(spokenText, selectedAnchor ?? null, "voice");
+        if (outcome.kind === "submit") {
+          setInfoMsg(null);
+          setLastTranscript(outcome.text);
+          await onSubmitQuestion?.(outcome.text, selectedAnchor ?? null, "voice");
+        } else {
+          setLastTranscript(null);
+          setInfoMsg(outcome.notice);
         }
         if (!unmountedRef.current) {
           setPhase("idle");
         }
       } catch (err) {
         if (!unmountedRef.current) {
+          setInfoMsg(null);
           setErrorMsg(formatVoiceError(err));
           setPhase("error");
         }
@@ -279,6 +294,7 @@ export function VoiceDock({
 
     // Start recording: native Tauri audio backend first; Web Audio fallback only in browser mode.
     setErrorMsg(null);
+    setInfoMsg(null);
     setLastTranscript(null);
     try {
       if (shouldUseNativeVoiceCapture(Boolean(onTranscribe))) {
@@ -317,6 +333,7 @@ export function VoiceDock({
     const trimmed = textDraft.trim();
     if (!trimmed) return;
     setErrorMsg(null);
+    setInfoMsg(null);
     setLastTranscript(trimmed);
     setTextDraft("");
     await onSubmitQuestion?.(trimmed, selectedAnchor ?? null, "text");
@@ -340,21 +357,24 @@ export function VoiceDock({
 
   return (
     <div className="pointer-events-none fixed inset-x-0 bottom-4 z-40 flex flex-col items-center gap-2 px-4">
-      {/* Error / Transcript Feedback Banner */}
-      {(errorMsg || lastTranscript) && (
+      {/* Error / Info / Transcript Feedback Banner */}
+      {(errorMsg || infoMsg || lastTranscript) && (
         <div
           data-testid="voice-dock-banner"
           className={`pointer-events-auto flex max-w-xl items-center gap-2 rounded-lg border px-3 py-1.5 text-xs shadow-lg ${
             errorMsg
               ? "border-[var(--gb-error)]/50 bg-[var(--gb-surface)]/95 text-red-200"
-              : "border-[var(--gb-teal)]/40 bg-[var(--gb-surface)]/95 text-[var(--gb-fg)]"
+              : infoMsg
+                ? "border-[var(--gb-border)] bg-[var(--gb-surface)]/95 text-[var(--gb-muted)]"
+                : "border-[var(--gb-teal)]/40 bg-[var(--gb-surface)]/95 text-[var(--gb-fg)]"
           }`}
         >
-          <span className="truncate">{errorMsg ?? `送信: "${lastTranscript}"`}</span>
+          <span className="truncate">{errorMsg ?? infoMsg ?? `送信: "${lastTranscript}"`}</span>
           <button
             type="button"
             onClick={() => {
               setErrorMsg(null);
+              setInfoMsg(null);
               setLastTranscript(null);
             }}
             aria-label="通知を閉じる"

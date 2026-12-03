@@ -28,6 +28,7 @@ import { VoiceDock } from "./VoiceDock";
 import {
   clampProgressPct,
   computeWaveformBars,
+  EMPTY_SPEECH_NOTICE,
   formatVoiceAnchorChip,
   formatVoiceError,
   formatVoiceProviderChip,
@@ -38,10 +39,13 @@ import {
   invokeStartVoiceRecording,
   invokeStopAndTranscribeVoice,
   normalizeNativeWaveformBars,
+  resolveVoiceDockTranscript,
   sanitizeVoiceUiText,
   shouldUseNativeVoiceCapture,
   VOICE_PROGRESS_EVENT,
+  VOICE_TRANSCRIBE_TIMEOUT_ERROR,
   VOICE_WAVEFORM_EVENT,
+  withVoiceTranscriptionTimeout,
 } from "./voiceModel";
 import {
   buildInitialPrompt,
@@ -266,6 +270,25 @@ describe("voiceModel: waveform scaling, native IPC capture, and status sanitizat
     expect(formatVoiceAnchorChip(anchor)).toBe("L48–L52");
     expect(formatVoiceProviderChip("agy", "Pro", "high")).toBe("Gemini · Pro · High");
   });
+
+  it("classifies empty speech cleanly and enforces transcription timeout recovery", async () => {
+    expect(resolveVoiceDockTranscript("  ")).toEqual({
+      kind: "empty",
+      notice: EMPTY_SPEECH_NOTICE,
+    });
+    expect(resolveVoiceDockTranscript("  この差分を確認して  ")).toEqual({
+      kind: "submit",
+      text: "この差分を確認して",
+    });
+
+    await expect(withVoiceTranscriptionTimeout(Promise.resolve("ok"), 50)).resolves.toBe("ok");
+
+    const neverResolves = new Promise<string>(() => {});
+    await expect(withVoiceTranscriptionTimeout(neverResolves, 10)).rejects.toThrow(
+      VOICE_TRANSCRIBE_TIMEOUT_ERROR,
+    );
+    expect(VOICE_TRANSCRIBE_TIMEOUT_ERROR).not.toMatch(/whisper/i);
+  });
 });
 
 describe("VoiceDock rendering", () => {
@@ -385,6 +408,17 @@ describe("VoiceDock rendering", () => {
     );
     expect(errorHtml).toContain("音声認識を再取得");
     assertCleanVoiceUi(errorHtml);
+
+    const emptySpeechHtml = renderToStaticMarkup(
+      createElement(VoiceDock, {
+        provider: "agy",
+        effort: "high",
+        initialInfoMsg: EMPTY_SPEECH_NOTICE,
+      }),
+    );
+    expect(emptySpeechHtml).toContain('data-testid="voice-dock-banner"');
+    expect(emptySpeechHtml).toContain(EMPTY_SPEECH_NOTICE);
+    assertCleanVoiceUi(emptySpeechHtml);
   });
 });
 
@@ -645,6 +679,23 @@ describe("VoiceDictateButton: state transitions, refineVoiceDraft, fallback & in
     expect(onTranscribe).toHaveBeenCalledWith("UklGRg==", null);
     expect(webPhases).toEqual(["transcribing", "refining", "idle"]);
     expect(webApplied).toEqual(["ご確認ありがとうございます。このままマージして問題ありません。"]);
+
+    // Native backend error / timeout must exit transcribing cleanly into error phase
+    vi.spyOn(commands, "stopAndTranscribeVoice").mockRejectedValue(
+      new Error(VOICE_TRANSCRIBE_TIMEOUT_ERROR),
+    );
+    const timeoutPhases: VoiceDictatePhase[] = [];
+    const timeoutNotices: Array<VoiceDictateNotice | null> = [];
+    await completeVoiceDictationCapture({
+      capture: { kind: "native", nativeRecordingId: "rec-timeout-1" },
+      kind: "code_comment",
+      onPhaseChange: (p) => timeoutPhases.push(p),
+      onNoticeChange: (n) => timeoutNotices.push(n),
+      onApplyText: vi.fn(),
+    });
+    expect(timeoutPhases).toEqual(["transcribing", "error"]);
+    expect(timeoutNotices.at(-1)?.tone).toBe("error");
+    expect(timeoutNotices.at(-1)?.text).toBe(VOICE_TRANSCRIBE_TIMEOUT_ERROR);
   });
 
   it("renders VoiceDictateButton across idle, recording, transcribing, refining, notice states and inside WorkingTreePanel & PrCompletionModal", () => {

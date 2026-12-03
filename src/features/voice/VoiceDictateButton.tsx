@@ -13,12 +13,14 @@ import {
 } from "../../generated/bindings";
 import { type LiveAudioRecorder, startLiveAudioRecorder } from "./audioRecorder";
 import {
+  EMPTY_SPEECH_NOTICE,
   formatVoiceError,
   invokeCancelVoiceRecording,
   invokeStartVoiceRecording,
   invokeStopAndTranscribeVoice,
   isTauriRuntime,
   shouldUseNativeVoiceCapture,
+  withVoiceTranscriptionTimeout,
 } from "./voiceModel";
 import { buildInitialPrompt } from "./wavEncoder";
 
@@ -65,7 +67,6 @@ export interface VoiceDictationCapture {
 
 const DEFAULT_IDLE_LABEL = "音声入力";
 const NON_TAURI_GUIDANCE_TEXT = "音声認識は Tauri デスクトップ起動時（just dev）に動作します。";
-const EMPTY_SPEECH_NOTICE = "音声が検出されませんでした。もう一度お試しください。";
 const REFINE_SKIPPED_NOTICE = "生テキストを入力しました（整形スキップ）";
 
 /**
@@ -304,9 +305,13 @@ export async function completeVoiceDictationCapture(params: {
     } else if (params.capture.webRecorder) {
       const recorded = await params.capture.webRecorder.stop();
       if (params.onTranscribe) {
-        transcription = await params.onTranscribe(recorded.wavBase64, hintPrompt);
+        transcription = await withVoiceTranscriptionTimeout(
+          params.onTranscribe(recorded.wavBase64, hintPrompt),
+        );
       } else if (isTauriRuntime()) {
-        transcription = await commands.transcribeAudioBase64(recorded.wavBase64, hintPrompt);
+        transcription = await withVoiceTranscriptionTimeout(
+          commands.transcribeAudioBase64(recorded.wavBase64, hintPrompt),
+        );
       } else {
         throw new Error(NON_TAURI_GUIDANCE_TEXT);
       }
