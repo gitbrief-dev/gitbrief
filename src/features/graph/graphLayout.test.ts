@@ -8,6 +8,7 @@ import {
   buildVerticalGraphLayout,
   computeHorizontalVisibleRange,
   countPrHintsInRange,
+  extractIssueNumbersFromText,
   filterCommits,
   formatRelativeTime,
   getCommitDisplayRefs,
@@ -18,6 +19,9 @@ import {
   HORIZONTAL_REF_BADGE_MIN_GAP_X,
   hasStackedRefPills,
   LANE_COLORS,
+  matchesPrIssueFilter,
+  matchesRefFilter,
+  matchesWorktreeFilter,
   normalizeCommitRange,
   orderCommitsChronologically,
   parseStashIndex,
@@ -26,6 +30,13 @@ import {
   selectVisibleHorizontalInlineBadgeOids,
   selectVisibleHorizontalTopRefBadgeOids,
   sliceVerticalRowRefs,
+  sortIssues,
+  sortLocalBranches,
+  sortPullRequests,
+  sortRemoteBranches,
+  sortStashes,
+  sortTags,
+  sortWorktrees,
 } from "./graphLayout";
 import { PREVIEW_GRAPH_SNAPSHOT } from "./mockData";
 import {
@@ -838,5 +849,329 @@ describe("range selection, previous-tag release notes, and PR hint counting", ()
         preferGranularity: "by_commit",
       });
     }
+  });
+});
+
+describe("sidebar smart sorting & quick filtering", () => {
+  it("sorts local branches by HEAD -> default/primary -> committed_at desc", () => {
+    const refs: RefItem[] = [
+      {
+        name: "refs/heads/aaa-old",
+        short_name: "aaa-old",
+        kind: "local_branch",
+        target_oid: "o1",
+        is_head: false,
+        lane_hint: 0,
+        committed_at: "2026-11-01T00:00:00Z",
+        is_default_branch: false,
+        upstream_gone: false,
+      },
+      {
+        name: "refs/heads/develop",
+        short_name: "develop",
+        kind: "local_branch",
+        target_oid: "o2",
+        is_head: false,
+        lane_hint: 0,
+        committed_at: "2026-11-02T00:00:00Z",
+        is_default_branch: false,
+        upstream_gone: false,
+      },
+      {
+        name: "refs/heads/main",
+        short_name: "main",
+        kind: "local_branch",
+        target_oid: "o3",
+        is_head: false,
+        lane_hint: 0,
+        committed_at: "2026-11-03T00:00:00Z",
+        is_default_branch: true,
+        upstream_gone: false,
+      },
+      {
+        name: "refs/heads/zzz-newest",
+        short_name: "zzz-newest",
+        kind: "local_branch",
+        target_oid: "o4",
+        is_head: false,
+        lane_hint: 0,
+        committed_at: "2026-12-03T10:00:00Z",
+        is_default_branch: false,
+        upstream_gone: false,
+      },
+      {
+        name: "refs/heads/feat/current",
+        short_name: "feat/current",
+        kind: "local_branch",
+        target_oid: "o5",
+        is_head: true,
+        lane_hint: 1,
+        committed_at: "2026-11-10T00:00:00Z",
+        is_default_branch: false,
+        upstream_gone: false,
+      },
+    ];
+
+    expect(sortLocalBranches(refs).map((r) => r.short_name)).toEqual([
+      "feat/current",
+      "main",
+      "develop",
+      "zzz-newest",
+      "aaa-old",
+    ]);
+  });
+
+  it("sorts worktrees by current -> dirty -> latest commit timestamp desc", () => {
+    const refs: RefItem[] = [
+      {
+        name: "/repo/wt-recent",
+        short_name: "wt-recent",
+        kind: "worktree",
+        target_oid: "oid-recent",
+        is_head: false,
+        lane_hint: 0,
+        committed_at: "2026-12-03T09:00:00Z",
+        is_default_branch: false,
+        upstream_gone: false,
+      },
+      {
+        name: "/repo/wt-old",
+        short_name: "wt-old",
+        kind: "worktree",
+        target_oid: "oid-old",
+        is_head: false,
+        lane_hint: 0,
+        committed_at: "2026-11-01T09:00:00Z",
+        is_default_branch: false,
+        upstream_gone: false,
+      },
+    ];
+    const entries = [
+      {
+        path: "/repo/wt-old",
+        name: "wt-old",
+        branch: "feat/old",
+        head_oid: "oid-old",
+        is_main: false,
+        is_current: false,
+        is_dirty: false,
+        is_prunable: false,
+        is_merged: false,
+        can_delete: true,
+      },
+      {
+        path: "/repo/wt-dirty",
+        name: "wt-dirty",
+        branch: "feat/dirty",
+        head_oid: "oid-old",
+        is_main: false,
+        is_current: false,
+        is_dirty: true,
+        is_prunable: false,
+        is_merged: false,
+        can_delete: true,
+      },
+      {
+        path: "/repo/wt-recent",
+        name: "wt-recent",
+        branch: "feat/recent",
+        head_oid: "oid-recent",
+        is_main: false,
+        is_current: false,
+        is_dirty: false,
+        is_prunable: false,
+        is_merged: false,
+        can_delete: true,
+      },
+      {
+        path: "/repo/main",
+        name: "main",
+        branch: "main",
+        head_oid: "oid-old",
+        is_main: true,
+        is_current: true,
+        is_dirty: false,
+        is_prunable: false,
+        is_merged: false,
+        can_delete: false,
+      },
+    ];
+
+    expect(sortWorktrees(entries, refs).map((w) => w.name)).toEqual([
+      "main",
+      "wt-dirty",
+      "wt-recent",
+      "wt-old",
+    ]);
+  });
+
+  it("sorts PRs, Issues, Remotes, Tags, Stashes and filters across all item kinds", () => {
+    const prs = [
+      {
+        number: 10,
+        title: "Remote only newer",
+        branch: "feat/remote-new",
+        kind: "pull_request" as const,
+        updatedAt: "2026-12-03T12:00:00Z",
+      },
+      {
+        number: 11,
+        title: "Local worktree PR",
+        branch: "feat/wt-branch",
+        kind: "pull_request" as const,
+        updatedAt: "2026-12-01T12:00:00Z",
+      },
+      {
+        number: 12,
+        title: "Current HEAD PR (#31)",
+        branch: "issue-31-20261203-nav",
+        kind: "pull_request" as const,
+        updatedAt: "2026-12-02T12:00:00Z",
+      },
+    ];
+
+    const sortedPrs = sortPullRequests(prs, {
+      headBranch: "issue-31-20261203-nav",
+      localBranchNames: new Set(["main", "issue-31-20261203-nav"]),
+      worktreeBranchNames: new Set(["feat/wt-branch"]),
+    });
+    expect(sortedPrs.map((p) => p.number)).toEqual([12, 11, 10]);
+
+    const issues = [
+      {
+        number: 50,
+        title: "Unlinked newest issue",
+        kind: "issue" as const,
+        updatedAt: "2026-12-03T15:00:00Z",
+      },
+      {
+        number: 32,
+        title: "Linked via local branch",
+        kind: "issue" as const,
+        updatedAt: "2026-12-01T00:00:00Z",
+      },
+      {
+        number: 31,
+        title: "Linked via current HEAD",
+        kind: "issue" as const,
+        updatedAt: "2026-11-30T00:00:00Z",
+      },
+    ];
+    const sortedIssues = sortIssues(issues, {
+      headBranch: "issue-31-20261203-nav",
+      localBranchNames: new Set(["main", "issue-31-20261203-nav", "issue-32-cleanup"]),
+      worktreeBranchNames: new Set(),
+      openPrs: sortedPrs,
+    });
+    expect(sortedIssues.items.map((i) => i.number)).toEqual([31, 32, 50]);
+    expect(sortedIssues.linkLabelByNumber.get(31)).toBe("HEAD: issue-31-20261203-nav");
+    expect(sortedIssues.linkLabelByNumber.get(32)).toBe("issue-32-cleanup");
+
+    expect(extractIssueNumbersFromText("issue-31-20261203-sidebar")).toEqual([31]);
+    expect(extractIssueNumbersFromText("Fix layout (#42)")).toEqual([42]);
+
+    const remotes: RefItem[] = [
+      {
+        name: "refs/remotes/origin/old",
+        short_name: "origin/old",
+        kind: "remote_branch",
+        target_oid: "r1",
+        is_head: false,
+        lane_hint: 0,
+        committed_at: "2026-11-01T00:00:00Z",
+        is_default_branch: false,
+        upstream_gone: false,
+      },
+      {
+        name: "refs/remotes/origin/new",
+        short_name: "origin/new",
+        kind: "remote_branch",
+        target_oid: "r2",
+        is_head: false,
+        lane_hint: 0,
+        committed_at: "2026-12-03T00:00:00Z",
+        is_default_branch: false,
+        upstream_gone: false,
+      },
+    ];
+    expect(sortRemoteBranches(remotes).map((r) => r.short_name)).toEqual([
+      "origin/new",
+      "origin/old",
+    ]);
+
+    const tags: RefItem[] = [
+      {
+        name: "refs/tags/v0.1.0",
+        short_name: "v0.1.0",
+        kind: "tag",
+        target_oid: "t1",
+        is_head: false,
+        lane_hint: 0,
+        committed_at: "2026-11-01T00:00:00Z",
+        is_default_branch: false,
+        upstream_gone: false,
+      },
+      {
+        name: "refs/tags/v0.5.0",
+        short_name: "v0.5.0",
+        kind: "tag",
+        target_oid: "t2",
+        is_head: false,
+        lane_hint: 0,
+        committed_at: "2026-12-03T00:00:00Z",
+        is_default_branch: false,
+        upstream_gone: false,
+      },
+    ];
+    expect(sortTags(tags).map((t) => t.short_name)).toEqual(["v0.5.0", "v0.1.0"]);
+
+    const stashes: RefItem[] = [
+      {
+        name: "refs/stash@{2}",
+        short_name: "stash@{2}",
+        kind: "stash",
+        target_oid: "s2",
+        is_head: false,
+        lane_hint: 0,
+        committed_at: "2026-12-01T00:00:00Z",
+        is_default_branch: false,
+        upstream_gone: false,
+      },
+      {
+        name: "refs/stash@{0}",
+        short_name: "stash@{0}",
+        kind: "stash",
+        target_oid: "s0",
+        is_head: false,
+        lane_hint: 0,
+        committed_at: "2026-12-03T00:00:00Z",
+        is_default_branch: false,
+        upstream_gone: false,
+      },
+    ];
+    expect(sortStashes(stashes).map((s) => s.short_name)).toEqual(["stash@{0}", "stash@{2}"]);
+
+    expect(matchesRefFilter(remotes[1], "origin/new")).toBe(true);
+    expect(matchesRefFilter(remotes[1], "missing")).toBe(false);
+    expect(
+      matchesWorktreeFilter(
+        {
+          path: "/repo/wt-nav",
+          name: "wt-nav",
+          branch: "issue-31-nav",
+          head_oid: "abc1234",
+          is_main: false,
+          is_current: false,
+          is_dirty: false,
+          is_prunable: false,
+          is_merged: false,
+          can_delete: true,
+        },
+        "issue-31",
+      ),
+    ).toBe(true);
+    expect(matchesPrIssueFilter(prs[2], "#12")).toBe(true);
+    expect(matchesPrIssueFilter(prs[2], "issue-31")).toBe(true);
+    expect(matchesPrIssueFilter(prs[2], "unrelated")).toBe(false);
   });
 });

@@ -1,4 +1,9 @@
-import type { BriefingGranularity, CommitNode, RefItem } from "../../generated/bindings";
+import type {
+  BriefingGranularity,
+  CommitNode,
+  RefItem,
+  WorktreeStatusEntry,
+} from "../../generated/bindings";
 import type {
   CompareRangeTarget,
   GraphBriefingContext,
@@ -9,6 +14,7 @@ import type {
   HorizontalLaneHeader,
   HorizontalLayout,
   HorizontalNode,
+  PrIssueItem,
   VerticalEdge,
   VerticalLayout,
   VerticalNodePosition,
@@ -1195,4 +1201,307 @@ export function buildGraphRangeBriefingContext(
     detectedPrCount,
     preferGranularity,
   };
+}
+
+const PRIMARY_BRANCH_NAMES = new Set(["main", "master", "develop"]);
+
+function parseIsoTimestampMs(iso: string | null | undefined): number {
+  if (!iso) return Number.NEGATIVE_INFINITY;
+  const parsed = Date.parse(iso);
+  return Number.isNaN(parsed) ? Number.NEGATIVE_INFINITY : parsed;
+}
+
+function resolveRefTimestampMs(
+  refItem: RefItem,
+  commitTimeByOid?: Readonly<Record<string, string>>,
+): number {
+  const iso = refItem.committed_at ?? commitTimeByOid?.[refItem.target_oid] ?? null;
+  return parseIsoTimestampMs(iso);
+}
+
+function getLocalBranchPriorityTier(refItem: RefItem): number {
+  if (refItem.is_head) return 0;
+  if (refItem.is_default_branch) return 1;
+  if (PRIMARY_BRANCH_NAMES.has(refItem.short_name)) return 2;
+  return 3;
+}
+
+/**
+ * Sort local branches by work priority:
+ * 1. HEAD -> 2. default / primary branches (main/master/develop) -> 3. latest commit timestamp desc.
+ */
+export function sortLocalBranches(
+  refs: readonly RefItem[],
+  commitTimeByOid?: Readonly<Record<string, string>>,
+): RefItem[] {
+  return [...refs].sort((a, b) => {
+    const tierDiff = getLocalBranchPriorityTier(a) - getLocalBranchPriorityTier(b);
+    if (tierDiff !== 0) return tierDiff;
+    const timeDiff =
+      resolveRefTimestampMs(b, commitTimeByOid) - resolveRefTimestampMs(a, commitTimeByOid);
+    if (timeDiff !== 0) return timeDiff;
+    return a.short_name.localeCompare(b.short_name);
+  });
+}
+
+/**
+ * Sort remote branches by latest commit timestamp descending (default branch preferred on ties).
+ */
+export function sortRemoteBranches(
+  refs: readonly RefItem[],
+  commitTimeByOid?: Readonly<Record<string, string>>,
+): RefItem[] {
+  return [...refs].sort((a, b) => {
+    const timeDiff =
+      resolveRefTimestampMs(b, commitTimeByOid) - resolveRefTimestampMs(a, commitTimeByOid);
+    if (timeDiff !== 0) return timeDiff;
+    const defDiff = Number(Boolean(b.is_default_branch)) - Number(Boolean(a.is_default_branch));
+    if (defDiff !== 0) return defDiff;
+    return a.short_name.localeCompare(b.short_name);
+  });
+}
+
+/**
+ * Sort tags by latest commit timestamp descending (higher version/name first on ties).
+ */
+export function sortTags(
+  refs: readonly RefItem[],
+  commitTimeByOid?: Readonly<Record<string, string>>,
+): RefItem[] {
+  return [...refs].sort((a, b) => {
+    const timeDiff =
+      resolveRefTimestampMs(b, commitTimeByOid) - resolveRefTimestampMs(a, commitTimeByOid);
+    if (timeDiff !== 0) return timeDiff;
+    return b.short_name.localeCompare(a.short_name);
+  });
+}
+
+/**
+ * Sort stashes newest first (stash@{0} is always newest in Git, fallback to commit timestamp desc).
+ */
+export function sortStashes(
+  refs: readonly RefItem[],
+  commitTimeByOid?: Readonly<Record<string, string>>,
+): RefItem[] {
+  return [...refs].sort((a, b) => {
+    const idxDiff =
+      parseStashIndex(a, Number.MAX_SAFE_INTEGER) - parseStashIndex(b, Number.MAX_SAFE_INTEGER);
+    if (idxDiff !== 0) return idxDiff;
+    return resolveRefTimestampMs(b, commitTimeByOid) - resolveRefTimestampMs(a, commitTimeByOid);
+  });
+}
+
+/**
+ * Sort worktrees by work priority:
+ * 1. Current worktree -> 2. Dirty (uncommitted changes) -> 3. Latest commit timestamp descending.
+ */
+export function sortWorktrees(
+  entries: readonly WorktreeStatusEntry[],
+  refs: readonly RefItem[],
+  commitTimeByOid?: Readonly<Record<string, string>>,
+): WorktreeStatusEntry[] {
+  const timeByPath = new Map<string, number>();
+  const timeByBranch = new Map<string, number>();
+  const timeByOid = new Map<string, number>();
+
+  for (const refItem of refs) {
+    const ts = resolveRefTimestampMs(refItem, commitTimeByOid);
+    if (!Number.isFinite(ts)) continue;
+    if (refItem.kind === "worktree") {
+      timeByPath.set(refItem.name, ts);
+    } else if (refItem.kind === "local_branch") {
+      timeByBranch.set(refItem.short_name, ts);
+    }
+    if (!timeByOid.has(refItem.target_oid)) {
+      timeByOid.set(refItem.target_oid, ts);
+    }
+  }
+
+  const resolveWorktreeTime = (entry: WorktreeStatusEntry): number => {
+    const fromPath = timeByPath.get(entry.path);
+    if (fromPath !== undefined) return fromPath;
+    if (entry.branch) {
+      const fromBranch = timeByBranch.get(entry.branch);
+      if (fromBranch !== undefined) return fromBranch;
+    }
+    const fromOid = timeByOid.get(entry.head_oid);
+    if (fromOid !== undefined) return fromOid;
+    return parseIsoTimestampMs(commitTimeByOid?.[entry.head_oid]);
+  };
+
+  return [...entries].sort((a, b) => {
+    if (a.is_current !== b.is_current) return a.is_current ? -1 : 1;
+    if (a.is_dirty !== b.is_dirty) return a.is_dirty ? -1 : 1;
+    const timeDiff = resolveWorktreeTime(b) - resolveWorktreeTime(a);
+    if (timeDiff !== 0) return timeDiff;
+    if (a.is_main !== b.is_main) return a.is_main ? -1 : 1;
+    return a.name.localeCompare(b.name);
+  });
+}
+
+/**
+ * Extract referenced issue numbers from branch names (e.g. `issue-31-sidebar`, `feat/issue_42`)
+ * or PR titles/labels (e.g. `Fix layout (#18)`).
+ */
+export function extractIssueNumbersFromText(text: string): number[] {
+  const numbers = new Set<number>();
+  const issueBranchRe = /(?:^|[/\-_\s])issue[-_]?(\d+)(?:$|[^0-9])/gi;
+  for (const match of text.matchAll(issueBranchRe)) {
+    const parsed = Number.parseInt(match[1], 10);
+    if (!Number.isNaN(parsed) && parsed > 0) {
+      numbers.add(parsed);
+    }
+  }
+  const hashRefRe = /(?:^|[\s([/])#(\d+)(?:$|[^0-9])/g;
+  for (const match of text.matchAll(hashRefRe)) {
+    const parsed = Number.parseInt(match[1], 10);
+    if (!Number.isNaN(parsed) && parsed > 0) {
+      numbers.add(parsed);
+    }
+  }
+  return Array.from(numbers);
+}
+
+/**
+ * Sort open PRs by relevance to current local workspace:
+ * 1. Matches current HEAD branch -> 2. Matches any local branch or worktree branch -> 3. Recency desc.
+ */
+export function sortPullRequests(
+  prs: readonly PrIssueItem[],
+  context: {
+    headBranch: string | null;
+    localBranchNames: ReadonlySet<string>;
+    worktreeBranchNames: ReadonlySet<string>;
+  },
+): PrIssueItem[] {
+  const getTier = (item: PrIssueItem): number => {
+    const branch = item.branch?.trim();
+    if (!branch) return 2;
+    if (context.headBranch && branch === context.headBranch) return 0;
+    if (context.localBranchNames.has(branch) || context.worktreeBranchNames.has(branch)) return 1;
+    return 2;
+  };
+
+  return prs
+    .map((item, idx) => ({ item, idx }))
+    .sort((a, b) => {
+      const tierDiff = getTier(a.item) - getTier(b.item);
+      if (tierDiff !== 0) return tierDiff;
+      const tA = parseIsoTimestampMs(a.item.updatedAt);
+      const tB = parseIsoTimestampMs(b.item.updatedAt);
+      if (tA !== tB) return tB - tA;
+      return a.idx - b.idx;
+    })
+    .map((entry) => entry.item);
+}
+
+export interface SortedIssuesResult {
+  items: PrIssueItem[];
+  linkLabelByNumber: Map<number, string>;
+}
+
+/**
+ * Sort open issues by relevance to local work:
+ * 1. Linked to current HEAD branch -> 2. Linked to local branch / worktree / Open PR -> 3. Recency desc.
+ */
+export function sortIssues(
+  issues: readonly PrIssueItem[],
+  context: {
+    headBranch: string | null;
+    localBranchNames: ReadonlySet<string>;
+    worktreeBranchNames: ReadonlySet<string>;
+    openPrs: readonly PrIssueItem[];
+  },
+): SortedIssuesResult {
+  const headLinked = new Set<number>();
+  const linkLabelByNumber = new Map<number, string>();
+
+  if (context.headBranch) {
+    for (const num of extractIssueNumbersFromText(context.headBranch)) {
+      headLinked.add(num);
+      linkLabelByNumber.set(num, `HEAD: ${context.headBranch}`);
+    }
+  }
+
+  for (const branch of context.localBranchNames) {
+    for (const num of extractIssueNumbersFromText(branch)) {
+      if (!linkLabelByNumber.has(num)) {
+        linkLabelByNumber.set(num, branch);
+      }
+    }
+  }
+
+  for (const branch of context.worktreeBranchNames) {
+    for (const num of extractIssueNumbersFromText(branch)) {
+      if (!linkLabelByNumber.has(num)) {
+        linkLabelByNumber.set(num, branch);
+      }
+    }
+  }
+
+  for (const pr of context.openPrs) {
+    const sources = [pr.branch ?? "", pr.title];
+    for (const src of sources) {
+      for (const num of extractIssueNumbersFromText(src)) {
+        if (!linkLabelByNumber.has(num)) {
+          linkLabelByNumber.set(num, `PR #${pr.number}`);
+        }
+      }
+    }
+  }
+
+  const getTier = (item: PrIssueItem): number => {
+    if (headLinked.has(item.number)) return 0;
+    if (linkLabelByNumber.has(item.number)) return 1;
+    return 2;
+  };
+
+  const items = issues
+    .map((item, idx) => ({ item, idx }))
+    .sort((a, b) => {
+      const tierDiff = getTier(a.item) - getTier(b.item);
+      if (tierDiff !== 0) return tierDiff;
+      const tA = parseIsoTimestampMs(a.item.updatedAt);
+      const tB = parseIsoTimestampMs(b.item.updatedAt);
+      if (tA !== tB) return tB - tA;
+      return a.idx - b.idx;
+    })
+    .map((entry) => entry.item);
+
+  return { items, linkLabelByNumber };
+}
+
+export function matchesRefFilter(refItem: RefItem, normalizedQuery: string): boolean {
+  if (!normalizedQuery) return true;
+  return (
+    refItem.short_name.toLowerCase().includes(normalizedQuery) ||
+    refItem.name.toLowerCase().includes(normalizedQuery) ||
+    refItem.target_oid.toLowerCase().includes(normalizedQuery)
+  );
+}
+
+export function matchesWorktreeFilter(
+  entry: WorktreeStatusEntry,
+  normalizedQuery: string,
+): boolean {
+  if (!normalizedQuery) return true;
+  return (
+    entry.name.toLowerCase().includes(normalizedQuery) ||
+    (entry.branch?.toLowerCase().includes(normalizedQuery) ?? false) ||
+    entry.path.toLowerCase().includes(normalizedQuery) ||
+    entry.head_oid.toLowerCase().includes(normalizedQuery)
+  );
+}
+
+export function matchesPrIssueFilter(item: PrIssueItem, normalizedQuery: string): boolean {
+  if (!normalizedQuery) return true;
+  const numStr = String(item.number);
+  const hashNum = `#${numStr}`;
+  return (
+    hashNum.includes(normalizedQuery) ||
+    numStr.includes(normalizedQuery) ||
+    item.title.toLowerCase().includes(normalizedQuery) ||
+    (item.branch?.toLowerCase().includes(normalizedQuery) ?? false) ||
+    (item.baseRef?.toLowerCase().includes(normalizedQuery) ?? false)
+  );
 }

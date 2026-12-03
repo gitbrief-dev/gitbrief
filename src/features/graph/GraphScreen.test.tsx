@@ -41,6 +41,7 @@ import {
   dispatchGraphRangeBriefMe,
   executeGraphBotPush,
   GraphScreen,
+  INITIAL_COLLAPSED_SECTIONS,
   resolveCommitClickTransition,
   resolveInitialSelectedCommitOid,
   resolveRangeToHeadTransition,
@@ -58,7 +59,12 @@ import {
   buildPreviewRangeDetail,
   PREVIEW_GRAPH_SNAPSHOT,
 } from "./mockData";
-import { REFS_SECTION_INITIAL_LIMIT, RefsSidebar, sliceVisibleRefs } from "./RefsSidebar";
+import {
+  REFS_SECTION_INITIAL_LIMIT,
+  RefsSidebar,
+  sliceVisibleItems,
+  sliceVisibleRefs,
+} from "./RefsSidebar";
 import type { GraphBriefingContext, PrIssueItem, RecentRepoEntry } from "./types";
 import { WelcomeRepoHub } from "./WelcomeRepoHub";
 import { WorktreeCleanupModal } from "./WorktreeCleanupModal";
@@ -127,14 +133,15 @@ describe("GraphScreen & subcomponents", () => {
     expect(hubHtml).toContain("クローンして開く");
   });
 
-  it("renders REPOS & REFS sidebar with accurate PR/Issue states, branch ops, stashes, and worktrees", () => {
+  it("renders REPOS & REFS sidebar in work-priority section order with PR/Issue split, hover actions, quick filter, and cleanup entry", () => {
     const baseSections = {
       local: false,
-      remote: false,
-      pr_issues: false,
-      tags: false,
-      stashes: false,
       worktrees: false,
+      pull_requests: false,
+      issues: false,
+      stashes: false,
+      remote: false,
+      tags: false,
     };
 
     const prItems: PrIssueItem[] = [
@@ -173,6 +180,7 @@ describe("GraphScreen & subcomponents", () => {
         collapsedSections={baseSections}
         onToggleSection={vi.fn()}
         onSelectRef={vi.fn()}
+        onCompareTagWithPrevious={vi.fn()}
         onOpenWorkingTreeDiff={vi.fn()}
         onSelectPrIssue={vi.fn()}
         onCheckoutRef={vi.fn()}
@@ -183,23 +191,52 @@ describe("GraphScreen & subcomponents", () => {
         onStashApply={vi.fn()}
         onStashDrop={vi.fn()}
         onSwitchWorktree={vi.fn()}
+        onOpenRepoCleanup={vi.fn()}
       />,
     );
 
     expect(html).toContain("REPOS &amp; REFS");
+    expect(html).toContain('data-testid="sidebar-cleanup-btn"');
+    expect(html).toContain('data-testid="sidebar-quick-filter"');
     expect(html).toContain("Working Tree");
     expect(html).toContain("LOCAL");
-    expect(html).toContain("REMOTE");
-    expect(html).toContain("PR &amp; ISSUES (3)");
+    expect(html).toContain("WORKTREES");
+    expect(html).toContain("PULL REQUESTS");
+    expect(html).toContain("ISSUES");
+    expect(html).toContain("STASHES");
+    expect(html).toContain("REMOTES");
+    expect(html).toContain("TAGS");
+
+    // Verify section order: LOCAL -> WORKTREES -> PULL REQUESTS -> ISSUES -> STASHES -> REMOTES -> TAGS
+    const idxLocal = html.indexOf('data-testid="sidebar-section-local"');
+    const idxWorktrees = html.indexOf('data-testid="sidebar-section-worktrees"');
+    const idxPrs = html.indexOf('data-testid="sidebar-section-pull_requests"');
+    const idxIssues = html.indexOf('data-testid="sidebar-section-issues"');
+    const idxStashes = html.indexOf('data-testid="sidebar-section-stashes"');
+    const idxRemote = html.indexOf('data-testid="sidebar-section-remote"');
+    const idxTags = html.indexOf('data-testid="sidebar-section-tags"');
+    expect(idxLocal).toBeGreaterThan(-1);
+    expect(idxLocal).toBeLessThan(idxWorktrees);
+    expect(idxWorktrees).toBeLessThan(idxPrs);
+    expect(idxPrs).toBeLessThan(idxIssues);
+    expect(idxIssues).toBeLessThan(idxStashes);
+    expect(idxStashes).toBeLessThan(idxRemote);
+    expect(idxRemote).toBeLessThan(idxTags);
+
+    expect(html).toContain('data-testid="sidebar-count-pull_requests"');
+    expect(html).toContain('data-testid="sidebar-count-issues"');
     expect(html).not.toContain("未接続（Phase 2 で gh 連携）");
     expect(html).toContain("#42");
     expect(html).toContain("一致: feat/full-module-diff");
     expect(html).toContain("→ main");
     expect(html).toContain("#99");
     expect(html).toContain("#18");
+    expect(html).toContain('aria-label="前回タグから比較"');
     expect(html).not.toMatch(/\sdisabled(?:=|\s|>)/);
 
-    // Branch Checkout & Delete: non-HEAD has Checkout + Delete; HEAD does not
+    // Branch Checkout & Delete: hover/focus reveal, non-HEAD has Checkout + Delete; HEAD does not
+    expect(html).toContain("group-hover:opacity-100");
+    expect(html).toContain("group-focus-within:opacity-100");
     expect(html).toContain('aria-label="チェックアウト main"');
     expect(html).toContain('aria-label="削除 main"');
     expect(html).not.toContain('aria-label="削除 feat/full-module-diff"');
@@ -212,7 +249,7 @@ describe("GraphScreen & subcomponents", () => {
     expect(html).toContain('aria-label="Drop stash@{0}"');
 
     // Worktrees
-    expect(html).toContain("WORKTREES (2)");
+    expect(html).toContain('data-testid="sidebar-count-worktrees"');
     expect(html).toContain("切替");
 
     // Empty / Loading / Unavailable PR states
@@ -233,7 +270,8 @@ describe("GraphScreen & subcomponents", () => {
         onOpenWorkingTreeDiff={vi.fn()}
       />,
     );
-    expect(emptyGhHtml).toContain("0件 (オープン中の PR / Issue なし)");
+    expect(emptyGhHtml).toContain("0件 (オープン中の PR なし)");
+    expect(emptyGhHtml).toContain("0件 (オープン中の Issue なし)");
     expect(emptyGhHtml).not.toContain("未接続（Phase 2 で gh 連携）");
 
     const unavailableGhHtml = renderToStaticMarkup(
@@ -286,20 +324,19 @@ describe("GraphScreen & subcomponents", () => {
         activeRefName={null}
         commitLaneByOid={{}}
         prIssues={[]}
-        collapsedSections={{
-          local: false,
-          remote: false,
-          pr_issues: false,
-          tags: false,
-          stashes: true,
-          worktrees: true,
-        }}
+        collapsedSections={INITIAL_COLLAPSED_SECTIONS}
         onToggleSection={vi.fn()}
         onSelectRef={vi.fn()}
         onOpenWorkingTreeDiff={vi.fn()}
       />,
     );
     expect(cleanHtml).not.toContain("Working Tree");
+    // REMOTES and TAGS are collapsed by default with count badges
+    expect(INITIAL_COLLAPSED_SECTIONS.remote).toBe(true);
+    expect(INITIAL_COLLAPSED_SECTIONS.tags).toBe(true);
+    expect(cleanHtml).toContain('data-testid="sidebar-count-remote"');
+    expect(cleanHtml).toContain('data-testid="sidebar-count-tags"');
+    expect(cleanHtml).not.toContain('aria-label="チェックアウト origin/main"');
 
     const collapsedHtml = renderToStaticMarkup(
       <RefsSidebar
@@ -311,14 +348,7 @@ describe("GraphScreen & subcomponents", () => {
         activeRefName={null}
         commitLaneByOid={{}}
         prIssues={[]}
-        collapsedSections={{
-          local: false,
-          remote: false,
-          pr_issues: false,
-          tags: false,
-          stashes: true,
-          worktrees: true,
-        }}
+        collapsedSections={INITIAL_COLLAPSED_SECTIONS}
         onToggleSection={vi.fn()}
         onSelectRef={vi.fn()}
         onOpenWorkingTreeDiff={vi.fn()}
@@ -526,7 +556,9 @@ describe("GraphScreen & subcomponents", () => {
 
     expect(html).not.toContain("プレビューデータ表示中");
     expect(html).toContain("さらに過去のコミットを読み込む (+500)");
-    expect(html).toContain("PR &amp; ISSUES (0)");
+    expect(html).toContain("PULL REQUESTS");
+    expect(html).toContain("ISSUES");
+    expect(html).not.toContain('aria-label="グラフレイアウト切替"');
   });
 
   it("wraps all Phase 3 Git & graph IPC commands and formats AppError payloads cleanly", async () => {
@@ -916,11 +948,12 @@ describe("GraphScreen & subcomponents", () => {
         prIssues={[]}
         collapsedSections={{
           local: true,
-          remote: true,
-          pr_issues: true,
-          tags: true,
-          stashes: true,
           worktrees: false,
+          pull_requests: true,
+          issues: true,
+          stashes: true,
+          remote: true,
+          tags: true,
         }}
         onToggleSection={vi.fn()}
         onSelectRef={vi.fn()}
@@ -931,7 +964,8 @@ describe("GraphScreen & subcomponents", () => {
       />,
     );
 
-    expect(sidebarHtml).toContain("WORKTREES (4)");
+    expect(sidebarHtml).toContain("WORKTREES");
+    expect(sidebarHtml).toContain('data-testid="sidebar-count-worktrees"');
     expect(sidebarHtml).toContain('aria-label="Worktree 一括掃除 / Prune"');
     expect(sidebarHtml).toContain(">Main<");
     expect(sidebarHtml).toContain(">現在<");
@@ -1050,7 +1084,7 @@ describe("GraphScreen & subcomponents", () => {
     expect(horizontalReleaseHtml).toContain('data-testid="graph-range-brief-me-btn"');
     expect(horizontalReleaseHtml).toContain("この範囲を Brief Me");
     expect(horizontalReleaseHtml).toContain("Diff を見る");
-    expect(horizontalReleaseHtml).toContain('aria-label="前回タグから比較"');
+    expect(horizontalReleaseHtml).toContain('data-testid="sidebar-count-tags"');
     expect(horizontalReleaseHtml).toContain('data-testid="graph-range-badge-from"');
     expect(horizontalReleaseHtml).toContain('data-testid="graph-range-badge-to"');
     expect(horizontalReleaseHtml).not.toContain("選択コミット詳細カード");
@@ -1232,8 +1266,6 @@ describe("GraphScreen & subcomponents", () => {
     const toolbarStep1Html = renderToStaticMarkup(
       <GraphToolbar
         headBranch="main"
-        orientation="horizontal"
-        onChangeOrientation={vi.fn()}
         searchQuery=""
         onChangeSearchQuery={vi.fn()}
         totalCommitCount={10}
@@ -1270,12 +1302,11 @@ describe("GraphScreen & subcomponents", () => {
     expect(toolbarStep1Html).toContain('data-testid="graph-range-select-toggle"');
     expect(toolbarStep1Html).toContain('aria-pressed="true"');
     expect(toolbarStep1Html).toContain("始点をクリック");
+    expect(toolbarStep1Html).not.toContain('aria-label="グラフレイアウト切替"');
 
     const toolbarStep2Html = renderToStaticMarkup(
       <GraphToolbar
         headBranch="main"
-        orientation="horizontal"
-        onChangeOrientation={vi.fn()}
         searchQuery=""
         onChangeSearchQuery={vi.fn()}
         totalCommitCount={10}
@@ -1446,8 +1477,6 @@ describe("GraphScreen & subcomponents", () => {
     const toolbarBusyHtml = renderToStaticMarkup(
       <GraphToolbar
         headBranch="feat/agent-bot-workflow"
-        orientation="vertical"
-        onChangeOrientation={vi.fn()}
         searchQuery=""
         onChangeSearchQuery={vi.fn()}
         totalCommitCount={10}
@@ -1652,19 +1681,38 @@ describe("GraphScreen & subcomponents", () => {
     expect(cache.c1).toBe(10);
     expect(cache.c2).toBeUndefined();
 
-    // 2. Large ref lists are sliced in RefsSidebar while keeping HEAD & active ref pinned
+    // 2. Large ref lists are sliced in RefsSidebar (6 initial items) while keeping HEAD & active ref pinned
+    expect(REFS_SECTION_INITIAL_LIMIT).toBe(6);
     const manyTags = Array.from({ length: 120 }, (_, idx) => ({
-      name: `refs/tags/v0.${idx}.0`,
-      short_name: `v0.${idx}.0`,
+      name: `refs/tags/v0.${String(idx).padStart(3, "0")}.0`,
+      short_name: `v0.${String(idx).padStart(3, "0")}.0`,
       kind: "tag" as const,
       target_oid: `tag_oid_${idx}`,
       is_head: false,
       lane_hint: 0,
+      committed_at: `2026-10-${String((idx % 28) + 1).padStart(2, "0")}T12:00:00Z`,
+      is_default_branch: false,
+      upstream_gone: false,
     }));
     const sliced = sliceVisibleRefs(manyTags, REFS_SECTION_INITIAL_LIMIT, "refs/tags/v0.115.0");
     expect(sliced.visible).toHaveLength(REFS_SECTION_INITIAL_LIMIT + 1);
     expect(sliced.visible[0]?.name).toBe("refs/tags/v0.115.0");
     expect(sliced.hiddenCount).toBe(120 - (REFS_SECTION_INITIAL_LIMIT + 1));
+
+    const manyPrs: PrIssueItem[] = Array.from({ length: 10 }, (_, idx) => ({
+      number: 100 + idx,
+      title: `PR item ${idx}`,
+      branch: `feat/pr-${idx}`,
+      kind: "pull_request",
+    }));
+    const prSliceTest = sliceVisibleItems(
+      manyPrs,
+      REFS_SECTION_INITIAL_LIMIT,
+      (p) => p.number === 109,
+      (p) => `pr-${p.number}`,
+    );
+    expect(prSliceTest.visible[0]?.number).toBe(109);
+    expect(prSliceTest.hiddenCount).toBe(3);
 
     const sidebarHtml = renderToStaticMarkup(
       <RefsSidebar
@@ -1675,14 +1723,15 @@ describe("GraphScreen & subcomponents", () => {
         selectedCommitOid={null}
         activeRefName={null}
         commitLaneByOid={{}}
-        prIssues={[]}
+        prIssues={manyPrs}
         collapsedSections={{
           local: true,
-          remote: true,
-          pr_issues: true,
-          tags: false,
-          stashes: true,
           worktrees: true,
+          pull_requests: false,
+          issues: true,
+          stashes: true,
+          remote: true,
+          tags: false,
         }}
         onToggleSection={vi.fn()}
         onSelectRef={vi.fn()}
@@ -1690,8 +1739,78 @@ describe("GraphScreen & subcomponents", () => {
       />,
     );
     expect(sidebarHtml).toContain('data-testid="refs-show-more-tags"');
-    expect(sidebarHtml).toContain("残り 80 件");
-    expect(sidebarHtml).not.toContain("v0.119.0");
+    expect(sidebarHtml).toContain("残り 114 件");
+    expect(sidebarHtml).toContain('data-testid="refs-show-more-pull_requests"');
+    expect(sidebarHtml).toContain("+ 残り 4 件を表示");
+
+    // Quick filter auto-expands matching collapsed REMOTES section and renders gone badge
+    const goneLocalRef = {
+      name: "refs/heads/feat/pruned-branch",
+      short_name: "feat/pruned-branch",
+      kind: "local_branch" as const,
+      target_oid: "gone123",
+      is_head: false,
+      lane_hint: 0,
+      committed_at: "2026-12-03T10:00:00Z",
+      is_default_branch: false,
+      upstream_gone: true,
+    };
+    const filteredSidebarHtml = renderToStaticMarkup(
+      <RefsSidebar
+        sidebarOpen={true}
+        onToggleSidebar={vi.fn()}
+        refs={[...PREVIEW_GRAPH_SNAPSHOT.refs, goneLocalRef]}
+        isDirty={false}
+        selectedCommitOid={null}
+        activeRefName={null}
+        commitLaneByOid={{}}
+        prIssues={[]}
+        collapsedSections={INITIAL_COLLAPSED_SECTIONS}
+        initialFilterQuery="origin/main"
+        onToggleSection={vi.fn()}
+        onSelectRef={vi.fn()}
+        onOpenWorkingTreeDiff={vi.fn()}
+      />,
+    );
+    expect(filteredSidebarHtml).toContain("origin/main");
+    expect(filteredSidebarHtml).not.toContain('data-testid="sidebar-section-tags"');
+
+    const goneSidebarHtml = renderToStaticMarkup(
+      <RefsSidebar
+        sidebarOpen={true}
+        onToggleSidebar={vi.fn()}
+        refs={[goneLocalRef]}
+        isDirty={false}
+        selectedCommitOid={null}
+        activeRefName={null}
+        commitLaneByOid={{}}
+        prIssues={[]}
+        collapsedSections={INITIAL_COLLAPSED_SECTIONS}
+        onToggleSection={vi.fn()}
+        onSelectRef={vi.fn()}
+        onOpenWorkingTreeDiff={vi.fn()}
+      />,
+    );
+    expect(goneSidebarHtml).toContain(">gone<");
+
+    const emptyFilterHtml = renderToStaticMarkup(
+      <RefsSidebar
+        sidebarOpen={true}
+        onToggleSidebar={vi.fn()}
+        refs={PREVIEW_GRAPH_SNAPSHOT.refs}
+        isDirty={false}
+        selectedCommitOid={null}
+        activeRefName={null}
+        commitLaneByOid={{}}
+        prIssues={[]}
+        collapsedSections={INITIAL_COLLAPSED_SECTIONS}
+        initialFilterQuery="nonexistent-xyz-999"
+        onToggleSection={vi.fn()}
+        onSelectRef={vi.fn()}
+        onOpenWorkingTreeDiff={vi.fn()}
+      />,
+    );
+    expect(emptyFilterHtml).toContain('data-testid="sidebar-filter-empty"');
 
     // 3. Vertical graph windows SVG height & Horizontal graph omits blur filters / backdrop-blur
     const commits200 = Array.from({ length: 200 }, (_, idx) => {

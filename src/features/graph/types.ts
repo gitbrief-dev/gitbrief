@@ -17,6 +17,8 @@ import type {
 
 export type TreeOrientation = "vertical" | "horizontal";
 
+export type RepoCleanupTab = "branches" | "remotes" | "worktrees" | "stashes";
+
 export interface GraphBriefingContext {
   scenario: BriefingScenario;
   rangeLabel?: string | null;
@@ -87,7 +89,14 @@ export interface GraphScreenProps {
   rangeDetailOverride?: RangeDetail;
 }
 
-export type SidebarSectionKey = "local" | "remote" | "pr_issues" | "tags" | "stashes" | "worktrees";
+export type SidebarSectionKey =
+  | "local"
+  | "worktrees"
+  | "pull_requests"
+  | "issues"
+  | "stashes"
+  | "remote"
+  | "tags";
 
 export interface PrIssueItem {
   number: number;
@@ -97,6 +106,7 @@ export interface PrIssueItem {
   baseRef?: string | null;
   url?: string | null;
   state?: string;
+  updatedAt?: string | null;
 }
 
 export interface VerticalEdge {

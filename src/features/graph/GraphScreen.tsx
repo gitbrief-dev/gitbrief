@@ -62,6 +62,7 @@ import type {
   GraphRangeSelection,
   PrIssueItem,
   RecentRepoEntry,
+  RepoCleanupTab,
   SidebarSectionKey,
   TreeOrientation,
 } from "./types";
@@ -343,13 +344,14 @@ export async function executeGraphBotPush(params: {
   }
 }
 
-const INITIAL_COLLAPSED_SECTIONS: Record<SidebarSectionKey, boolean> = {
+export const INITIAL_COLLAPSED_SECTIONS: Record<SidebarSectionKey, boolean> = {
   local: false,
-  remote: false,
-  pr_issues: false,
-  tags: false,
+  worktrees: false,
+  pull_requests: false,
+  issues: false,
   stashes: true,
-  worktrees: true,
+  remote: true,
+  tags: true,
 };
 
 export function GraphScreen({
@@ -411,14 +413,6 @@ export function GraphScreen({
   const effectiveOrientationRef = useRef<TreeOrientation>(effectiveOrientation);
   effectiveOrientationRef.current = effectiveOrientation;
   const prevOrientationRef = useRef<TreeOrientation>(effectiveOrientation);
-
-  const handleChangeOrientation = useCallback(
-    (next: TreeOrientation) => {
-      setLocalOrientation(next);
-      onChangeOrientation?.(next);
-    },
-    [onChangeOrientation],
-  );
 
   const [recentRepos, setRecentRepos] = useState<RecentRepoEntry[]>(
     () => recentReposOverride ?? loadRecentRepos(),
@@ -489,6 +483,7 @@ export function GraphScreen({
   const [worktreesLoading, setWorktreesLoading] = useState<boolean>(false);
   const [cleanupModalOpen, setCleanupModalOpen] = useState<boolean>(false);
   const [cleanupBranchFilter, setCleanupBranchFilter] = useState<string | null>(null);
+  const [_cleanupInitialTab, setCleanupInitialTab] = useState<RepoCleanupTab>("branches");
   const lastCleanupNonceRef = useRef<number | null>(null);
 
   const [syncBusyAction, setSyncBusyAction] = useState<GraphSyncBusyAction>(null);
@@ -527,6 +522,7 @@ export function GraphScreen({
     setInternalWorktrees(null);
     setCleanupModalOpen(false);
     setCleanupBranchFilter(null);
+    setCleanupInitialTab("branches");
   }, [activeRepoPath, initialSelectedCommitOid, initialRangeSelection]);
 
   // Clear horizontal single-commit selection when switching vertical -> horizontal (unless range is active)
@@ -550,11 +546,12 @@ export function GraphScreen({
     }
   }, [effectiveOrientation, selectedCommitOid, rangeSelection, rangePickerActive, snapshot]);
 
-  // Open WorktreeCleanupModal when triggered externally (e.g. after PR merge/close)
+  // Open cleanup modal when triggered externally (e.g. after PR merge/close)
   useEffect(() => {
     if (!worktreeCleanupRequest) return;
     if (lastCleanupNonceRef.current === worktreeCleanupRequest.nonce) return;
     lastCleanupNonceRef.current = worktreeCleanupRequest.nonce;
+    setCleanupInitialTab("worktrees");
     setCleanupBranchFilter(worktreeCleanupRequest.headRef ?? null);
     setCleanupModalOpen(true);
   }, [worktreeCleanupRequest]);
@@ -751,6 +748,15 @@ export function GraphScreen({
     if (!snapshot) return map;
     for (const commit of snapshot.commits) {
       map[commit.oid] = commit.lane;
+    }
+    return map;
+  }, [snapshot]);
+
+  const commitTimeByOid = useMemo(() => {
+    const map: Record<string, string> = {};
+    if (!snapshot) return map;
+    for (const commit of snapshot.commits) {
+      map[commit.oid] = commit.committed_at;
     }
     return map;
   }, [snapshot]);
@@ -1387,8 +1393,9 @@ export function GraphScreen({
     [effectiveWorktrees, activeRepo, tauriActive, refreshAfterMutation],
   );
 
-  const handleOpenWorktreeCleanup = useCallback(
-    (headRef?: string | null) => {
+  const handleOpenRepoCleanup = useCallback(
+    (initialTab: RepoCleanupTab = "branches", headRef?: string | null) => {
+      setCleanupInitialTab(initialTab);
       setCleanupBranchFilter(headRef ?? null);
       setCleanupModalOpen(true);
       onOpenWorktreeCleanup?.(headRef);
@@ -1531,6 +1538,7 @@ export function GraphScreen({
         selectedCommitOid={selectedCommitOid}
         activeRefName={activeRefName}
         commitLaneByOid={commitLaneByOid}
+        commitTimeByOid={commitTimeByOid}
         prIssues={prIssues}
         prIssuesLoading={prIssuesLoading}
         prIssuesError={prIssuesError}
@@ -1553,15 +1561,14 @@ export function GraphScreen({
         worktrees={effectiveWorktrees}
         worktreesLoading={worktreesLoading}
         onRemoveWorktree={handleRemoveWorktree}
-        onOpenWorktreeCleanup={() => handleOpenWorktreeCleanup(null)}
+        onOpenWorktreeCleanup={() => handleOpenRepoCleanup("worktrees", null)}
+        onOpenRepoCleanup={(tab) => handleOpenRepoCleanup(tab ?? "branches", null)}
         mutationBusy={mutationBusy || syncBusyAction !== null || Boolean(botSyncBusy)}
       />
 
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
         <GraphToolbar
           headBranch={snapshot.repo.head_branch ?? effectiveWtStatus?.head_branch ?? null}
-          orientation={effectiveOrientation}
-          onChangeOrientation={handleChangeOrientation}
           searchQuery={searchQuery}
           onChangeSearchQuery={setSearchQuery}
           totalCommitCount={snapshot.commits.length}

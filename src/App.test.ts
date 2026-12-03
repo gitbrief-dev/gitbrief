@@ -139,10 +139,18 @@ describe("GitBrief v0.2.0 contracts, runtime & inline window policy", () => {
     expect(mapped.get(14)?.map((h) => h.index)).toEqual([1, 2]);
   });
 
-  it("renders root App shell with Agent Bot topbar trigger cleanly in SSR", () => {
+  it("renders root App shell with unified repo switcher, single orientation toggle, and Agent Bot topbar trigger cleanly in SSR", () => {
     const html = renderToStaticMarkup(createElement(App));
+    expect(html).toContain('data-testid="topbar-repo-switcher"');
+    expect(html).toContain('data-testid="topbar-orientation-toggle"');
     expect(html).toContain('data-testid="topbar-agent-bot-btn"');
     expect(html).toContain('aria-label="設定を開く"');
+    // No duplicate raw path input / separate "切替" / "…" buttons in topbar header
+    expect(html).not.toContain('placeholder="/path/to/git/repo"');
+    expect(html).not.toContain('aria-label="フォルダを選択"');
+    expect(html).not.toContain(">切替<");
+    // Only one Vertical / Horizontal toggle across the entire Graph screen shell
+    expect(html.match(/aria-label="グラフレイアウト切替"/g) ?? []).toHaveLength(1);
     expect(html).not.toMatch(/whisper/i);
   });
 
