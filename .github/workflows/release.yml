@@ -126,42 +126,35 @@ jobs:
       - name: Verify portable ggml/whisper CPU instruction set
         run: |
           set -euo pipefail
-          tmp_disasm="$(mktemp)"
-          trap 'rm -f "${tmp_disasm}"' EXIT
-          mapfile -t ggml_archives < <(find src-tauri/target -path '*/release/build/whisper-rs-sys-*' \( -name 'libggml*.a' -o -name 'libwhisper*.a' \) -type f)
-          if [[ "${#ggml_archives[@]}" -eq 0 ]]; then
-            echo "Error: No compiled libggml*/libwhisper* static archives found." >&2
+          release_bin="src-tauri/target/release/gitbrief"
+          if [[ ! -f "${release_bin}" ]]; then
+            echo "Error: Release binary not found at ${release_bin}." >&2
+            exit 1
+          fi
+          tmp_all="$(mktemp)"
+          tmp_ggml="$(mktemp)"
+          trap 'rm -f "${tmp_all}" "${tmp_ggml}"' EXIT
+          objdump -d "${release_bin}" > "${tmp_all}"
+          awk '/^[0-9a-f]+ <.*>:/ { in_target = ($0 ~ /<(ggml_|whisper_)/) } in_target { print }' "${tmp_all}" > "${tmp_ggml}"
+          ggml_lines="$(wc -l < "${tmp_ggml}")"
+          if [[ "${ggml_lines}" -eq 0 ]] || ! grep -q '<ggml_vec_dot_q5_0_q8_0>:' "${tmp_ggml}"; then
+            echo "Error: Expected ggml/whisper symbols (including ggml_vec_dot_q5_0_q8_0) not found in ${release_bin}." >&2
             exit 1
           fi
           if [[ "${{ matrix.arch }}" == "amd64" ]]; then
-            for archive in "${ggml_archives[@]}"; do
-              objdump -d "${archive}" > "${tmp_disasm}"
-              if grep -E -q '(vpdpbusd|%zmm|vpternlog)' "${tmp_disasm}"; then
-                echo "Error: Forbidden non-portable x86 SIMD instructions found in ${archive}:" >&2
-                grep -E -m 20 '(vpdpbusd|%zmm|vpternlog)' "${tmp_disasm}" >&2
-                exit 1
-              fi
-            done
-            mapfile -t release_bins < <(find src-tauri/target -path '*/release/gitbrief' -type f)
-            for release_bin in "${release_bins[@]}"; do
-              objdump -d --disassemble=ggml_vec_dot_q5_0_q8_0 "${release_bin}" > "${tmp_disasm}"
-              if grep -E -q '(vpdpbusd|%zmm|vpternlog)' "${tmp_disasm}"; then
-                echo "Error: Forbidden non-portable x86 SIMD instructions found in ${release_bin} (ggml_vec_dot_q5_0_q8_0):" >&2
-                grep -E -m 20 '(vpdpbusd|%zmm|vpternlog)' "${tmp_disasm}" >&2
-                exit 1
-              fi
-            done
+            if grep -E -q '^[[:space:]]+[0-9a-f]+:.*(vpdpbusd|%zmm|vpternlog)' "${tmp_ggml}"; then
+              echo "Error: Forbidden non-portable x86 SIMD instructions found in ggml/whisper of ${release_bin}:" >&2
+              grep -E -m 20 '^[[:space:]]+[0-9a-f]+:.*(vpdpbusd|%zmm|vpternlog)' "${tmp_ggml}" >&2
+              exit 1
+            fi
           elif [[ "${{ matrix.arch }}" == "arm64" ]]; then
-            for archive in "${ggml_archives[@]}"; do
-              objdump -d "${archive}" > "${tmp_disasm}"
-              if grep -E -q '\b(ptrue|whilelt|smmla|ummla|sdot|udot)\b' "${tmp_disasm}"; then
-                echo "Error: Forbidden non-portable ARM64 SIMD instructions found in ${archive}:" >&2
-                grep -E -m 20 '\b(ptrue|whilelt|smmla|ummla|sdot|udot)\b' "${tmp_disasm}" >&2
-                exit 1
-              fi
-            done
+            if grep -E -q '^[[:space:]]+[0-9a-f]+:[[:space:]]+[0-9a-f]+[[:space:]]+(ptrue|whilelt|smmla|ummla|sdot|udot)\b' "${tmp_ggml}"; then
+              echo "Error: Forbidden non-portable ARM64 SIMD instructions found in ggml/whisper of ${release_bin}:" >&2
+              grep -E -m 20 '^[[:space:]]+[0-9a-f]+:[[:space:]]+[0-9a-f]+[[:space:]]+(ptrue|whilelt|smmla|ummla|sdot|udot)\b' "${tmp_ggml}" >&2
+              exit 1
+            fi
           fi
-          echo "Portable CPU instruction set verified across ${#ggml_archives[@]} archive(s)."
+          echo "Portable CPU instruction set verified across ${ggml_lines} ggml/whisper disassembly lines in ${release_bin}."
 
       - name: Stage Linux .deb artifacts
         run: |
