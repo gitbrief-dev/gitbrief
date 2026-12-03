@@ -29,6 +29,7 @@ import type {
   TestAgentBotTokenResult,
 } from "../../generated/bindings";
 import { commands } from "../../generated/bindings";
+import { GeneralSettings } from "../settings/GeneralSettings";
 import {
   buildRegisterManualAppRequest,
   buildStartManifestSetupRequest,
@@ -66,6 +67,9 @@ import { BotAccountPicker } from "./BotAccountPicker";
 import { SharedBotSettings } from "./SharedBotSettings";
 
 export interface AgentBotSetupModalProps {
+  initialSection?: "general" | "setup";
+  fetchMinutes?: number;
+  onFetchMinutesChange?: (minutes: number) => void;
   isOpen: boolean;
   onClose: () => void;
   repoPath?: string | null;
@@ -103,6 +107,9 @@ export function AgentBotSetupModal({
   repoPath = null,
   status: statusProp,
   onStatusChange,
+  initialSection = "setup",
+  fetchMinutes = 1,
+  onFetchMinutesChange,
   initialManualFormOpen = false,
   initialManifestWaiting = false,
   initialManifestReady = null,
@@ -118,11 +125,12 @@ export function AgentBotSetupModal({
   onUninstallCliHooks,
   onSetHookPolicy,
 }: AgentBotSetupModalProps) {
-  const [section, setSection] = useState<"setup" | "shared">("setup");
+  const [section, setSection] = useState<"general" | "setup" | "shared">(initialSection);
   useEffect(() => {
-    if (!isOpen) setSection("setup");
-  }, [isOpen]);
+    if (!isOpen) setSection(initialSection);
+  }, [isOpen, initialSection]);
 
+  const botSettingsOpen = isOpen && section !== "general";
   const [internalStatus, setInternalStatus] = useState<AgentBotStatus>(
     statusProp ?? DEFAULT_AGENT_BOT_STATUS,
   );
@@ -211,7 +219,7 @@ export function AgentBotSetupModal({
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: accountReload retries the membership request.
   useEffect(() => {
-    if (!liveAccounts || !isOpen) return;
+    if (!liveAccounts || !botSettingsOpen) return;
     let cancelled = false;
     setAccounts(null);
     setAccountError("");
@@ -234,10 +242,10 @@ export function AgentBotSetupModal({
     return () => {
       cancelled = true;
     };
-  }, [repoPath, isOpen, liveAccounts, accountReload]);
+  }, [repoPath, botSettingsOpen, liveAccounts, accountReload]);
 
   useEffect(() => {
-    if (!isOpen || !liveAccounts || !accounts) return;
+    if (!botSettingsOpen || !liveAccounts || !accounts) return;
     let cancelled = false;
     setProfileLoading(true);
     setProfileError(false);
@@ -266,7 +274,7 @@ export function AgentBotSetupModal({
     return () => {
       cancelled = true;
     };
-  }, [isOpen, liveAccounts, accounts, organizationLogin]);
+  }, [botSettingsOpen, liveAccounts, accounts, organizationLogin]);
 
   // Subscribe to `agent-auth://manifest-ready` event emitted by backend during Manifest flow.
   useEffect(() => {
@@ -580,17 +588,21 @@ export function AgentBotSetupModal({
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
-            <button
-              type="button"
-              onClick={() => void handleRefreshStatus()}
-              disabled={isBusy}
-              data-testid="agent-bot-refresh-btn"
-              title="連携状態と GitHub インストール状態を再取得"
-              className="inline-flex items-center gap-1 rounded-md border border-[var(--gb-border)] bg-[var(--gb-surface)] px-2.5 py-1 text-[11px] text-[var(--gb-muted)] transition-colors hover:text-[var(--gb-fg)] disabled:opacity-45"
-            >
-              <RefreshCw className={`h-3 w-3 ${busyAction === "refresh" ? "animate-spin" : ""}`} />
-              <span>状態更新</span>
-            </button>
+            {section !== "general" && (
+              <button
+                type="button"
+                onClick={() => void handleRefreshStatus()}
+                disabled={isBusy}
+                data-testid="agent-bot-refresh-btn"
+                title="連携状態と GitHub インストール状態を再取得"
+                className="inline-flex items-center gap-1 rounded-md border border-[var(--gb-border)] bg-[var(--gb-surface)] px-2.5 py-1 text-[11px] text-[var(--gb-muted)] transition-colors hover:text-[var(--gb-fg)] disabled:opacity-45"
+              >
+                <RefreshCw
+                  className={`h-3 w-3 ${busyAction === "refresh" ? "animate-spin" : ""}`}
+                />
+                <span>状態更新</span>
+              </button>
+            )}
 
             <button
               type="button"
@@ -611,6 +623,7 @@ export function AgentBotSetupModal({
         >
           {(
             [
+              { id: "general", label: "一般", icon: SlidersHorizontal },
               { id: "setup", label: "Bot の導入", icon: Bot },
               { id: "shared", label: "共通 Bot", icon: Users },
             ] as const
@@ -646,7 +659,7 @@ export function AgentBotSetupModal({
             </div>
           )}
 
-          {error && (
+          {section !== "general" && error && (
             <div
               data-testid="agent-bot-error"
               className="flex items-center gap-2 rounded-lg border border-[var(--gb-error)]/45 bg-[var(--gb-error)]/10 px-3.5 py-2 text-red-200"
@@ -656,7 +669,7 @@ export function AgentBotSetupModal({
             </div>
           )}
 
-          {notice && (
+          {section !== "general" && notice && (
             <div
               data-testid="agent-bot-notice"
               className="flex items-center gap-2 rounded-lg border border-[var(--gb-teal)]/45 bg-[var(--gb-teal)]/10 px-3.5 py-2 text-teal-200"
@@ -666,6 +679,9 @@ export function AgentBotSetupModal({
             </div>
           )}
 
+          {section === "general" && (
+            <GeneralSettings minutes={fetchMinutes} onChange={(n) => onFetchMinutesChange?.(n)} />
+          )}
           {section === "shared" && (
             <SharedBotSettings
               accounts={accounts}

@@ -179,3 +179,10 @@ pub struct CleanupWorktreesResult {
     pub skipped: Vec<String>,
     pub summary: String,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct AutoFetchResult {
+    pub ahead: u32,
+    pub behind: u32,
+    pub refs_fingerprint: String,
+}

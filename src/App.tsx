@@ -97,7 +97,9 @@ import type {
   PrIssueItem,
   RecentRepoEntry,
 } from "./features/graph/types";
+import { loadFetchMinutes, saveFetchMinutes, useAutoFetch } from "./features/settings/autoFetch";
 import { VoiceDock } from "./features/voice/VoiceDock";
+import type { AutoFetchResult } from "./generated/bindings";
 import {
   type AgentBotStatus,
   type AiProviderKind,
@@ -190,6 +192,9 @@ export function App() {
 
   const [repoPathInput, setRepoPathInput] = useState("");
   const [repoPickerOpen, setRepoPickerOpen] = useState(false);
+  const [fetchMinutes, setFetchMinutes] = useState(loadFetchMinutes);
+  const [remoteRevision, setRemoteRevision] = useState(0);
+  const [settingsEntry, setSettingsEntry] = useState<"general" | "setup">("setup");
   const [repo, setRepo] = useState<RepoSummary | null>(null);
   const [workingTreeStatus, setWorkingTreeStatus] = useState<WorkingTreeStatus | null>(null);
   const [ghItems, setGhItems] = useState<GhContextItem[]>([]);
@@ -342,6 +347,35 @@ export function App() {
     };
   }, []);
 
+  const lastRemoteRefs = useRef<{ path: string; fingerprint: string } | null>(null);
+  const onAutoFetched = useCallback((result: AutoFetchResult, path: string) => {
+    if (repoPathRef.current !== path) return;
+    setWorkingTreeStatus((prev) =>
+      prev &&
+      prev.repo_path === path &&
+      (prev.ahead !== result.ahead || prev.behind !== result.behind)
+        ? { ...prev, ahead: result.ahead, behind: result.behind }
+        : prev,
+    );
+    if (
+      lastRemoteRefs.current?.path !== path ||
+      lastRemoteRefs.current.fingerprint !== result.refs_fingerprint
+    ) {
+      lastRemoteRefs.current = { path, fingerprint: result.refs_fingerprint };
+      setRemoteRevision((rev) => rev + 1);
+    }
+  }, []);
+  useAutoFetch(
+    isTauriRuntime() && workingTreeStatus?.remote_name && workingTreeStatus.repo_path === repo?.path
+      ? repo.path
+      : null,
+    fetchMinutes,
+    onAutoFetched,
+  );
+  function openSettings(entry: "general" | "setup") {
+    setSettingsEntry(entry);
+    setAgentBotModalOpen(true);
+  }
   const refreshProviders = useCallback(async () => {
     if (!isTauriRuntime()) return;
     setLoadingProviders(true);
@@ -2203,7 +2237,7 @@ export function App() {
           </div>
           <button
             type="button"
-            onClick={() => setAgentBotModalOpen(true)}
+            onClick={() => openSettings("general")}
             data-testid="topbar-agent-bot-btn"
             className="inline-flex shrink-0 items-center rounded-md border border-[var(--gb-border)] bg-[var(--gb-elevated)] p-1.5 text-[var(--gb-fg)] hover:border-[var(--gb-teal)]"
             aria-label="設定を開く"
@@ -2297,6 +2331,7 @@ export function App() {
       <main className="relative flex min-h-0 flex-1 overflow-hidden">
         {screen === "graph" ? (
           <GraphScreen
+            remoteRevision={remoteRevision}
             repo={repo}
             orientation={orientation}
             sidebarOpen={graphSidebarOpen}
@@ -2329,7 +2364,7 @@ export function App() {
             botActorLogin={botActorLogin}
             botSyncBusy={botSyncBusy}
             onOpenCreateBotPr={() => setCreateBotPrModalOpen(true)}
-            onOpenAgentBotSetup={() => setAgentBotModalOpen(true)}
+            onOpenAgentBotSetup={() => openSettings("setup")}
             onOpenDiff={(target) => {
               if (target) {
                 applyDiffTarget(target);
@@ -2380,7 +2415,7 @@ export function App() {
             botActionBusy={botSyncBusy}
             onPushAsBot={handlePushAsBot}
             onOpenCreateBotPr={() => setCreateBotPrModalOpen(true)}
-            onOpenAgentBotSetup={() => setAgentBotModalOpen(true)}
+            onOpenAgentBotSetup={() => openSettings("setup")}
             tourStepsByPath={tourStepsByPath}
             controlledSelection={controlledDiffSelection}
             onSelectionChange={(nextSelection) => {
@@ -2432,7 +2467,7 @@ export function App() {
           agentBotStatus={agentBotStatus}
           onOpenAgentBotSetup={() => {
             setPrCompletionOpen(false);
-            setAgentBotModalOpen(true);
+            openSettings("setup");
           }}
           provider={provider}
           modelId={modelId}
@@ -2458,6 +2493,12 @@ export function App() {
 
       {agentBotModalOpen && (
         <AgentBotSetupModal
+          initialSection={settingsEntry}
+          fetchMinutes={fetchMinutes}
+          onFetchMinutesChange={(n) => {
+            saveFetchMinutes(n);
+            setFetchMinutes(n);
+          }}
           key={botRepoPath ?? "welcome"}
           isOpen={agentBotModalOpen}
           onClose={() => setAgentBotModalOpen(false)}
@@ -2486,7 +2527,7 @@ export function App() {
           onProceedToReview={(result) => void handleBotPrProceedToReview(result)}
           onOpenAgentBotSetup={() => {
             setCreateBotPrModalOpen(false);
-            setAgentBotModalOpen(true);
+            openSettings("setup");
           }}
         />
       )}
