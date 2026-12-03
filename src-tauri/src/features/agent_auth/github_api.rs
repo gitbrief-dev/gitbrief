@@ -15,7 +15,7 @@ use super::store::{
 };
 
 const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
-const GH_USER_AGENT: &str = "GitBrief/0.3.0";
+const GH_USER_AGENT: &str = concat!("GitBrief/", env!("CARGO_PKG_VERSION"));
 const GH_API_VERSION: &str = "2022-11-28";
 const GH_VIEWER_TIMEOUT: Duration = Duration::from_secs(5);
 
