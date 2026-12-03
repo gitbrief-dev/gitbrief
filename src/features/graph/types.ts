@@ -6,6 +6,7 @@ import type {
   CommitDetail,
   CommitNode,
   DiffTarget,
+  GhContextItem,
   GhItemKind,
   GraphSnapshot,
   RangeDetail,
@@ -17,11 +18,30 @@ import type {
 
 export type TreeOrientation = "vertical" | "horizontal";
 
+export type RepoCleanupTab = "branches" | "remotes" | "worktrees" | "stashes";
+
+export interface LinkedCommitPr {
+  number: number;
+  title: string;
+  state: string;
+  isOpenPr: boolean;
+  ghItem: GhContextItem;
+  matchSource: "branch_ref" | "commit_message";
+}
+
+export interface GraphSelectionContext {
+  selectedCommit: CommitNode | null;
+  rangeSelection: GraphRangeSelection | null;
+  activeTarget: DiffTarget | null;
+  linkedPr: LinkedCommitPr | null;
+}
+
 export interface GraphBriefingContext {
   scenario: BriefingScenario;
   rangeLabel?: string | null;
   detectedPrCount?: number;
   preferGranularity?: BriefingGranularity;
+  linkedPr?: GhContextItem | null;
 }
 
 export interface GraphRangeSelection {
@@ -66,10 +86,13 @@ export interface GraphScreenProps {
   onRepoMutated?: ((summary?: RepoSummary) => Promise<void>) | ((summary?: RepoSummary) => void);
   workingTreeStatus?: WorkingTreeStatus | null;
   prIssuesOverride?: PrIssueItem[];
+  ghItemsOverride?: GhContextItem[];
   prIssuesLoading?: boolean;
   prIssuesError?: string | null;
   ghAvailable?: boolean;
   onRefreshPrIssues?: () => void | Promise<void>;
+  onSelectionContextChange?: (context: GraphSelectionContext) => void;
+  onOpenLinkedPr?: (pr: GhContextItem) => void;
   worktreesOverride?: WorktreeStatusEntry[];
   worktreeCleanupRequest?: { headRef?: string | null; nonce: number } | null;
   onOpenWorktreeCleanup?: (headRef?: string | null) => void;
@@ -87,7 +110,14 @@ export interface GraphScreenProps {
   rangeDetailOverride?: RangeDetail;
 }
 
-export type SidebarSectionKey = "local" | "remote" | "pr_issues" | "tags" | "stashes" | "worktrees";
+export type SidebarSectionKey =
+  | "local"
+  | "worktrees"
+  | "pull_requests"
+  | "issues"
+  | "stashes"
+  | "remote"
+  | "tags";
 
 export interface PrIssueItem {
   number: number;
@@ -97,6 +127,7 @@ export interface PrIssueItem {
   baseRef?: string | null;
   url?: string | null;
   state?: string;
+  updatedAt?: string | null;
 }
 
 export interface VerticalEdge {

@@ -13,6 +13,10 @@ export const VOICE_PROGRESS_EVENT = "voice://model-download-progress";
 export const VOICE_WAVEFORM_EVENT = "voice://recording-waveform";
 export const WAVEFORM_BAR_COUNT = 16;
 export const WAVEFORM_BAR_SLOTS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] as const;
+export const EMPTY_SPEECH_NOTICE = "音声が検出されませんでした。もう一度お試しください。";
+export const VOICE_TRANSCRIBE_TIMEOUT_MS = 105_000;
+export const VOICE_TRANSCRIBE_TIMEOUT_ERROR =
+  "音声の文字起こしがタイムアウトしました。短めに区切って再度お試しください。";
 
 export type VoiceDockPhase = "idle" | "recording" | "transcribing" | "error";
 
@@ -171,6 +175,40 @@ export function getNextPhaseOnToggleRecord(current: VoiceDockPhase): VoiceDockPh
   return "recording";
 }
 
+export type VoiceDockTranscriptOutcome =
+  | { kind: "submit"; text: string }
+  | { kind: "empty"; notice: string };
+
+export function resolveVoiceDockTranscript(rawText: string): VoiceDockTranscriptOutcome {
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    return { kind: "empty", notice: EMPTY_SPEECH_NOTICE };
+  }
+  return { kind: "submit", text: trimmed };
+}
+
+export async function withVoiceTranscriptionTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs = VOICE_TRANSCRIBE_TIMEOUT_MS,
+): Promise<T> {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    return promise;
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(VOICE_TRANSCRIBE_TIMEOUT_ERROR));
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([promise, timeoutPromise]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
 export async function invokeStartVoiceRecording(): Promise<VoiceRecordingStartResult> {
   return commands.startVoiceRecording();
 }
@@ -178,8 +216,12 @@ export async function invokeStartVoiceRecording(): Promise<VoiceRecordingStartRe
 export async function invokeStopAndTranscribeVoice(
   recordingId: string,
   initialPrompt: string | null,
+  timeoutMs = VOICE_TRANSCRIBE_TIMEOUT_MS,
 ): Promise<TranscriptionResult> {
-  return commands.stopAndTranscribeVoice(recordingId, initialPrompt);
+  return withVoiceTranscriptionTimeout(
+    commands.stopAndTranscribeVoice(recordingId, initialPrompt),
+    timeoutMs,
+  );
 }
 
 export async function invokeCancelVoiceRecording(recordingId: string | null): Promise<void> {

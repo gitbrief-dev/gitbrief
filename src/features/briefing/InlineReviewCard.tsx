@@ -802,24 +802,36 @@ export function InlineReviewCard({
             {openPrs.length > 0 ? (
               <div className="flex items-center gap-1.5">
                 <span className="text-[11px] text-[var(--gb-muted)]">PR:</span>
-                <select
-                  aria-label="投稿先 Pull Request を選択"
-                  data-testid="inline-gh-pr-select"
-                  value={effectivePrNumber ?? ""}
-                  onChange={(e) =>
-                    setSelectedPrNumber(e.target.value ? Number(e.target.value) : null)
-                  }
-                  className="max-w-[260px] rounded border border-[var(--gb-border)] bg-[var(--gb-surface)] px-2 py-1 font-mono text-[11px] text-[var(--gb-fg)] outline-none focus:border-[var(--gb-teal)]"
-                >
-                  {effectivePrNumber === null && (
-                    <option value="">Open PR を選択してください...</option>
-                  )}
-                  {openPrs.map((pr) => (
-                    <option key={pr.number} value={pr.number}>
-                      {formatGhItemOptionLabel(pr)}
-                    </option>
-                  ))}
-                </select>
+                <div className="relative">
+                  <select
+                    aria-label="投稿先 Pull Request を選択"
+                    data-testid="inline-gh-pr-select"
+                    value={effectivePrNumber ?? ""}
+                    onChange={(e) =>
+                      setSelectedPrNumber(e.target.value ? Number(e.target.value) : null)
+                    }
+                    className="max-w-[260px] appearance-none rounded border border-[var(--gb-border)] bg-[var(--gb-bg)] py-1 pr-7 pl-2 font-mono text-[11px] text-[var(--gb-fg)] outline-none [color-scheme:dark] focus:border-[var(--gb-teal)]"
+                  >
+                    {effectivePrNumber === null && (
+                      <option value="" className="bg-[var(--gb-surface)] text-[var(--gb-fg)]">
+                        Open PR を選択してください...
+                      </option>
+                    )}
+                    {openPrs.map((pr) => (
+                      <option
+                        key={pr.number}
+                        value={pr.number}
+                        className="bg-[var(--gb-surface)] text-[var(--gb-fg)]"
+                      >
+                        {formatGhItemOptionLabel(pr)}
+                      </option>
+                    ))}
+                  </select>
+                  <ChevronDown
+                    className="pointer-events-none absolute top-1/2 right-2 h-3 w-3 -translate-y-1/2 text-[var(--gb-muted)]"
+                    aria-hidden="true"
+                  />
+                </div>
               </div>
             ) : effectivePrNumber !== null ? (
               <span

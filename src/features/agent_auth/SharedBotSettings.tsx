@@ -1,4 +1,4 @@
-import { Building2, ExternalLink, FileKey2, ShieldCheck, Users } from "lucide-react";
+import { Building2, ChevronDown, ExternalLink, FileKey2, ShieldCheck, Users } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import {
   type AgentBotStatus,
@@ -14,7 +14,9 @@ import {
 } from "./agentAuthModel";
 
 const control =
-  "rounded-md border border-[var(--gb-border)] bg-[var(--gb-surface)] px-2.5 py-2 text-xs text-[var(--gb-fg)] disabled:opacity-50";
+  "rounded-md border border-[var(--gb-border)] bg-[var(--gb-bg)] px-2.5 py-2 text-xs text-[var(--gb-fg)] outline-none focus:border-[var(--gb-primary)] disabled:opacity-50";
+const selectControl = `${control} w-full appearance-none pr-8 [color-scheme:dark]`;
+const optionClass = "bg-[var(--gb-surface)] text-[var(--gb-fg)]";
 const action =
   "inline-flex items-center justify-center gap-2 rounded-md border border-[var(--gb-border)] px-3 py-2 text-xs hover:bg-[var(--gb-elevated)] disabled:opacity-50";
 
@@ -54,20 +56,28 @@ export function SharedBotSettings(props: Props) {
           <Building2 size={14} />
           Organization
         </span>
-        <select
-          aria-label="共通 Bot の Organization"
-          className={control}
-          value={props.organization}
-          disabled={props.busy || !props.accounts}
-          onChange={(event) => props.onSelect(event.target.value)}
-        >
-          <option value="">所属組織を選択</option>
-          {props.accounts?.organizations.map((org) => (
-            <option key={org.login} value={org.login}>
-              {org.login}
+        <div className="relative">
+          <select
+            aria-label="共通 Bot の Organization"
+            className={selectControl}
+            value={props.organization}
+            disabled={props.busy || !props.accounts}
+            onChange={(event) => props.onSelect(event.target.value)}
+          >
+            <option value="" className={optionClass}>
+              所属組織を選択
             </option>
-          ))}
-        </select>
+            {props.accounts?.organizations.map((org) => (
+              <option key={org.login} value={org.login} className={optionClass}>
+                {org.login}
+              </option>
+            ))}
+          </select>
+          <ChevronDown
+            className="pointer-events-none absolute top-1/2 right-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[var(--gb-muted)]"
+            aria-hidden="true"
+          />
+        </div>
       </label>
       {!props.accounts && (
         <div className="text-xs text-[var(--gb-muted)]">
@@ -210,25 +220,35 @@ function OrganizationConnection({
       {candidates.length > 0 && (
         <label className="grid gap-2 sm:grid-cols-[7rem_1fr] sm:items-center">
           <span>既存の Bot</span>
-          <select
-            className={control}
-            disabled={busy || reading}
-            aria-label="組織にインストール済みの GitHub App"
-            value={manual ? "manual" : selectedId}
-            onChange={(e) => {
-              clearKey();
-              setManual(e.target.value === "manual");
-              setSelectedId(e.target.value);
-            }}
-          >
-            <option value="">この組織が所有する App を選択</option>
-            {candidates.map((item) => (
-              <option value={item.app_id} key={item.app_id}>
-                {item.app_slug}
+          <div className="relative">
+            <select
+              className={selectControl}
+              disabled={busy || reading}
+              aria-label="組織にインストール済みの GitHub App"
+              value={manual ? "manual" : selectedId}
+              onChange={(e) => {
+                clearKey();
+                setManual(e.target.value === "manual");
+                setSelectedId(e.target.value);
+              }}
+            >
+              <option value="" className={optionClass}>
+                この組織が所有する App を選択
               </option>
-            ))}
-            <option value="manual">App ID を指定…</option>
-          </select>
+              {candidates.map((item) => (
+                <option value={item.app_id} key={item.app_id} className={optionClass}>
+                  {item.app_slug}
+                </option>
+              ))}
+              <option value="manual" className={optionClass}>
+                App ID を指定…
+              </option>
+            </select>
+            <ChevronDown
+              className="pointer-events-none absolute top-1/2 right-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[var(--gb-muted)]"
+              aria-hidden="true"
+            />
+          </div>
         </label>
       )}
       {manual && (

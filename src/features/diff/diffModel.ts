@@ -708,6 +708,30 @@ function fillUnmappedStreamRows(mapping: Int32Array, totalItems: number): void {
   }
 }
 
+export interface VirtualItemViewportRange {
+  index: number;
+  start: number;
+  end: number;
+  size: number;
+}
+
+export interface ViewportBand {
+  topPct: number;
+  heightPct: number;
+}
+
+/**
+ * Resolves the shared row-space denominator used by both minimap markers and the viewport band.
+ */
+export function resolveMinimapMaxRow(markers: readonly MinimapMarker[], totalRows: number): number {
+  let maxRow = Math.max(1, totalRows);
+  for (const m of markers) {
+    const end = m.row_offset + Math.max(1, m.row_span);
+    if (end > maxRow) maxRow = end;
+  }
+  return maxRow;
+}
+
 /**
  * Converts backend MinimapMarker coordinates into percentage bars for vertical rendering.
  */
@@ -716,11 +740,7 @@ export function computeMinimapLayout(
   totalRows: number,
 ): MinimapBar[] {
   if (markers.length === 0) return [];
-  let maxRow = Math.max(1, totalRows);
-  for (const m of markers) {
-    const end = m.row_offset + Math.max(1, m.row_span);
-    if (end > maxRow) maxRow = end;
-  }
+  const maxRow = resolveMinimapMaxRow(markers, totalRows);
 
   const seen = new Map<string, number>();
   return markers.map((marker) => {
@@ -758,13 +778,126 @@ export function minimapRatioToVirtualIndex(ratio: number, result: FlattenedDiffR
 }
 
 /**
+ * Computes the scrollTop offset that places a target virtual row at the vertical center
+ * of the visible code area (below any sticky file header).
+ */
+export function computeCenteredMinimapScrollOffset(params: {
+  itemOffset: number;
+  itemHeight: number;
+  clientHeight: number;
+  stickyHeaderHeight: number;
+}): number {
+  const { itemOffset, itemHeight, clientHeight, stickyHeaderHeight } = params;
+  const visibleCodeHeight = Math.max(DIFF_ROW_HEIGHT, clientHeight - stickyHeaderHeight);
+  return Math.max(0, itemOffset - stickyHeaderHeight - (visibleCodeHeight - itemHeight) / 2);
+}
+
+function resolveItemStreamRowBounds(item: FlattenedDiffItem): { start: number; end: number } {
+  switch (item.kind) {
+    case "split-row":
+      return { start: item.streamRowIndex, end: item.streamRowIndex + 1 };
+    case "unified-row":
+      if (item.row.kind === "modify") {
+        return item.side === "delete"
+          ? { start: item.streamRowIndex, end: item.streamRowIndex + 0.5 }
+          : { start: item.streamRowIndex + 0.5, end: item.streamRowIndex + 1 };
+      }
+      return { start: item.streamRowIndex, end: item.streamRowIndex + 1 };
+    case "collapsed-hunk":
+      return { start: item.streamRowIndex, end: item.streamRowIndex + item.hiddenCount };
+    case "file-header":
+    case "binary-notice":
+    case "empty-file-notice":
+      return { start: item.streamRowIndex, end: item.streamRowIndex };
+  }
+}
+
+function interpolateItemStreamRow(
+  item: FlattenedDiffItem,
+  vi: VirtualItemViewportRange,
+  yPx: number,
+): number {
+  const bounds = resolveItemStreamRowBounds(item);
+  const span = bounds.end - bounds.start;
+  if (span <= 0) return bounds.start;
+  const height = Math.max(1, vi.size);
+  const frac = Math.max(0, Math.min(1, (yPx - vi.start) / height));
+  return bounds.start + frac * span;
+}
+
+/**
+ * Computes the pixel-accurate minimap viewport band from the visible scroll window
+ * `[scrollTop + stickyHeaderHeight, scrollTop + clientHeight]`, excluding overscan items
+ * and rows occluded behind the sticky file header.
+ */
+export function computePreciseViewportBand(params: {
+  virtualItems: readonly VirtualItemViewportRange[];
+  scrollTop: number;
+  clientHeight: number;
+  stickyHeaderHeight: number;
+  result: FlattenedDiffResult;
+  maxRow?: number;
+}): ViewportBand {
+  const { virtualItems, scrollTop, clientHeight, stickyHeaderHeight, result, maxRow } = params;
+  const itemCount = result.items.length;
+  if (itemCount === 0 || virtualItems.length === 0 || clientHeight <= 0) {
+    return { topPct: 0, heightPct: 100 };
+  }
+
+  const viewTop = Math.max(0, scrollTop + Math.max(0, stickyHeaderHeight));
+  const viewBottom = Math.max(viewTop, scrollTop + clientHeight);
+
+  let firstVisible: VirtualItemViewportRange | null = null;
+  let lastVisible: VirtualItemViewportRange | null = null;
+  for (const vi of virtualItems) {
+    if (vi.end > viewTop && firstVisible === null) {
+      firstVisible = vi;
+    }
+    if (vi.start < viewBottom) {
+      lastVisible = vi;
+    }
+  }
+
+  const topVi = firstVisible ?? virtualItems[virtualItems.length - 1];
+  const bottomVi = lastVisible ?? topVi;
+  const safeTopIdx = Math.max(0, Math.min(itemCount - 1, topVi.index));
+  const safeBottomIdx = Math.max(safeTopIdx, Math.min(itemCount - 1, bottomVi.index));
+
+  if (result.totalStreamRows > 0) {
+    const denom = Math.max(1, maxRow ?? result.totalStreamRows);
+    const startRow = Math.max(
+      0,
+      Math.min(denom, interpolateItemStreamRow(result.items[safeTopIdx], topVi, viewTop)),
+    );
+    const endRow = Math.max(
+      startRow,
+      Math.min(denom, interpolateItemStreamRow(result.items[safeBottomIdx], bottomVi, viewBottom)),
+    );
+    const topPct = Math.max(0, Math.min(100, (startRow / denom) * 100));
+    const heightPct = Math.max(0, Math.min(100 - topPct, ((endRow - startRow) / denom) * 100));
+    return { topPct, heightPct };
+  }
+
+  const startFrac = Math.max(0, Math.min(1, (viewTop - topVi.start) / Math.max(1, topVi.size)));
+  const endFrac = Math.max(
+    0,
+    Math.min(1, (viewBottom - bottomVi.start) / Math.max(1, bottomVi.size)),
+  );
+  const startPos = Math.max(0, Math.min(itemCount, safeTopIdx + startFrac));
+  const endPos = Math.max(startPos, Math.min(itemCount, safeBottomIdx + endFrac));
+  const topPct = Math.max(0, Math.min(100, (startPos / itemCount) * 100));
+  const heightPct = Math.max(0, Math.min(100 - topPct, ((endPos - startPos) / itemCount) * 100));
+  return { topPct, heightPct };
+}
+
+/**
  * Computes the viewport indicator rectangle (percentage) on the minimap from visible virtual indices.
  */
 export function computeViewportBand(
   startVirtualIndex: number,
   endVirtualIndex: number,
   result: FlattenedDiffResult,
-): { topPct: number; heightPct: number } {
+): ViewportBand {
   const itemCount = result.items.length;
   if (itemCount === 0) {
     return { topPct: 0, heightPct: 100 };
@@ -777,18 +910,76 @@ export function computeViewportBand(
     const startRow = result.virtualIndexToStreamRow[safeStart];
     const endRow = result.virtualIndexToStreamRow[safeEnd];
     const total = Math.max(1, result.totalStreamRows);
-    const topPct = Math.max(0, Math.min(96, (startRow / total) * 100));
+    const topPct = Math.max(0, Math.min(100, (startRow / total) * 100));
     const spanRows = Math.max(1, endRow - startRow + 1);
-    const heightPct = Math.max(4, Math.min(100 - topPct, (spanRows / total) * 100));
+    const heightPct = Math.max(0, Math.min(100 - topPct, (spanRows / total) * 100));
     return { topPct, heightPct };
   }
 
-  const topPct = Math.max(0, Math.min(96, (safeStart / itemCount) * 100));
+  const topPct = Math.max(0, Math.min(100, (safeStart / itemCount) * 100));
   const heightPct = Math.max(
-    4,
+    0,
     Math.min(100 - topPct, ((safeEnd - safeStart + 1) / itemCount) * 100),
   );
   return { topPct, heightPct };
+}
+
+interface SelectionLike {
+  readonly rangeCount: number;
+  readonly anchorNode: Node | null;
+  readonly focusNode: Node | null;
+  removeAllRanges: () => void;
+}
+
+function isEditableOrInlineSlotNode(node: Node | null): boolean {
+  if (!node) return false;
+  const el =
+    node.nodeType === 1
+      ? (node as Element)
+      : ((node as { parentElement?: Element | null }).parentElement ?? null);
+  if (!el) return false;
+  const tag = el.tagName?.toUpperCase();
+  if (tag === "INPUT" || tag === "TEXTAREA") return true;
+  if ((el as HTMLElement).isContentEditable) return true;
+  if (typeof el.closest === "function") {
+    return Boolean(
+      el.closest("input, textarea, [contenteditable='true'], [data-diff-inline-slot]"),
+    );
+  }
+  return false;
+}
+
+/**
+ * Clears a native DOM Selection when it intersects the virtualized diff code container
+ * (preventing WebKitGTK from promoting detached virtual-row endpoints to the parent
+ * container and highlighting all visible rows during fast scroll), while preserving
+ * selections inside inline review inputs/textareas or outside the diff viewport.
+ */
+export function clearStaleDiffSelection(
+  container: Pick<Node, "contains"> | null,
+  selection: SelectionLike | null | undefined,
+  activeElement?: Element | null,
+): boolean {
+  if (!container || !selection || selection.rangeCount === 0) {
+    return false;
+  }
+  if (isEditableOrInlineSlotNode(activeElement ?? null)) {
+    return false;
+  }
+  const anchor = selection.anchorNode;
+  const focus = selection.focusNode;
+  if (isEditableOrInlineSlotNode(anchor) || isEditableOrInlineSlotNode(focus)) {
+    return false;
+  }
+  const anchorInside =
+    anchor !== null && (anchor === (container as unknown as Node) || container.contains(anchor));
+  const focusInside =
+    focus !== null && (focus === (container as unknown as Node) || container.contains(focus));
+  if (!anchorInside && !focusInside) {
+    return false;
+  }
+  selection.removeAllRanges();
+  return true;
 }
 
 /**

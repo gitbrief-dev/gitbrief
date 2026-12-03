@@ -283,7 +283,11 @@ function SplitDiffPane({
         type="button"
         onMouseEnter={() => onRowMouseEnter?.(anchorLine, side)}
         onMouseDown={(e) => {
-          if (e.button !== 0 || e.shiftKey || anchorLine === null) return;
+          if (e.button !== 0 || anchorLine === null) return;
+          if (e.shiftKey) {
+            e.preventDefault();
+            return;
+          }
           const target = e.target as HTMLElement | null;
           if (!target?.closest("[data-line-gutter]")) return;
           e.preventDefault();
@@ -597,7 +601,11 @@ export const UnifiedDiffRowView = memo(function UnifiedDiffRowView({
         type="button"
         onMouseEnter={() => onRowMouseEnter?.(targetLine, resolvedSide)}
         onMouseDown={(e) => {
-          if (e.button !== 0 || e.shiftKey || targetLine === null) return;
+          if (e.button !== 0 || targetLine === null) return;
+          if (e.shiftKey) {
+            e.preventDefault();
+            return;
+          }
           const target = e.target as HTMLElement | null;
           if (!target?.closest("[data-line-gutter]")) return;
           e.preventDefault();

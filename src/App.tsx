@@ -3,6 +3,7 @@ import {
   ArrowDown,
   ArrowLeft,
   ArrowUp,
+  ChevronDown,
   FolderOpen,
   GitPullRequest,
   Home,
@@ -24,6 +25,11 @@ import {
   toggleOrFocusInlineThread,
   updateInlineThreadDraft,
 } from "./app/inlineThreadPolicy";
+import {
+  useDesktopWindowChrome,
+  WindowControlButtons,
+  WindowResizeHandles,
+} from "./app/WindowChrome";
 import { AgentBotSetupModal } from "./features/agent_auth/AgentBotSetupModal";
 import { resolveBotActorLogin } from "./features/agent_auth/agentAuthModel";
 import { CreateBotPrModal } from "./features/agent_auth/CreateBotPrModal";
@@ -85,7 +91,12 @@ import {
 import type { ModuleSelection } from "./features/diff/ModuleSidebar";
 import { GraphScreen, type TreeOrientation } from "./features/graph/GraphScreen";
 import { hasGithubRemote, loadRecentRepos, recordRecentRepo } from "./features/graph/recentRepos";
-import type { GraphBriefingContext, PrIssueItem, RecentRepoEntry } from "./features/graph/types";
+import type {
+  GraphBriefingContext,
+  GraphSelectionContext,
+  PrIssueItem,
+  RecentRepoEntry,
+} from "./features/graph/types";
 import { VoiceDock } from "./features/voice/VoiceDock";
 import {
   type AgentBotStatus,
@@ -114,6 +125,30 @@ export type ActiveScreen = "graph" | "diff";
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+export interface TopbarGhContext {
+  primaryPrItem: GhContextItem | null;
+  primaryGhNumber: number | undefined;
+  activeSourceLabel: string;
+}
+
+/**
+ * Derives topbar PR button, Brief Me badge number, and inline review source label strictly
+ * from the active `selectedGhItem` (and current `diffTarget`), never sticking to `ghItems[0]`
+ * when the user selects a different PR, an issue, or a non-PR commit.
+ */
+export function resolveTopbarGhContext(params: {
+  selectedGhItem: GhContextItem | null;
+  diffTarget: DiffTarget;
+}): TopbarGhContext {
+  const { selectedGhItem, diffTarget } = params;
+  const primaryPrItem = selectedGhItem?.kind === "pull_request" ? selectedGhItem : null;
+  const primaryGhNumber = selectedGhItem?.number;
+  const activeSourceLabel = selectedGhItem
+    ? `${selectedGhItem.kind === "pull_request" ? "PR" : "Issue"} #${selectedGhItem.number}`
+    : formatTargetBadge(diffTarget);
+  return { primaryPrItem, primaryGhNumber, activeSourceLabel };
 }
 
 function extractSymbolsFromFile(file: FullFileDiff | undefined): string[] {
@@ -229,7 +264,37 @@ export function App() {
   const repoOpenSeqRef = useRef(0);
   const prevScreenRef = useRef(screen);
   const prevHeavyOverlayOpenRef = useRef(false);
+  const repoPickerRef = useRef<HTMLDivElement>(null);
   const flushAlternateFiber = useAlternateFiberFlush();
+  const {
+    config: windowChrome,
+    isMaximized: windowMaximized,
+    minimizeWindow,
+    toggleMaximizeWindow,
+    closeWindow,
+    startResize,
+  } = useDesktopWindowChrome(isTauriRuntime());
+
+  // Close the repository switcher popover on Escape or outside click.
+  useEffect(() => {
+    if (!repoPickerOpen) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setRepoPickerOpen(false);
+      }
+    };
+    const handlePointerDown = (event: MouseEvent) => {
+      if (repoPickerRef.current && !repoPickerRef.current.contains(event.target as Node)) {
+        setRepoPickerOpen(false);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    window.addEventListener("mousedown", handlePointerDown);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("mousedown", handlePointerDown);
+    };
+  }, [repoPickerOpen]);
 
   // Release Diff-only data immediately whenever leaving the Diff screen and ask the backend
   // to trim caches/allocator pages when leaving heavy views.
@@ -595,9 +660,19 @@ export function App() {
 
   const handleSelectPrIssue = useCallback(
     async (item: PrIssueItem) => {
-      const matched =
-        ghItems.find((gh) => gh.number === item.number && (!item.kind || gh.kind === item.kind)) ??
-        null;
+      const matched: GhContextItem = ghItems.find(
+        (gh) => gh.number === item.number && (!item.kind || gh.kind === item.kind),
+      ) ?? {
+        number: item.number,
+        kind: item.kind ?? "pull_request",
+        title: item.title,
+        head_ref: item.branch ?? null,
+        base_ref: item.baseRef ?? null,
+        url: item.url ?? null,
+        state: item.state ?? "OPEN",
+        author_login: null,
+        is_bot_author: false,
+      };
       setSelectedGhItem(matched);
 
       if (item.kind === "issue") {
@@ -701,18 +776,29 @@ export function App() {
     return extractSymbolsFromFile(targetFile);
   }, [screen, streamFiles, selectedAnchor?.file_path, activeFilePath]);
 
-  const activeSourceLabel = useMemo(() => {
-    const firstPr = ghItems.find((i) => i.kind === "pull_request") ?? ghItems[0];
-    if (firstPr) {
-      return `${firstPr.kind === "pull_request" ? "PR" : "Issue"} #${firstPr.number}`;
-    }
-    return formatTargetBadge(diffTarget);
-  }, [ghItems, diffTarget]);
+  const topbarGhContext = useMemo(
+    () => resolveTopbarGhContext({ selectedGhItem, diffTarget }),
+    [selectedGhItem, diffTarget],
+  );
+  const { primaryPrItem, primaryGhNumber, activeSourceLabel } = topbarGhContext;
+
+  const handleGraphSelectionContextChange = useCallback(
+    (context: GraphSelectionContext) => {
+      applyDiffTarget(context.activeTarget ?? { kind: "working_tree" });
+      setSelectedGhItem(context.linkedPr?.ghItem ?? null);
+    },
+    [applyDiffTarget],
+  );
 
   const handleOpenBriefMe = useCallback(
     (target?: DiffTarget, context?: GraphBriefingContext) => {
       if (target) {
         applyDiffTarget(target);
+      }
+      if (context && "linkedPr" in context) {
+        setSelectedGhItem(context.linkedPr ?? null);
+      } else if (target?.kind === "range") {
+        setSelectedGhItem(null);
       }
       if (context) {
         setBriefingScenario(context.scenario);
@@ -1305,11 +1391,10 @@ export function App() {
 
   const handleOpenPrCompletion = useCallback(
     (prItem?: GhContextItem | null) => {
-      const targetPr =
-        prItem ??
-        (selectedGhItem?.kind === "pull_request" ? selectedGhItem : null) ??
-        ghItems.find((item) => item.kind === "pull_request") ??
-        null;
+      const targetPr = prItem ?? (selectedGhItem?.kind === "pull_request" ? selectedGhItem : null);
+      if (prItem?.kind === "pull_request") {
+        setSelectedGhItem(prItem);
+      }
       setPrCompletionTargetPr(targetPr);
       setBriefingOpen(false);
       setPrCompletionOpen(true);
@@ -1324,7 +1409,7 @@ export function App() {
           .catch(() => {});
       }
     },
-    [selectedGhItem, ghItems, repo],
+    [selectedGhItem, repo],
   );
 
   const handlePushAsBot = useCallback(async () => {
@@ -1405,10 +1490,7 @@ export function App() {
   );
 
   const activeCompletionPr =
-    prCompletionTargetPr ??
-    (selectedGhItem?.kind === "pull_request" ? selectedGhItem : null) ??
-    ghItems.find((item) => item.kind === "pull_request") ??
-    null;
+    prCompletionTargetPr ?? (selectedGhItem?.kind === "pull_request" ? selectedGhItem : null);
 
   const activeAvailableModelIds = useMemo(
     () => providers.find((entry) => entry.provider === provider)?.models.map((m) => m.id) ?? [],
@@ -1836,17 +1918,23 @@ export function App() {
     generateWalkthroughForFile,
   ]);
 
-  const primaryPrItem =
-    selectedGhItem?.kind === "pull_request"
-      ? selectedGhItem
-      : (ghItems.find((i) => i.kind === "pull_request") ?? null);
-  const primaryGhNumber = ghItems[0]?.number;
   const tourIsActive = Boolean(tourState?.isOpen || prOverviewLoading);
 
   return (
-    <div className="relative flex h-screen flex-col overflow-hidden bg-[var(--gb-bg)] text-[var(--gb-fg)]">
-      {/* Shared Top Toolbar */}
-      <header className="relative flex min-h-11 shrink-0 flex-wrap items-center justify-between gap-x-1.5 gap-y-1 border-b border-[var(--gb-border)] bg-[var(--gb-surface)] px-2 py-1 2xl:h-11 2xl:flex-nowrap 2xl:gap-2 2xl:px-3 2xl:py-0">
+    <div
+      className={`relative flex h-screen flex-col overflow-hidden bg-[var(--gb-bg)] text-[var(--gb-fg)] ${
+        windowChrome.showOuterFrameBorder ? "border border-[var(--gb-border)]/80" : ""
+      }`}
+    >
+      {windowChrome.showCustomResizeHandles && <WindowResizeHandles onStartResize={startResize} />}
+
+      {/* Shared Top Toolbar & Integrated Custom Titlebar */}
+      <header
+        data-tauri-drag-region="deep"
+        className={`relative flex min-h-11 shrink-0 flex-wrap items-center justify-between gap-x-1.5 gap-y-1 border-b border-[var(--gb-border)] bg-[var(--gb-surface)] px-2 py-1 select-none 2xl:h-11 2xl:flex-nowrap 2xl:gap-2 2xl:px-3 2xl:py-0 ${
+          windowChrome.useMacOverlayPadding ? "pl-[76px] 2xl:pl-[76px]" : ""
+        }`}
+      >
         <div className="flex min-w-0 flex-wrap items-center gap-1.5 xl:gap-2">
           <button
             type="button"
@@ -1858,16 +1946,117 @@ export function App() {
             <span className="hidden sm:inline">GitBrief</span>
           </button>
 
-          {repo && (
+          <div ref={repoPickerRef} className="relative flex min-w-0 items-center">
             <button
               type="button"
+              data-testid="topbar-repo-switcher"
+              aria-expanded={repoPickerOpen}
+              aria-haspopup="dialog"
+              aria-label={repo ? `リポジトリ切替: ${repo.name}` : "リポジトリを開く"}
               onClick={() => setRepoPickerOpen((prev) => !prev)}
-              className="hidden max-w-20 truncate rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--gb-muted)] hover:border-[var(--gb-primary)] hover:text-[var(--gb-fg)] sm:inline-block 2xl:max-w-40 xl:px-2"
-              title={`${repo.path}（クリックでリポジトリ切替 / Welcome Hub）`}
+              className="flex min-w-0 max-w-44 items-center gap-1.5 rounded-md border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2 py-1 text-xs text-[var(--gb-fg)] transition-colors hover:border-[var(--gb-primary)] sm:max-w-60"
+              title={
+                repo
+                  ? `${repo.path}（クリックでリポジトリ切替 / Welcome Hub）`
+                  : "リポジトリを開く / 切替 / Clone"
+              }
             >
-              {repo.name}
+              <FolderOpen
+                className="h-3.5 w-3.5 shrink-0 text-[var(--gb-teal)]"
+                aria-hidden="true"
+              />
+              <span className="min-w-0 truncate font-mono text-[11.5px] font-medium">
+                {repo ? repo.name : "リポジトリを開く"}
+              </span>
+              <ChevronDown
+                className={`h-3 w-3 shrink-0 text-[var(--gb-muted)] transition-transform ${
+                  repoPickerOpen ? "rotate-180" : ""
+                }`}
+                aria-hidden="true"
+              />
             </button>
-          )}
+
+            {repoPickerOpen && (
+              <div
+                role="dialog"
+                aria-label="リポジトリ切替"
+                data-testid="topbar-repo-picker-popover"
+                data-tauri-drag-region="false"
+                className="absolute top-full left-0 z-50 mt-1.5 flex w-88 max-w-[calc(100vw-1.5rem)] flex-col gap-2 rounded-lg border border-[var(--gb-border)] bg-[var(--gb-surface)] p-2.5 shadow-xl"
+              >
+                <form
+                  className="flex items-center gap-1.5"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void handleOpenRepo(repoPathInput);
+                  }}
+                >
+                  <input
+                    type="text"
+                    value={repoPathInput}
+                    onChange={(e) => setRepoPathInput(e.target.value)}
+                    placeholder="/path/to/git/repo"
+                    aria-label="リポジトリのパス"
+                    className="min-w-0 flex-1 rounded border border-[var(--gb-border)] bg-[var(--gb-bg)] px-2 py-1 font-mono text-xs text-[var(--gb-fg)] placeholder:text-[var(--gb-muted)] outline-none focus:border-[var(--gb-primary)]"
+                  />
+                  <button
+                    type="submit"
+                    className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded bg-[var(--gb-primary)] px-2.5 py-1 text-xs font-medium text-white hover:opacity-90"
+                  >
+                    開く
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleTopbarPickRepoFolder()}
+                    className="shrink-0 whitespace-nowrap rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2 py-1 text-xs text-[var(--gb-fg)] hover:border-[var(--gb-primary)]"
+                  >
+                    選択…
+                  </button>
+                </form>
+
+                {recentRepos.length > 0 && (
+                  <div className="max-h-44 space-y-1 overflow-y-auto border-t border-[var(--gb-border)] pt-2">
+                    <div className="text-[10px] font-medium uppercase tracking-wider text-[var(--gb-muted)]">
+                      最近開いたリポジトリ
+                    </div>
+                    {recentRepos.slice(0, 6).map((entry) => {
+                      const isCurrent = repo?.path === entry.path;
+                      return (
+                        <button
+                          key={entry.path}
+                          type="button"
+                          onClick={() => void handleOpenRepo(entry.path)}
+                          className={`flex w-full items-center justify-between gap-2 rounded px-2 py-1 text-left text-xs transition-colors ${
+                            isCurrent
+                              ? "bg-[var(--gb-elevated)] text-[var(--gb-fg)] ring-1 ring-[var(--gb-teal)]/40"
+                              : "hover:bg-[var(--gb-elevated)]"
+                          }`}
+                        >
+                          <span className="truncate font-medium text-[var(--gb-fg)]">
+                            {entry.name}
+                          </span>
+                          <span className="truncate font-mono text-[10px] text-[var(--gb-muted)]">
+                            {entry.headBranch ?? "HEAD"}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {repo && (
+                  <button
+                    type="button"
+                    onClick={handleReturnToWelcome}
+                    className="flex items-center justify-center gap-1.5 rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2 py-1 text-xs text-[var(--gb-fg)] hover:border-[var(--gb-teal)]"
+                  >
+                    <Home className="h-3.5 w-3.5 text-[var(--gb-teal)]" />
+                    <span>Welcome / クローン画面へ戻る</span>
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
 
           {screen === "diff" && (
             <button
@@ -1904,122 +2093,19 @@ export function App() {
               Diff
             </button>
           </div>
-
-          <form
-            className="hidden items-center gap-1 2xl:flex"
-            onSubmit={(e) => {
-              e.preventDefault();
-              void handleOpenRepo(repoPathInput);
-            }}
-          >
-            <input
-              type="text"
-              value={repoPathInput}
-              onChange={(e) => setRepoPathInput(e.target.value)}
-              placeholder="/path/to/git/repo"
-              className="w-48 rounded border border-[var(--gb-border)] bg-[var(--gb-bg)] px-2 py-1 font-mono text-xs text-[var(--gb-fg)] placeholder:text-[var(--gb-muted)] outline-none focus:border-[var(--gb-primary)]"
-            />
-            <button
-              type="submit"
-              className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2 py-1 text-xs text-[var(--gb-fg)] hover:border-[var(--gb-primary)]"
-            >
-              <FolderOpen className="h-3.5 w-3.5" />
-              <span>開く</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleTopbarPickRepoFolder()}
-              className="shrink-0 rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2 py-1 text-xs text-[var(--gb-muted)] hover:border-[var(--gb-primary)] hover:text-[var(--gb-fg)]"
-              title="フォルダを選択"
-              aria-label="フォルダを選択"
-            >
-              …
-            </button>
-          </form>
-
-          <button
-            type="button"
-            onClick={() => setRepoPickerOpen((prev) => !prev)}
-            className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2 py-1 text-xs text-[var(--gb-fg)] hover:border-[var(--gb-primary)]"
-            title="リポジトリを開く / 切替 / Clone"
-            aria-label="リポジトリを開く / 切替 / Clone"
-          >
-            <FolderOpen className="h-3.5 w-3.5 text-[var(--gb-teal)]" />
-            <span className="hidden 2xl:inline">{repo ? "切替" : "Open"}</span>
-          </button>
-
-          {repoPickerOpen && (
-            <div className="absolute top-12 left-3 z-50 flex w-88 max-w-[calc(100vw-1.5rem)] flex-col gap-2 rounded-lg border border-[var(--gb-border)] bg-[var(--gb-surface)] p-2.5 shadow-xl">
-              <form
-                className="flex items-center gap-1.5"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  void handleOpenRepo(repoPathInput);
-                }}
-              >
-                <input
-                  type="text"
-                  value={repoPathInput}
-                  onChange={(e) => setRepoPathInput(e.target.value)}
-                  placeholder="/path/to/git/repo"
-                  className="min-w-0 flex-1 rounded border border-[var(--gb-border)] bg-[var(--gb-bg)] px-2 py-1 font-mono text-xs text-[var(--gb-fg)] placeholder:text-[var(--gb-muted)] outline-none focus:border-[var(--gb-primary)]"
-                />
-                <button
-                  type="submit"
-                  className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded bg-[var(--gb-primary)] px-2.5 py-1 text-xs font-medium text-white hover:opacity-90"
-                >
-                  開く
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleTopbarPickRepoFolder()}
-                  className="shrink-0 whitespace-nowrap rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2 py-1 text-xs text-[var(--gb-fg)] hover:border-[var(--gb-primary)]"
-                >
-                  選択…
-                </button>
-              </form>
-
-              {recentRepos.length > 0 && (
-                <div className="max-h-40 space-y-1 overflow-y-auto border-t border-[var(--gb-border)] pt-2">
-                  <div className="text-[10px] font-medium uppercase tracking-wider text-[var(--gb-muted)]">
-                    最近開いたリポジトリ
-                  </div>
-                  {recentRepos.slice(0, 5).map((entry) => (
-                    <button
-                      key={entry.path}
-                      type="button"
-                      onClick={() => void handleOpenRepo(entry.path)}
-                      className="flex w-full items-center justify-between gap-2 rounded px-2 py-1 text-left text-xs hover:bg-[var(--gb-elevated)]"
-                    >
-                      <span className="truncate font-medium text-[var(--gb-fg)]">{entry.name}</span>
-                      <span className="truncate font-mono text-[10px] text-[var(--gb-muted)]">
-                        {entry.headBranch ?? "HEAD"}
-                      </span>
-                    </button>
-                  ))}
-                </div>
-              )}
-
-              {repo && (
-                <button
-                  type="button"
-                  onClick={handleReturnToWelcome}
-                  className="flex items-center justify-center gap-1.5 rounded border border-[var(--gb-border)] bg-[var(--gb-elevated)] px-2 py-1 text-xs text-[var(--gb-fg)] hover:border-[var(--gb-teal)]"
-                >
-                  <Home className="h-3.5 w-3.5 text-[var(--gb-teal)]" />
-                  <span>Welcome / クローン画面へ戻る</span>
-                </button>
-              )}
-            </div>
-          )}
         </div>
 
         {/* Contextual Center Controls */}
         <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs xl:gap-2">
           {screen === "graph" ? (
-            <div className="flex shrink-0 items-center rounded-md border border-[var(--gb-border)] bg-[var(--gb-elevated)] p-0.5">
+            <fieldset
+              aria-label="グラフレイアウト切替"
+              data-testid="topbar-orientation-toggle"
+              className="m-0 flex shrink-0 items-center rounded-md border border-[var(--gb-border)] bg-[var(--gb-elevated)] p-0.5"
+            >
               <button
                 type="button"
+                aria-pressed={orientation === "vertical"}
                 onClick={() => setOrientation("vertical")}
                 className={`whitespace-nowrap rounded px-2.5 py-0.5 font-medium ${
                   orientation === "vertical"
@@ -2031,6 +2117,7 @@ export function App() {
               </button>
               <button
                 type="button"
+                aria-pressed={orientation === "horizontal"}
                 onClick={() => setOrientation("horizontal")}
                 className={`whitespace-nowrap rounded px-2.5 py-0.5 font-medium ${
                   orientation === "horizontal"
@@ -2040,7 +2127,7 @@ export function App() {
               >
                 Horizontal
               </button>
-            </div>
+            </fieldset>
           ) : (
             <>
               <div className="flex shrink-0 items-center rounded-md border border-[var(--gb-border)] bg-[var(--gb-elevated)] p-0.5">
@@ -2099,19 +2186,21 @@ export function App() {
           )}
         </div>
 
-        {/* Right: AI Subscription Selector, PR Completion & Brief Me */}
+        {/* Right: AI Subscription Selector, PR Completion, Brief Me & Window Controls */}
         <div className="flex min-w-0 flex-wrap items-center justify-end gap-1.5 xl:gap-2">
-          <AiProviderPill
-            provider={provider}
-            modelId={modelId}
-            effort={effort}
-            providers={providers}
-            loadingProviders={loadingProviders}
-            onRefreshProviders={refreshProviders}
-            onChangeProvider={handleChangeProvider}
-            onChangeModelId={setModelId}
-            onChangeEffort={setEffort}
-          />
+          <div data-tauri-drag-region="false" className="flex items-center">
+            <AiProviderPill
+              provider={provider}
+              modelId={modelId}
+              effort={effort}
+              providers={providers}
+              loadingProviders={loadingProviders}
+              onRefreshProviders={refreshProviders}
+              onChangeProvider={handleChangeProvider}
+              onChangeModelId={setModelId}
+              onChangeEffort={setEffort}
+            />
+          </div>
           <button
             type="button"
             onClick={() => setAgentBotModalOpen(true)}
@@ -2153,6 +2242,14 @@ export function App() {
               )}
             </span>
           </button>
+          {windowChrome.showCustomWindowControls && (
+            <WindowControlButtons
+              isMaximized={windowMaximized}
+              onMinimize={minimizeWindow}
+              onToggleMaximize={toggleMaximizeWindow}
+              onClose={closeWindow}
+            />
+          )}
         </div>
       </header>
 
@@ -2213,12 +2310,15 @@ export function App() {
             onRepoMutated={handleRepoMutated}
             workingTreeStatus={workingTreeStatus}
             prIssuesOverride={prIssueSidebarItems}
+            ghItemsOverride={ghItems}
             prIssuesLoading={prIssuesLoading}
             prIssuesError={prIssuesError}
             ghAvailable={hasGithubRemote(workingTreeStatus?.remote_url)}
             onRefreshPrIssues={() => {
               if (repo) refreshPrIssuesBackground(repo.path);
             }}
+            onSelectionContextChange={handleGraphSelectionContextChange}
+            onOpenLinkedPr={handleOpenPrCompletion}
             worktreesOverride={worktrees}
             worktreeCleanupRequest={worktreeCleanupRequest}
             onWorktreesMutated={() => {

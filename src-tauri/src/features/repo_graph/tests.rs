@@ -621,3 +621,145 @@ fn graph_snapshot_omits_message_body_while_commit_detail_preserves_it() {
         "Detailed body text kept only in commit detail."
     );
 }
+
+#[test]
+fn collect_refs_populates_metadata_and_sorts_by_priority_and_recency() {
+    let guard = TempRepoGuard::new("refs-metadata-sort");
+    let repo = init_test_repo(&guard);
+    let base_ts = 1_730_000_000_i64;
+
+    // 1. Create base commit on main (oldest)
+    write_and_stage_bytes(&repo, "README.md", b"# Base\n");
+    let main_oid = commit_index(&repo, "chore: base", &[], base_ts);
+    let main_commit = repo.find_commit(main_oid).unwrap();
+    repo.branch("main", &main_commit, true).unwrap();
+    repo.branch("develop", &main_commit, true).unwrap();
+    repo.branch("a-oldest-branch", &main_commit, true).unwrap();
+
+    // Configure origin remote & symbolic origin/HEAD -> origin/main
+    repo.remote("origin", "https://example.com/demo/repo.git")
+        .unwrap();
+    repo.reference("refs/remotes/origin/main", main_oid, true, "remote main")
+        .unwrap();
+    repo.reference_symbolic(
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/main",
+        true,
+        "origin head",
+    )
+    .unwrap();
+
+    // 2. Newer commit on m-newest-branch
+    repo.set_head("refs/heads/main").unwrap();
+    repo.branch("m-newest-branch", &main_commit, true).unwrap();
+    repo.set_head("refs/heads/m-newest-branch").unwrap();
+    write_and_stage_bytes(&repo, "newest.txt", b"newest\n");
+    let newest_oid = commit_index(&repo, "feat: newest", &[&main_commit], base_ts + 3_600);
+    let newest_commit = repo.find_commit(newest_oid).unwrap();
+    repo.reference(
+        "refs/remotes/origin/m-newest-branch",
+        newest_oid,
+        true,
+        "remote newest",
+    )
+    .unwrap();
+
+    // 3. Middle commit on z-head-branch (current HEAD!)
+    repo.branch("z-head-branch", &main_commit, true).unwrap();
+    repo.set_head("refs/heads/z-head-branch").unwrap();
+    write_and_stage_bytes(&repo, "head.txt", b"head\n");
+    let head_oid = commit_index(&repo, "feat: head", &[&main_commit], base_ts + 1_800);
+    let head_commit = repo.find_commit(head_oid).unwrap();
+
+    // 4. Upstream gone vs present branches
+    repo.branch("gone-branch", &main_commit, true).unwrap();
+    repo.branch("tracked-branch", &newest_commit, true).unwrap();
+    {
+        let mut config = repo.config().unwrap();
+        config
+            .set_str("branch.gone-branch.remote", "origin")
+            .unwrap();
+        config
+            .set_str("branch.gone-branch.merge", "refs/heads/gone-branch")
+            .unwrap();
+        config
+            .set_str("branch.tracked-branch.remote", "origin")
+            .unwrap();
+        config
+            .set_str("branch.tracked-branch.merge", "refs/heads/m-newest-branch")
+            .unwrap();
+    }
+
+    // 5. Tags at different timestamps
+    repo.tag_lightweight("v0.1.0", main_commit.as_object(), false)
+        .unwrap();
+    repo.tag_lightweight("v0.2.0", head_commit.as_object(), false)
+        .unwrap();
+
+    let snapshot = get_graph_snapshot_sync(guard.path_str(), 50).expect("snapshot");
+    let local_names: Vec<&str> = snapshot
+        .refs
+        .iter()
+        .filter(|r| r.kind == RefKind::LocalBranch)
+        .map(|r| r.short_name.as_str())
+        .collect();
+
+    // HEAD first -> default (main) -> primary (develop) -> recency desc (m-newest/tracked before a-oldest/gone)
+    assert_eq!(local_names[0], "z-head-branch");
+    assert_eq!(local_names[1], "main");
+    assert_eq!(local_names[2], "develop");
+    assert!(
+        local_names
+            .iter()
+            .position(|&n| n == "m-newest-branch")
+            .unwrap()
+            < local_names
+                .iter()
+                .position(|&n| n == "a-oldest-branch")
+                .unwrap(),
+        "newer branch should appear before older alphabetically-earlier branch: {local_names:?}"
+    );
+
+    let main_ref = snapshot
+        .refs
+        .iter()
+        .find(|r| r.kind == RefKind::LocalBranch && r.short_name == "main")
+        .unwrap();
+    assert!(main_ref.is_default_branch);
+    assert_eq!(
+        main_ref.committed_at.as_deref(),
+        Some(format_unix_utc(base_ts).as_str())
+    );
+
+    let gone_ref = snapshot
+        .refs
+        .iter()
+        .find(|r| r.kind == RefKind::LocalBranch && r.short_name == "gone-branch")
+        .unwrap();
+    assert!(gone_ref.upstream_gone);
+
+    let tracked_ref = snapshot
+        .refs
+        .iter()
+        .find(|r| r.kind == RefKind::LocalBranch && r.short_name == "tracked-branch")
+        .unwrap();
+    assert!(!tracked_ref.upstream_gone);
+
+    // Remote branches sorted newest first
+    let remote_names: Vec<&str> = snapshot
+        .refs
+        .iter()
+        .filter(|r| r.kind == RefKind::RemoteBranch)
+        .map(|r| r.short_name.as_str())
+        .collect();
+    assert_eq!(remote_names, vec!["origin/m-newest-branch", "origin/main"]);
+
+    // Tags sorted newest first
+    let tag_names: Vec<&str> = snapshot
+        .refs
+        .iter()
+        .filter(|r| r.kind == RefKind::Tag)
+        .map(|r| r.short_name.as_str())
+        .collect();
+    assert_eq!(tag_names, vec!["v0.2.0", "v0.1.0"]);
+}

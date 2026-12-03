@@ -24,6 +24,9 @@ const REF_FEAT_DIFF: RefItem_Serialize = {
   target_oid: "d4f8a12e8c1b9a34567890abcdef1234567890ab",
   is_head: true,
   lane_hint: 1,
+  committed_at: "2026-12-02T14:48:00Z",
+  is_default_branch: false,
+  upstream_gone: false,
 };
 
 const REF_MAIN: RefItem_Serialize = {
@@ -33,6 +36,9 @@ const REF_MAIN: RefItem_Serialize = {
   target_oid: "9ab56c7d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b",
   is_head: false,
   lane_hint: 0,
+  committed_at: "2026-12-01T12:15:00Z",
+  is_default_branch: true,
+  upstream_gone: false,
 };
 
 const REF_FEAT_HORIZ: RefItem_Serialize = {
@@ -42,6 +48,9 @@ const REF_FEAT_HORIZ: RefItem_Serialize = {
   target_oid: "89c34f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e",
   is_head: false,
   lane_hint: 2,
+  committed_at: "2026-11-30T11:30:00Z",
+  is_default_branch: false,
+  upstream_gone: false,
 };
 
 const REF_FIX_SCROLL: RefItem_Serialize = {
@@ -51,6 +60,9 @@ const REF_FIX_SCROLL: RefItem_Serialize = {
   target_oid: "a3d45f1234567890abcdef1234567890abcdef12",
   is_head: false,
   lane_hint: 3,
+  committed_at: "2026-11-27T17:40:00Z",
+  is_default_branch: false,
+  upstream_gone: false,
 };
 
 const REF_ORIGIN_MAIN: RefItem_Serialize = {
@@ -60,6 +72,9 @@ const REF_ORIGIN_MAIN: RefItem_Serialize = {
   target_oid: "9ab56c7d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b",
   is_head: false,
   lane_hint: 0,
+  committed_at: "2026-12-01T12:15:00Z",
+  is_default_branch: true,
+  upstream_gone: false,
 };
 
 const REF_ORIGIN_FEAT: RefItem_Serialize = {
@@ -69,6 +84,9 @@ const REF_ORIGIN_FEAT: RefItem_Serialize = {
   target_oid: "d4f8a12e8c1b9a34567890abcdef1234567890ab",
   is_head: false,
   lane_hint: 1,
+  committed_at: "2026-12-02T14:48:00Z",
+  is_default_branch: false,
+  upstream_gone: false,
 };
 
 const REF_TAG_020: RefItem_Serialize = {
@@ -78,6 +96,9 @@ const REF_TAG_020: RefItem_Serialize = {
   target_oid: "9ab56c7d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b",
   is_head: false,
   lane_hint: 0,
+  committed_at: "2026-12-01T12:15:00Z",
+  is_default_branch: false,
+  upstream_gone: false,
 };
 
 const REF_TAG_010: RefItem_Serialize = {
@@ -87,6 +108,9 @@ const REF_TAG_010: RefItem_Serialize = {
   target_oid: "f6b90d2345678901bcdef1234567890abcdef123",
   is_head: false,
   lane_hint: 0,
+  committed_at: "2026-11-28T16:00:00Z",
+  is_default_branch: false,
+  upstream_gone: false,
 };
 
 const REF_STASH_0: RefItem_Serialize = {
@@ -96,6 +120,9 @@ const REF_STASH_0: RefItem_Serialize = {
   target_oid: "e5c78a901234567890abcdef1234567890abcdef",
   is_head: false,
   lane_hint: 1,
+  committed_at: "2026-11-28T09:15:00Z",
+  is_default_branch: false,
+  upstream_gone: false,
 };
 
 const REF_WORKTREE_MAIN: RefItem_Serialize = {
@@ -105,6 +132,9 @@ const REF_WORKTREE_MAIN: RefItem_Serialize = {
   target_oid: "9ab56c7d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b",
   is_head: false,
   lane_hint: 0,
+  committed_at: "2026-12-01T12:15:00Z",
+  is_default_branch: false,
+  upstream_gone: false,
 };
 
 const REF_WORKTREE_DIFF: RefItem_Serialize = {
@@ -114,6 +144,9 @@ const REF_WORKTREE_DIFF: RefItem_Serialize = {
   target_oid: "78a12e34567890abcdef1234567890abcdef1234",
   is_head: false,
   lane_hint: 1,
+  committed_at: "2026-11-29T18:20:00Z",
+  is_default_branch: false,
+  upstream_gone: false,
 };
 
 const SAMPLE_COMMITS: CommitNode_Serialize[] = [

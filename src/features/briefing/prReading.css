@@ -57,9 +57,19 @@
 }
 .gb-review-pane select {
   max-width: 100%;
-  padding: 0.2rem;
-  background: var(--gb-elevated);
+  padding: 0.25rem 1.75rem 0.25rem 0.5rem;
+  border: 1px solid var(--gb-border);
+  border-radius: 0.375rem;
+  background: var(--gb-bg);
+  color: var(--gb-fg);
+  color-scheme: dark;
+  appearance: none;
+  -webkit-appearance: none;
   font-size: 0.8rem;
+}
+.gb-review-pane select option {
+  background: var(--gb-surface);
+  color: var(--gb-fg);
 }
 .gb-review-markdown {
   flex: 1;

@@ -1,7 +1,7 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { App, isTauriRuntime } from "./App";
+import { App, isTauriRuntime, resolveTopbarGhContext } from "./App";
 import {
   cancelPendingIdleMemoryRelease,
   scheduleIdleMemoryRelease,
@@ -16,6 +16,12 @@ import {
   toggleOrFocusInlineThread,
   updateInlineThreadDraft,
 } from "./app/inlineThreadPolicy";
+import {
+  detectDesktopPlatform,
+  resolveWindowChromeConfig,
+  WindowControlButtons,
+  WindowResizeHandles,
+} from "./app/WindowChrome";
 import {
   type AiProviderKind,
   type CodeAnchor,
@@ -139,11 +145,114 @@ describe("GitBrief v0.2.0 contracts, runtime & inline window policy", () => {
     expect(mapped.get(14)?.map((h) => h.index)).toEqual([1, 2]);
   });
 
-  it("renders root App shell with Agent Bot topbar trigger cleanly in SSR", () => {
+  it("renders root App shell with unified repo switcher, single orientation toggle, and Agent Bot topbar trigger cleanly in SSR", () => {
     const html = renderToStaticMarkup(createElement(App));
+    expect(html).toContain('data-testid="topbar-repo-switcher"');
+    expect(html).toContain('data-testid="topbar-orientation-toggle"');
     expect(html).toContain('data-testid="topbar-agent-bot-btn"');
     expect(html).toContain('aria-label="設定を開く"');
+    // No duplicate raw path input / separate "切替" / "…" buttons in topbar header
+    expect(html).not.toContain('placeholder="/path/to/git/repo"');
+    expect(html).not.toContain('aria-label="フォルダを選択"');
+    expect(html).not.toContain(">切替<");
+    // Only one Vertical / Horizontal toggle across the entire Graph screen shell
+    expect(html.match(/aria-label="グラフレイアウト切替"/g) ?? []).toHaveLength(1);
+    // Topbar carries integrated titlebar drag-region attribute; non-Tauri SSR omits custom window controls
+    expect(html).toContain('data-tauri-drag-region="deep"');
+    expect(html).not.toContain('data-testid="window-controls"');
+    expect(html).not.toContain('data-testid="window-resize-handles"');
     expect(html).not.toMatch(/whisper/i);
+  });
+
+  it("resolves Linux/macOS/non-Tauri custom titlebar chrome policies and renders controls + 8-way resize handles", () => {
+    expect(detectDesktopPlatform("Linux x86_64")).toBe("linux");
+    expect(detectDesktopPlatform("MacIntel Mozilla/5.0 (Macintosh; Intel Mac OS X)")).toBe("macos");
+    expect(detectDesktopPlatform("Win32")).toBe("other");
+
+    // Non-Tauri browser/test runtime disables all native window chrome controls
+    expect(
+      resolveWindowChromeConfig({ tauriRuntime: false, platform: "linux", isMaximized: false }),
+    ).toEqual({
+      platform: "linux",
+      showCustomWindowControls: false,
+      showCustomResizeHandles: false,
+      showOuterFrameBorder: false,
+      useMacOverlayPadding: false,
+    });
+
+    // Tauri Linux (restored): custom controls + 8-way resize handles + 1px outer frame border
+    expect(
+      resolveWindowChromeConfig({ tauriRuntime: true, platform: "linux", isMaximized: false }),
+    ).toEqual({
+      platform: "linux",
+      showCustomWindowControls: true,
+      showCustomResizeHandles: true,
+      showOuterFrameBorder: true,
+      useMacOverlayPadding: false,
+    });
+
+    // Tauri Linux (maximized): keep custom controls, hide resize handles & outer border
+    expect(
+      resolveWindowChromeConfig({ tauriRuntime: true, platform: "linux", isMaximized: true }),
+    ).toEqual({
+      platform: "linux",
+      showCustomWindowControls: true,
+      showCustomResizeHandles: false,
+      showOuterFrameBorder: false,
+      useMacOverlayPadding: false,
+    });
+
+    // Tauri macOS: overlay traffic light padding only, no custom controls/resize handles
+    expect(
+      resolveWindowChromeConfig({ tauriRuntime: true, platform: "macos", isMaximized: false }),
+    ).toEqual({
+      platform: "macos",
+      showCustomWindowControls: false,
+      showCustomResizeHandles: false,
+      showOuterFrameBorder: false,
+      useMacOverlayPadding: true,
+    });
+
+    const restoredControlsHtml = renderToStaticMarkup(
+      createElement(WindowControlButtons, {
+        isMaximized: false,
+        onMinimize: vi.fn(),
+        onToggleMaximize: vi.fn(),
+        onClose: vi.fn(),
+      }),
+    );
+    expect(restoredControlsHtml).toContain('data-testid="window-minimize-btn"');
+    expect(restoredControlsHtml).toContain('aria-label="ウィンドウを最大化"');
+    expect(restoredControlsHtml).toContain('data-testid="window-close-btn"');
+    expect(restoredControlsHtml).toContain('data-tauri-drag-region="false"');
+
+    const maximizedControlsHtml = renderToStaticMarkup(
+      createElement(WindowControlButtons, {
+        isMaximized: true,
+        onMinimize: vi.fn(),
+        onToggleMaximize: vi.fn(),
+        onClose: vi.fn(),
+      }),
+    );
+    expect(maximizedControlsHtml).toContain('aria-label="ウィンドウを元のサイズに戻す"');
+
+    const resizeHtml = renderToStaticMarkup(
+      createElement(WindowResizeHandles, { onStartResize: vi.fn() }),
+    );
+    for (const dir of [
+      "North",
+      "South",
+      "West",
+      "East",
+      "NorthWest",
+      "NorthEast",
+      "SouthWest",
+      "SouthEast",
+    ]) {
+      expect(resizeHtml).toContain(`data-testid="window-resize-${dir}"`);
+    }
+    // Right edge stays slim (3px) so DiffMinimap & scrollbars are never obstructed
+    expect(resizeHtml).toContain("w-[3px]");
   });
 
   it("debounces, coalesces, cancels, and swallows errors for idle memory release", async () => {
@@ -270,5 +379,65 @@ describe("GitBrief v0.2.0 contracts, runtime & inline window policy", () => {
         globalThis.cancelAnimationFrame = prevCaf;
       }
     }
+  });
+
+  it("derives topbar PR/Brief Me context strictly from selectedGhItem without sticking to unrelated PRs", () => {
+    const pr20 = {
+      number: 20,
+      kind: "pull_request" as const,
+      title: "Second PR",
+      head_ref: "feat/second",
+      base_ref: "main",
+      url: "https://github.com/example/repo/pull/20",
+      state: "OPEN",
+      author_login: "dev",
+      is_bot_author: false,
+    };
+    const issue30 = {
+      number: 30,
+      kind: "issue" as const,
+      title: "Track UX fix",
+      head_ref: null,
+      base_ref: null,
+      url: "https://github.com/example/repo/issues/30",
+      state: "OPEN",
+      author_login: "dev",
+      is_bot_author: false,
+    };
+
+    expect(
+      resolveTopbarGhContext({
+        selectedGhItem: pr20,
+        diffTarget: { kind: "commit", oid: "1111111abcdef" },
+      }),
+    ).toEqual({
+      primaryPrItem: pr20,
+      primaryGhNumber: 20,
+      activeSourceLabel: "PR #20",
+    });
+
+    // Issue selection hides unrelated PR completion button while keeping Issue #30 on Brief Me
+    expect(
+      resolveTopbarGhContext({
+        selectedGhItem: issue30,
+        diffTarget: { kind: "working_tree" },
+      }),
+    ).toEqual({
+      primaryPrItem: null,
+      primaryGhNumber: 30,
+      activeSourceLabel: "Issue #30",
+    });
+
+    // Non-PR commit selection clears both PR button and Brief Me PR number badge
+    expect(
+      resolveTopbarGhContext({
+        selectedGhItem: null,
+        diffTarget: { kind: "commit", oid: "abcdef1234567890" },
+      }),
+    ).toEqual({
+      primaryPrItem: null,
+      primaryGhNumber: undefined,
+      activeSourceLabel: "abcdef1",
+    });
   });
 });

@@ -28,9 +28,10 @@ use crate::features::{
     diff_engine::get_module_diff,
     repo_graph::{
         checkout_ref, cleanup_worktrees, clone_repository, create_branch, create_commit,
-        create_tag, delete_branch, discard_file_changes, get_commit_detail, get_graph_snapshot,
-        get_range_detail, get_working_tree_status, git_fetch, git_pull, git_push, list_worktrees,
-        open_repository, remove_worktree, stage_all, stage_file, stash_apply, stash_drop,
+        create_tag, delete_branch, delete_local_branches, discard_file_changes, drop_stashes,
+        get_commit_detail, get_graph_snapshot, get_range_detail, get_working_tree_status,
+        git_fetch, git_pull, git_push, list_worktrees, open_repository, prune_remote_refs,
+        remove_worktree, scan_repo_cleanup, stage_all, stage_file, stash_apply, stash_drop,
         stash_save, unstage_all, unstage_file,
     },
     voice::{
@@ -84,6 +85,10 @@ pub fn build_specta_builder() -> Builder<tauri::Wry> {
             list_worktrees,
             remove_worktree,
             cleanup_worktrees,
+            scan_repo_cleanup,
+            delete_local_branches,
+            prune_remote_refs,
+            drop_stashes,
             get_module_diff,
             list_ai_providers,
             list_pr_issues,
@@ -131,6 +136,26 @@ pub fn build_specta_builder() -> Builder<tauri::Wry> {
         ])
 }
 
+fn apply_platform_titlebar<'a, R: tauri::Runtime, M: Manager<R>>(
+    builder: WebviewWindowBuilder<'a, R, M>,
+) -> WebviewWindowBuilder<'a, R, M> {
+    let builder = builder.theme(Some(tauri::Theme::Dark));
+    #[cfg(target_os = "linux")]
+    {
+        builder.decorations(false)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        builder
+            .title_bar_style(tauri::TitleBarStyle::Overlay)
+            .hidden_title(true)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        builder
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     memory::configure_process_memory_before_gui();
@@ -147,8 +172,11 @@ pub fn run() {
             memory::configure_webkit_before_window_creation();
             let window_configs = app.config().app.windows.clone();
             for window_config in &window_configs {
-                let window =
-                    WebviewWindowBuilder::from_config(app.handle(), window_config)?.build()?;
+                let window_builder = apply_platform_titlebar(WebviewWindowBuilder::from_config(
+                    app.handle(),
+                    window_config,
+                )?);
+                let window = window_builder.build()?;
                 memory::configure_webview(&window);
             }
             if let Ok(app_data_dir) = app.path().app_data_dir() {

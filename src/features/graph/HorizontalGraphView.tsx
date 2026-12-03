@@ -1,9 +1,10 @@
-import { GitCompareArrows, Loader2, Sparkles, Tag, X } from "lucide-react";
+import { GitCompareArrows, GitPullRequest, Loader2, Sparkles, Tag, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   CommitDetail,
   CommitNode,
   DiffTarget,
+  GhContextItem,
   RangeDetail,
   RefItem,
 } from "../../generated/bindings";
@@ -14,7 +15,12 @@ import {
   selectVisibleHorizontalInlineBadgeOids,
   selectVisibleHorizontalTopRefBadgeOids,
 } from "./graphLayout";
-import type { CompareRangeTarget, GraphBriefingContext, GraphRangeSelection } from "./types";
+import type {
+  CompareRangeTarget,
+  GraphBriefingContext,
+  GraphRangeSelection,
+  LinkedCommitPr,
+} from "./types";
 
 interface HorizontalGraphViewProps {
   commits: CommitNode[];
@@ -30,6 +36,8 @@ interface HorizontalGraphViewProps {
   rangeAnchorOid?: string | null;
   rangeDetail: RangeDetail | null;
   rangeLoading: boolean;
+  linkedPr?: LinkedCommitPr | null;
+  onOpenLinkedPr?: (pr: GhContextItem) => void;
   onSelectCommit: (commit: CommitNode, options?: { shiftKey?: boolean }) => void;
   onClearSelection?: () => void;
   onSelectRangeToHead?: (commitOid: string) => void;
@@ -57,6 +65,8 @@ export function HorizontalGraphView({
   rangeAnchorOid = null,
   rangeDetail,
   rangeLoading,
+  linkedPr = null,
+  onOpenLinkedPr,
   onSelectCommit,
   onClearSelection,
   onSelectRangeToHead,
@@ -747,19 +757,37 @@ export function HorizontalGraphView({
                     >
                       Open Full Diff →
                     </button>
+                    {!compareMode && linkedPr && onOpenLinkedPr && (
+                      <button
+                        type="button"
+                        data-testid="horizontal-open-pr-btn"
+                        onClick={() => onOpenLinkedPr(linkedPr.ghItem)}
+                        className="flex items-center gap-1 rounded-md border border-[var(--gb-teal)]/55 bg-[var(--gb-teal)]/20 px-3 py-1.5 text-xs font-semibold text-teal-100 hover:bg-[var(--gb-teal)]/30"
+                      >
+                        <GitPullRequest className="h-3.5 w-3.5 text-[var(--gb-teal)]" />
+                        <span>PR #{linkedPr.number} を開く（原文・レビュー）</span>
+                      </button>
+                    )}
                     <button
                       type="button"
+                      data-testid="horizontal-brief-me-btn"
                       disabled={!onBriefMe}
                       onClick={() => {
                         if (!onBriefMe) return;
                         if (compareMode && compareTarget) {
-                          onBriefMe({
-                            kind: "range",
-                            base_oid: compareTarget.baseOid,
-                            head_oid: compareTarget.headOid,
-                          });
+                          onBriefMe(
+                            {
+                              kind: "range",
+                              base_oid: compareTarget.baseOid,
+                              head_oid: compareTarget.headOid,
+                            },
+                            { scenario: "pr_review", linkedPr: null },
+                          );
                         } else if (selectedNode) {
-                          onBriefMe({ kind: "commit", oid: selectedNode.commit.oid });
+                          onBriefMe(
+                            { kind: "commit", oid: selectedNode.commit.oid },
+                            { scenario: "pr_review", linkedPr: linkedPr?.ghItem ?? null },
+                          );
                         } else {
                           onBriefMe();
                         }
@@ -774,7 +802,9 @@ export function HorizontalGraphView({
                       }`}
                     >
                       <Sparkles className="h-3.5 w-3.5" />
-                      <span>Brief Me</span>
+                      <span>
+                        {!compareMode && linkedPr ? `Brief Me (#${linkedPr.number})` : "Brief Me"}
+                      </span>
                     </button>
                     {onSelectRangeToHead &&
                       resolvedHeadOid &&

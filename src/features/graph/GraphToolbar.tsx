@@ -17,15 +17,12 @@ import {
   X,
 } from "lucide-react";
 import { type FormEvent, useEffect, useState } from "react";
-import type { TreeOrientation } from "./types";
 
 export type InlineGraphFormKind = "branch" | "tag" | null;
 export type GraphSyncBusyAction = "fetch" | "pull" | "push" | "push_bot" | null;
 
 export interface GraphToolbarProps {
   headBranch: string | null;
-  orientation: TreeOrientation;
-  onChangeOrientation: (orientation: TreeOrientation) => void;
   searchQuery: string;
   onChangeSearchQuery: (query: string) => void;
   totalCommitCount: number;
@@ -154,8 +151,6 @@ export function GraphToolbarBotControls({
 
 export function GraphToolbar({
   headBranch,
-  orientation,
-  onChangeOrientation,
   searchQuery,
   onChangeSearchQuery,
   totalCommitCount,
@@ -246,7 +241,7 @@ export function GraphToolbar({
 
   return (
     <div className="shrink-0 border-b border-[var(--gb-border)] bg-[var(--gb-surface)]/95">
-      {/* Row 1: Search, HEAD Jump, Orientation Toggle, Working Tree Quick Status */}
+      {/* Row 1: Search, HEAD Jump, Range Select, Working Tree Quick Status */}
       <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5">
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
           <div className="relative flex min-w-[120px] max-w-sm flex-1 items-center">
@@ -307,8 +302,8 @@ export function GraphToolbar({
           )}
         </div>
 
-        <div className="flex shrink-0 flex-wrap items-center gap-2">
-          {isDirty && (
+        {isDirty && (
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={onOpenWorkingTreeDiff}
@@ -320,38 +315,8 @@ export function GraphToolbar({
                 {hasCounts ? `${stagedCount} staged / ${unstagedCount} unstaged` : "変更あり"})
               </span>
             </button>
-          )}
-
-          <fieldset
-            aria-label="グラフレイアウト切替"
-            className="m-0 flex shrink-0 items-center rounded-md border border-[var(--gb-border)] bg-[var(--gb-elevated)] p-0.5 text-xs"
-          >
-            <button
-              type="button"
-              aria-pressed={orientation === "vertical"}
-              onClick={() => onChangeOrientation("vertical")}
-              className={`shrink-0 whitespace-nowrap rounded px-2 py-0.5 font-medium transition-colors ${
-                orientation === "vertical"
-                  ? "bg-[var(--gb-primary)] text-white"
-                  : "text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
-              }`}
-            >
-              Vertical
-            </button>
-            <button
-              type="button"
-              aria-pressed={orientation === "horizontal"}
-              onClick={() => onChangeOrientation("horizontal")}
-              className={`shrink-0 whitespace-nowrap rounded px-2 py-0.5 font-medium transition-colors ${
-                orientation === "horizontal"
-                  ? "bg-[var(--gb-primary)] text-white"
-                  : "text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
-              }`}
-            >
-              Horizontal
-            </button>
-          </fieldset>
-        </div>
+          </div>
+        )}
       </div>
 
       {/* Row 2: Git Sync (Fetch/Pull/Push + Bot Push/PR + ahead/behind) & Branch/Tag Operations */}

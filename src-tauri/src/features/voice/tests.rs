@@ -22,7 +22,10 @@ use super::audio::{
 use super::model::{
     inspect_disk_status, make_downloading_status, part_file_path, DownloadCoordinator,
 };
-use super::whisper::sanitize_initial_prompt;
+use super::whisper::{
+    analyze_audio_energy, append_segment_text, choose_inference_threads, compute_inference_timeout,
+    filter_segment_text, is_effectively_silent_or_too_short, sanitize_initial_prompt,
+};
 use super::{
     transcribe_captured_with_adapter, transcribe_with_adapter, VoiceAdapter, WhisperVoiceAdapter,
 };
@@ -614,4 +617,150 @@ fn user_facing_voice_messages_never_mention_whisper() {
             );
         }
     }
+}
+
+#[test]
+fn silence_and_short_audio_short_circuit_safely_before_model_load() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    // Dummy non-empty file: if silence/short-circuit fails and tries to load ggml, it would error.
+    let dummy_model = dir.path().join("dummy-model.bin");
+    std::fs::write(&dummy_model, b"not-a-real-ggml-binary").expect("write dummy model");
+    let adapter = WhisperVoiceAdapter::new(dummy_model);
+
+    // 1. Complete 4.5s silence (72,353 samples @ 16kHz) returns empty transcript cleanly.
+    let silent_wav = encode_f32_mono_wav(16_000, &vec![0.0_f32; 72_353]);
+    let silent_res = adapter
+        .transcribe_wav_bytes(&silent_wav, Some("Code review context: example.rs"))
+        .expect("silence should short-circuit without loading model");
+    assert_eq!(silent_res.text, "");
+    assert_eq!(silent_res.language, None);
+    assert_eq!(silent_res.duration_ms, 4522);
+
+    // 2. Ultra-short 50ms burst (< 120ms threshold) also short-circuits cleanly.
+    let short_burst = vec![0.4_f32; 800];
+    let short_wav = encode_f32_mono_wav(16_000, &short_burst);
+    let short_res = adapter
+        .transcribe_wav_bytes(&short_wav, None)
+        .expect("ultra-short clip should short-circuit");
+    assert_eq!(short_res.text, "");
+    assert_eq!(short_res.duration_ms, 50);
+
+    // 3. Audible speech-level signal is NOT classified as silent.
+    let audible = vec![0.15_f32; 8_000]; // 500ms
+    let energy = analyze_audio_energy(&audible);
+    assert!(energy.rms > 0.1);
+    assert!(energy.peak > 0.1);
+    assert!(!is_effectively_silent_or_too_short(&audible, 500));
+}
+
+#[test]
+fn inference_safeguards_tune_threads_timeout_and_filter_non_speech_segments() {
+    assert_eq!(choose_inference_threads(1), 1);
+    assert_eq!(choose_inference_threads(2), 1);
+    assert_eq!(choose_inference_threads(4), 2);
+    assert_eq!(choose_inference_threads(8), 4);
+    assert_eq!(choose_inference_threads(16), 6);
+
+    assert_eq!(compute_inference_timeout(1_000), Duration::from_secs(45));
+    assert_eq!(compute_inference_timeout(20_000), Duration::from_secs(60));
+    assert_eq!(compute_inference_timeout(40_000), Duration::from_secs(90));
+
+    // High no_speech_probability segments are dropped.
+    assert_eq!(
+        filter_segment_text("ご視聴ありがとうございました", 0.92),
+        None
+    );
+    assert_eq!(
+        filter_segment_text("普通の日本語テキスト", 0.2),
+        Some("普通の日本語テキスト")
+    );
+
+    // Non-speech annotations (coughs, blank audio, music, punctuation-only) are dropped.
+    for non_speech in [
+        "",
+        "   ",
+        "...",
+        "♪",
+        "[BLANK_AUDIO]",
+        "[咳]",
+        "(咳払い)",
+        "（咳払い）",
+        "[cough]",
+        "(coughing)",
+        "[音楽]",
+        "*sigh*",
+    ] {
+        assert_eq!(
+            filter_segment_text(non_speech, 0.1),
+            None,
+            "expected non-speech marker to be filtered: {non_speech}"
+        );
+    }
+
+    // Technical code review utterances containing brackets/parentheses are preserved.
+    assert_eq!(
+        filter_segment_text("配列 [0] と関数 (foo) の境界を確認して", 0.15),
+        Some("配列 [0] と関数 (foo) の境界を確認して")
+    );
+
+    let mut ja = String::new();
+    append_segment_text(&mut ja, "この差分を確認");
+    append_segment_text(&mut ja, "してください");
+    assert_eq!(ja, "この差分を確認してください");
+
+    let mut en = String::new();
+    append_segment_text(&mut en, "check");
+    append_segment_text(&mut en, "bounds");
+    assert_eq!(en, "check bounds");
+}
+
+#[test]
+#[ignore = "requires locally downloaded speech recognition model in user app data directory"]
+fn real_model_handles_cough_like_burst_without_crashing() {
+    let Some(data_dir) = dirs::data_local_dir() else {
+        return;
+    };
+    let model_path = data_dir
+        .join("dev.gitbrief.app")
+        .join("models")
+        .join("whisper")
+        .join(super::model::VOICE_MODEL_FILENAME);
+    if !model_path.is_file() {
+        return;
+    }
+
+    // Synthesize a 4.5s clip with a short broadband cough-like transient burst in the middle.
+    let mut samples = vec![0.0_f32; 72_353];
+    let mut state: u32 = 0x1234_5678;
+    for (idx, slot) in samples.iter_mut().enumerate().take(28_000).skip(24_000) {
+        // Simple deterministic xorshift noise shaped with a fast attack / exponential decay envelope.
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        let white = ((state as f32) / (u32::MAX as f32)) * 2.0 - 1.0;
+        let t = (idx - 24_000) as f32 / 4_000.0;
+        let env = (t * 8.0).min(1.0) * (-t * 4.5).exp();
+        *slot = (white * env * 0.65).clamp(-1.0, 1.0);
+    }
+
+    let wav = encode_f32_mono_wav(16_000, &samples);
+    let adapter = WhisperVoiceAdapter::new(model_path);
+    match adapter.transcribe_wav_bytes(
+        &wav,
+        Some("Code review context: src/features/voice/whisper.rs, whisper.rs"),
+    ) {
+        Ok(result) => {
+            assert_eq!(result.duration_ms, 4522);
+        }
+        Err(AppError::IoError(msg)) => {
+            assert!(
+                msg.contains("タイムアウト"),
+                "unexpected inference error on cough-like audio: {msg}"
+            );
+            assert!(!msg.to_lowercase().contains("whisper"));
+        }
+        Err(other) => panic!("unexpected non-timeout error on cough-like audio: {other}"),
+    }
+    // Clean up cached context so test process exits cleanly.
+    let _ = WhisperVoiceAdapter::release_cached_context();
 }
