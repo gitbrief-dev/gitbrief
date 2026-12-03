@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { CommitNode, RefItem } from "../../generated/bindings";
+import type { CommitNode, GhContextItem, RefItem } from "../../generated/bindings";
 import {
   buildGraphRangeBriefingContext,
   buildHorizontalBezierPath,
@@ -9,6 +9,7 @@ import {
   computeHorizontalVisibleRange,
   countPrHintsInRange,
   extractIssueNumbersFromText,
+  extractPrNumberFromCommitText,
   filterCommits,
   formatRelativeTime,
   getCommitDisplayRefs,
@@ -26,6 +27,7 @@ import {
   orderCommitsChronologically,
   parseStashIndex,
   resolveCompareBaseTarget,
+  resolveLinkedPrForCommit,
   resolvePreviousTagRange,
   selectVisibleHorizontalInlineBadgeOids,
   selectVisibleHorizontalTopRefBadgeOids,
@@ -1173,5 +1175,116 @@ describe("sidebar smart sorting & quick filtering", () => {
     expect(matchesPrIssueFilter(prs[2], "#12")).toBe(true);
     expect(matchesPrIssueFilter(prs[2], "issue-31")).toBe(true);
     expect(matchesPrIssueFilter(prs[2], "unrelated")).toBe(false);
+  });
+
+  it("resolves linked PR for a commit by branch ref, merge/squash subject, and returns null for non-PR commits", () => {
+    expect(extractPrNumberFromCommitText("Merge pull request #123 from team/feat-a")).toBe(123);
+    expect(extractPrNumberFromCommitText("feat(graph): polish sidebar (#456)")).toBe(456);
+    expect(extractPrNumberFromCommitText("chore: wip local cleanup")).toBeNull();
+
+    const ghItems: GhContextItem[] = [
+      {
+        number: 101,
+        kind: "pull_request",
+        title: "Open PR A",
+        head_ref: "feat/branch-a",
+        base_ref: "main",
+        url: "https://github.com/example/repo/pull/101",
+        state: "OPEN",
+        author_login: "dev-a",
+        is_bot_author: false,
+      },
+      {
+        number: 202,
+        kind: "pull_request",
+        title: "Open PR B",
+        head_ref: "feat/branch-b",
+        base_ref: "main",
+        url: "https://github.com/example/repo/pull/202",
+        state: "OPEN",
+        author_login: "dev-b",
+        is_bot_author: false,
+      },
+    ];
+
+    // 1. Local HEAD branch ref matches PR #202 (never sticks to ghItems[0])
+    const commitOnBranchB = makeCommit({
+      oid: "bbb2222",
+      message_subject: "wip commit on branch b",
+      refs: [
+        {
+          name: "refs/heads/feat/branch-b",
+          short_name: "feat/branch-b",
+          kind: "local_branch",
+          target_oid: "bbb2222",
+          is_head: true,
+          lane_hint: 1,
+          committed_at: "2026-12-03T00:00:00Z",
+          is_default_branch: false,
+          upstream_gone: false,
+        },
+      ],
+    });
+    const resolvedB = resolveLinkedPrForCommit({
+      commit: commitOnBranchB,
+      refs: commitOnBranchB.refs,
+      ghItems,
+    });
+    expect(resolvedB?.number).toBe(202);
+    expect(resolvedB?.isOpenPr).toBe(true);
+    expect(resolvedB?.matchSource).toBe("branch_ref");
+
+    // 2. Remote branch ref strips `origin/` prefix to match PR #101
+    const commitOnRemoteA = makeCommit({
+      oid: "aaa1111",
+      message_subject: "commit on remote branch a",
+    });
+    const remoteRefA: RefItem = {
+      name: "refs/remotes/origin/feat/branch-a",
+      short_name: "origin/feat/branch-a",
+      kind: "remote_branch",
+      target_oid: "aaa1111",
+      is_head: false,
+      lane_hint: 2,
+      committed_at: "2026-12-02T00:00:00Z",
+      is_default_branch: false,
+      upstream_gone: false,
+    };
+    const resolvedRemoteA = resolveLinkedPrForCommit({
+      commit: commitOnRemoteA,
+      refs: [remoteRefA],
+      ghItems,
+    });
+    expect(resolvedRemoteA?.number).toBe(101);
+    expect(resolvedRemoteA?.isOpenPr).toBe(true);
+
+    // 3. Merged squash commit synthesizes a MERGED GhContextItem for PR #889
+    const mergedSquashCommit = makeCommit({
+      oid: "ccc3333",
+      message_subject: "feat(diff): streamline renderer (#889)",
+    });
+    const resolvedMerged = resolveLinkedPrForCommit({
+      commit: mergedSquashCommit,
+      refs: [],
+      ghItems,
+    });
+    expect(resolvedMerged?.number).toBe(889);
+    expect(resolvedMerged?.isOpenPr).toBe(false);
+    expect(resolvedMerged?.state).toBe("MERGED");
+    expect(resolvedMerged?.title).toBe("feat(diff): streamline renderer");
+    expect(resolvedMerged?.matchSource).toBe("commit_message");
+
+    // 4. Plain commit without PR branch or PR number returns null (never sticks to PR #101)
+    const plainCommit = makeCommit({
+      oid: "ddd4444",
+      message_subject: "docs: update readme wording",
+    });
+    expect(
+      resolveLinkedPrForCommit({
+        commit: plainCommit,
+        refs: [],
+        ghItems,
+      }),
+    ).toBeNull();
   });
 });

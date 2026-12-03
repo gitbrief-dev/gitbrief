@@ -7,6 +7,7 @@ import {
   Folder,
   GitBranchPlus,
   GitCompareArrows,
+  GitPullRequest,
   Loader2,
   Sparkles,
   Tag,
@@ -18,10 +19,16 @@ import type {
   CommitNode,
   DiffTarget,
   FileChangeStatus,
+  GhContextItem,
   RangeDetail,
 } from "../../generated/bindings";
 import { formatRelativeTime, isCommitHead } from "./graphLayout";
-import type { CompareRangeTarget, GraphBriefingContext, GraphRangeSelection } from "./types";
+import type {
+  CompareRangeTarget,
+  GraphBriefingContext,
+  GraphRangeSelection,
+  LinkedCommitPr,
+} from "./types";
 
 export interface CommitInspectorProps {
   open: boolean;
@@ -38,6 +45,8 @@ export interface CommitInspectorProps {
   rangeDetail: RangeDetail | null;
   rangeLoading: boolean;
   rangeError: string | null;
+  linkedPr?: LinkedCommitPr | null;
+  onOpenLinkedPr?: (pr: GhContextItem) => void;
   onToggleCompare: () => void;
   onSelectRangeToHead?: (commitOid: string) => void;
   onClearRange?: () => void;
@@ -155,6 +164,8 @@ export function CommitInspector({
   rangeDetail,
   rangeLoading,
   rangeError,
+  linkedPr = null,
+  onOpenLinkedPr,
   onToggleCompare,
   onSelectRangeToHead,
   onClearRange,
@@ -264,7 +275,10 @@ export function CommitInspector({
       onBriefMe?.(target, rangeBriefingContext);
       return;
     }
-    onBriefMe?.(target);
+    onBriefMe?.(target, {
+      scenario: "pr_review",
+      linkedPr: linkedPr?.ghItem ?? null,
+    });
   };
 
   const handleCopySha = async () => {
@@ -377,6 +391,43 @@ export function CommitInspector({
                     className="shrink-0 rounded border border-[var(--gb-border)] px-1.5 py-0.5 text-[10px] text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
                   >
                     解除
+                  </button>
+                )}
+              </div>
+            )}
+
+            {!rangeSelection && linkedPr && (
+              <div
+                data-testid="commit-inspector-linked-pr"
+                className="space-y-2 rounded-md border border-[var(--gb-teal)]/45 bg-[var(--gb-teal)]/10 p-2.5 text-xs"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-1.5 font-mono text-[11px] font-semibold text-teal-200">
+                    <GitPullRequest className="h-3.5 w-3.5 shrink-0 text-[var(--gb-teal)]" />
+                    <span>PR #{linkedPr.number}</span>
+                  </div>
+                  <span
+                    className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[9.5px] font-semibold uppercase ${
+                      linkedPr.isOpenPr
+                        ? "border border-[var(--gb-teal)]/45 bg-[var(--gb-teal)]/20 text-teal-200"
+                        : "border border-[var(--gb-purple)]/45 bg-[var(--gb-purple)]/20 text-purple-200"
+                    }`}
+                  >
+                    {linkedPr.state}
+                  </span>
+                </div>
+                <div className="line-clamp-2 text-[11px] leading-snug text-[var(--gb-fg)]/90">
+                  {linkedPr.title}
+                </div>
+                {onOpenLinkedPr && (
+                  <button
+                    type="button"
+                    data-testid="commit-inspector-open-pr-btn"
+                    onClick={() => onOpenLinkedPr(linkedPr.ghItem)}
+                    className="flex w-full items-center justify-center gap-1.5 rounded-md border border-[var(--gb-teal)]/55 bg-[var(--gb-teal)]/20 px-2.5 py-1.5 text-[11.5px] font-semibold text-teal-100 transition-colors hover:bg-[var(--gb-teal)]/30"
+                  >
+                    <GitPullRequest className="h-3.5 w-3.5 shrink-0 text-[var(--gb-teal)]" />
+                    <span>PR #{linkedPr.number} を開く（原文・レビュー）</span>
                   </button>
                 )}
               </div>
@@ -616,6 +667,7 @@ export function CommitInspector({
             </button>
             <button
               type="button"
+              data-testid="commit-inspector-brief-me-btn"
               disabled={!onBriefMe}
               onClick={handleBriefMeClick}
               title={
@@ -630,7 +682,9 @@ export function CommitInspector({
               }`}
             >
               <Sparkles className="h-3.5 w-3.5 text-[var(--gb-teal)]" />
-              <span>Brief Me</span>
+              <span>
+                {!rangeSelection && linkedPr ? `Brief Me (#${linkedPr.number})` : "Brief Me"}
+              </span>
             </button>
           </div>
         </>

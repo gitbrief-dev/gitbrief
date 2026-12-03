@@ -1,6 +1,8 @@
 import type {
   BriefingGranularity,
+  CommitDetail,
   CommitNode,
+  GhContextItem,
   RefItem,
   WorktreeStatusEntry,
 } from "../../generated/bindings";
@@ -14,13 +16,14 @@ import type {
   HorizontalLaneHeader,
   HorizontalLayout,
   HorizontalNode,
+  LinkedCommitPr,
   PrIssueItem,
   VerticalEdge,
   VerticalLayout,
   VerticalNodePosition,
 } from "./types";
 
-export type { GraphBriefingContext, GraphRangeSelection } from "./types";
+export type { GraphBriefingContext, GraphRangeSelection, LinkedCommitPr } from "./types";
 
 export const LANE_COLORS = [
   "#3b82f6", // lane 0: primary blue
@@ -1504,4 +1507,173 @@ export function matchesPrIssueFilter(item: PrIssueItem, normalizedQuery: string)
     (item.branch?.toLowerCase().includes(normalizedQuery) ?? false) ||
     (item.baseRef?.toLowerCase().includes(normalizedQuery) ?? false)
   );
+}
+
+const MERGE_PR_SUBJECT_RE = /merge pull request #(\d+)\b/i;
+const SQUASH_PR_SUFFIX_RE = /\(#(\d+)\)\s*$/;
+const INLINE_PR_PAREN_RE = /\(#(\d+)\)/;
+
+/**
+ * Extracts a GitHub pull request number from a commit subject/body
+ * (`Merge pull request #1234` or squash-merge `... (#1234)`).
+ */
+export function extractPrNumberFromCommitText(
+  subject: string,
+  body?: string | null,
+): number | null {
+  const candidates = [subject, body ?? ""];
+  for (const text of candidates) {
+    const mergeMatch = MERGE_PR_SUBJECT_RE.exec(text);
+    if (mergeMatch) {
+      const parsed = Number.parseInt(mergeMatch[1], 10);
+      if (!Number.isNaN(parsed) && parsed > 0) return parsed;
+    }
+  }
+  const suffixMatch = SQUASH_PR_SUFFIX_RE.exec(subject.trim());
+  if (suffixMatch) {
+    const parsed = Number.parseInt(suffixMatch[1], 10);
+    if (!Number.isNaN(parsed) && parsed > 0) return parsed;
+  }
+  const inlineMatch = INLINE_PR_PAREN_RE.exec(subject);
+  if (inlineMatch) {
+    const parsed = Number.parseInt(inlineMatch[1], 10);
+    if (!Number.isNaN(parsed) && parsed > 0) return parsed;
+  }
+  return null;
+}
+
+function cleanPrTitleFromCommitSubject(subject: string, prNumber: number): string {
+  const trimmed = subject.trim();
+  if (!trimmed) return `PR #${prNumber}`;
+  if (MERGE_PR_SUBJECT_RE.test(trimmed)) {
+    return trimmed;
+  }
+  const withoutSuffix = trimmed.replace(/\s*\(#\d+\)\s*$/, "").trim();
+  return withoutSuffix || trimmed;
+}
+
+function stripRemotePrefix(remoteShortName: string): string {
+  const slashIdx = remoteShortName.indexOf("/");
+  if (slashIdx <= 0 || slashIdx >= remoteShortName.length - 1) {
+    return remoteShortName;
+  }
+  return remoteShortName.slice(slashIdx + 1);
+}
+
+/**
+ * Resolves the pull request linked to a selected commit in Graph:
+ * 1. Open PR whose `head_ref` matches a local/remote branch ref on the commit
+ *    (preferring HEAD local branch -> local branch -> remote branch).
+ * 2. PR number found in the commit subject/body (`Merge pull request #N` / `(#N)`),
+ *    preferring an open PR entry in `ghItems` and otherwise synthesizing a merged PR item
+ *    so users can inspect its original PR text & review view in one click.
+ */
+export function resolveLinkedPrForCommit(params: {
+  commit: CommitNode | null;
+  refs: readonly RefItem[];
+  ghItems: readonly GhContextItem[];
+  commitDetail?: CommitDetail | null;
+}): LinkedCommitPr | null {
+  const { commit, refs, ghItems, commitDetail } = params;
+  if (!commit) return null;
+
+  const prItems = ghItems.filter((item) => item.kind === "pull_request");
+
+  // Collect all refs attached to this commit (both inline commit.refs and snapshot.refs).
+  const attachedRefs: RefItem[] = [];
+  const seenRefNames = new Set<string>();
+  for (const r of commit.refs) {
+    if (!seenRefNames.has(r.name)) {
+      seenRefNames.add(r.name);
+      attachedRefs.push(r);
+    }
+  }
+  for (const r of refs) {
+    if (r.target_oid === commit.oid && !seenRefNames.has(r.name)) {
+      seenRefNames.add(r.name);
+      attachedRefs.push(r);
+    }
+  }
+
+  // Priority 1: Match branch refs to PR head_ref.
+  const orderedCandidateBranches: string[] = [];
+  const pushUnique = (name: string) => {
+    const trimmed = name.trim();
+    if (trimmed && !orderedCandidateBranches.includes(trimmed)) {
+      orderedCandidateBranches.push(trimmed);
+    }
+  };
+
+  for (const r of attachedRefs) {
+    if (r.kind === "local_branch" && r.is_head) {
+      pushUnique(r.short_name);
+    }
+  }
+  for (const r of attachedRefs) {
+    if (r.kind === "local_branch" && !r.is_head) {
+      pushUnique(r.short_name);
+    }
+  }
+  for (const r of attachedRefs) {
+    if (r.kind === "remote_branch") {
+      pushUnique(stripRemotePrefix(r.short_name));
+      pushUnique(r.short_name);
+    }
+  }
+
+  for (const branchName of orderedCandidateBranches) {
+    const matched = prItems.find((pr) => pr.head_ref?.trim() === branchName);
+    if (matched) {
+      return {
+        number: matched.number,
+        title: matched.title,
+        state: matched.state,
+        isOpenPr: matched.state.toUpperCase() === "OPEN",
+        ghItem: matched,
+        matchSource: "branch_ref",
+      };
+    }
+  }
+
+  // Priority 2: Match PR number in commit subject or body.
+  const prNumber = extractPrNumberFromCommitText(
+    commit.message_subject,
+    commitDetail?.commit.message_body ?? commit.message_body,
+  );
+  if (prNumber !== null) {
+    const matched = prItems.find((pr) => pr.number === prNumber);
+    if (matched) {
+      return {
+        number: matched.number,
+        title: matched.title,
+        state: matched.state,
+        isOpenPr: matched.state.toUpperCase() === "OPEN",
+        ghItem: matched,
+        matchSource: "commit_message",
+      };
+    }
+
+    const title = cleanPrTitleFromCommitSubject(commit.message_subject, prNumber);
+    const mergedItem: GhContextItem = {
+      number: prNumber,
+      kind: "pull_request",
+      title,
+      head_ref: null,
+      base_ref: null,
+      url: null,
+      state: "MERGED",
+      author_login: null,
+      is_bot_author: false,
+    };
+    return {
+      number: prNumber,
+      title,
+      state: "MERGED",
+      isOpenPr: false,
+      ghItem: mergedItem,
+      matchSource: "commit_message",
+    };
+  }
+
+  return null;
 }

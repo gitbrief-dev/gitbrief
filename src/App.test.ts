@@ -1,7 +1,7 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { App, isTauriRuntime } from "./App";
+import { App, isTauriRuntime, resolveTopbarGhContext } from "./App";
 import {
   cancelPendingIdleMemoryRelease,
   scheduleIdleMemoryRelease,
@@ -379,5 +379,65 @@ describe("GitBrief v0.2.0 contracts, runtime & inline window policy", () => {
         globalThis.cancelAnimationFrame = prevCaf;
       }
     }
+  });
+
+  it("derives topbar PR/Brief Me context strictly from selectedGhItem without sticking to unrelated PRs", () => {
+    const pr20 = {
+      number: 20,
+      kind: "pull_request" as const,
+      title: "Second PR",
+      head_ref: "feat/second",
+      base_ref: "main",
+      url: "https://github.com/example/repo/pull/20",
+      state: "OPEN",
+      author_login: "dev",
+      is_bot_author: false,
+    };
+    const issue30 = {
+      number: 30,
+      kind: "issue" as const,
+      title: "Track UX fix",
+      head_ref: null,
+      base_ref: null,
+      url: "https://github.com/example/repo/issues/30",
+      state: "OPEN",
+      author_login: "dev",
+      is_bot_author: false,
+    };
+
+    expect(
+      resolveTopbarGhContext({
+        selectedGhItem: pr20,
+        diffTarget: { kind: "commit", oid: "1111111abcdef" },
+      }),
+    ).toEqual({
+      primaryPrItem: pr20,
+      primaryGhNumber: 20,
+      activeSourceLabel: "PR #20",
+    });
+
+    // Issue selection hides unrelated PR completion button while keeping Issue #30 on Brief Me
+    expect(
+      resolveTopbarGhContext({
+        selectedGhItem: issue30,
+        diffTarget: { kind: "working_tree" },
+      }),
+    ).toEqual({
+      primaryPrItem: null,
+      primaryGhNumber: 30,
+      activeSourceLabel: "Issue #30",
+    });
+
+    // Non-PR commit selection clears both PR button and Brief Me PR number badge
+    expect(
+      resolveTopbarGhContext({
+        selectedGhItem: null,
+        diffTarget: { kind: "commit", oid: "abcdef1234567890" },
+      }),
+    ).toEqual({
+      primaryPrItem: null,
+      primaryGhNumber: undefined,
+      activeSourceLabel: "abcdef1",
+    });
   });
 });

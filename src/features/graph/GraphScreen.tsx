@@ -6,6 +6,7 @@ import {
   type CommitNode,
   commands,
   type DiffTarget,
+  type GhContextItem,
   type GitSyncResult,
   type GraphSnapshot,
   type RangeDetail,
@@ -46,6 +47,7 @@ import {
   isCommitHead,
   normalizeCommitRange,
   resolveCompareBaseTarget,
+  resolveLinkedPrForCommit,
   resolvePreviousTagRange,
 } from "./graphLayout";
 import { HorizontalGraphView } from "./HorizontalGraphView";
@@ -383,10 +385,13 @@ export function GraphScreen({
   onRepoMutated,
   workingTreeStatus: workingTreeStatusProp,
   prIssuesOverride,
+  ghItemsOverride,
   prIssuesLoading: prIssuesLoadingProp,
   prIssuesError: prIssuesErrorProp,
   ghAvailable: ghAvailableProp,
   onRefreshPrIssues,
+  onSelectionContextChange,
+  onOpenLinkedPr,
   worktreesOverride,
   worktreeCleanupRequest,
   onOpenWorktreeCleanup,
@@ -497,6 +502,7 @@ export function GraphScreen({
   const [cleanupBranchFilter, setCleanupBranchFilter] = useState<string | null>(null);
   const [cleanupInitialTab, setCleanupInitialTab] = useState<RepoCleanupTab>("branches");
   const lastCleanupNonceRef = useRef<number | null>(null);
+  const lastSelectionNotifyKeyRef = useRef<string | null>(null);
 
   const [syncBusyAction, setSyncBusyAction] = useState<GraphSyncBusyAction>(null);
   const [mutationBusy, setMutationBusy] = useState<boolean>(false);
@@ -535,6 +541,7 @@ export function GraphScreen({
     setCleanupModalOpen(false);
     setCleanupBranchFilter(null);
     setCleanupInitialTab("branches");
+    lastSelectionNotifyKeyRef.current = null;
   }, [activeRepoPath, initialSelectedCommitOid, initialRangeSelection]);
 
   // Clear horizontal single-commit selection when switching vertical -> horizontal (unless range is active)
@@ -1458,6 +1465,79 @@ export function GraphScreen({
   const activeRangeDetail =
     rangeDetailOverride ?? (rangeKey ? (rangeCache[rangeKey] ?? null) : null);
 
+  const prIssues = prIssuesOverride ?? internalPrIssues;
+
+  const effectiveGhItemsForPrLink = useMemo<GhContextItem[]>(() => {
+    if (ghItemsOverride !== undefined) {
+      return ghItemsOverride;
+    }
+    return prIssues.map((item) => ({
+      number: item.number,
+      kind: item.kind ?? "pull_request",
+      title: item.title,
+      head_ref: item.branch ?? null,
+      base_ref: item.baseRef ?? null,
+      url: item.url ?? null,
+      state: item.state ?? "OPEN",
+      author_login: null,
+      is_bot_author: false,
+    }));
+  }, [ghItemsOverride, prIssues]);
+
+  const linkedPrForSelectedCommit = useMemo(() => {
+    if (!snapshot || rangeSelection) return null;
+    return resolveLinkedPrForCommit({
+      commit: selectedCommit,
+      refs: snapshot.refs,
+      ghItems: effectiveGhItemsForPrLink,
+      commitDetail: activeCommitDetail,
+    });
+  }, [snapshot, rangeSelection, selectedCommit, effectiveGhItemsForPrLink, activeCommitDetail]);
+
+  const activeSelectionTarget = useMemo<DiffTarget | null>(() => {
+    if (rangeSelection) {
+      return {
+        kind: "range",
+        base_oid: rangeSelection.baseOid,
+        head_oid: rangeSelection.headOid,
+      };
+    }
+    if (selectedCommit) {
+      return { kind: "commit", oid: selectedCommit.oid };
+    }
+    return null;
+  }, [rangeSelection, selectedCommit]);
+
+  useEffect(() => {
+    if (!snapshot || !onSelectionContextChange) return;
+    const notifyKey = [
+      activeRepoPath ?? "",
+      selectedCommit?.oid ?? "",
+      rangeSelection ? `${rangeSelection.baseOid}..${rangeSelection.headOid}` : "",
+      linkedPrForSelectedCommit
+        ? `${linkedPrForSelectedCommit.number}:${linkedPrForSelectedCommit.state}:${linkedPrForSelectedCommit.isOpenPr ? "open" : "closed"}`
+        : "none",
+    ].join("|");
+    if (lastSelectionNotifyKeyRef.current === notifyKey) {
+      return;
+    }
+    lastSelectionNotifyKeyRef.current = notifyKey;
+    onSelectionContextChange({
+      selectedCommit,
+      rangeSelection,
+      activeTarget: activeSelectionTarget,
+      linkedPr: linkedPrForSelectedCommit,
+    });
+  }, [
+    snapshot,
+    activeRepoPath,
+    onSelectionContextChange,
+    selectedCommit,
+    rangeSelection,
+    activeSelectionTarget,
+    linkedPrForSelectedCommit,
+  ]);
+
   const rangeBriefingContext = useMemo(
     () =>
       snapshot && rangeSelection
@@ -1529,7 +1609,6 @@ export function GraphScreen({
   const behind = effectiveWtStatus?.behind ?? 0;
   const remoteName = effectiveWtStatus?.remote_name ?? null;
 
-  const prIssues = prIssuesOverride ?? internalPrIssues;
   const prIssuesLoading = prIssuesLoadingProp ?? internalPrIssuesLoading;
   const prIssuesError = prIssuesErrorProp ?? internalPrIssuesError;
   const resolvedGhAvailable =
@@ -1807,6 +1886,8 @@ export function GraphScreen({
               rangeDetail={activeRangeDetail}
               rangeLoading={rangeLoading}
               rangeError={rangeError}
+              linkedPr={linkedPrForSelectedCommit}
+              onOpenLinkedPr={onOpenLinkedPr}
               onToggleCompare={() => {
                 setRangeSelection(null);
                 setCompareMode((prev) => !prev);
@@ -1837,6 +1918,8 @@ export function GraphScreen({
             rangeAnchorOid={rangeAnchorOid}
             rangeDetail={activeRangeDetail}
             rangeLoading={rangeLoading}
+            linkedPr={linkedPrForSelectedCommit}
+            onOpenLinkedPr={onOpenLinkedPr}
             onSelectCommit={handleSelectCommit}
             onClearSelection={clearSelectionAndRange}
             onSelectRangeToHead={handleSelectRangeToHead}

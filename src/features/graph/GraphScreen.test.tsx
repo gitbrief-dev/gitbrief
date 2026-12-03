@@ -1943,4 +1943,98 @@ describe("GraphScreen & subcomponents", () => {
     );
     expect(inspectorWithDetailBody).toContain(fullDetail.commit.message_body);
   });
+
+  it("shows direct PR open and Brief Me (#N) actions in both vertical and horizontal Graph views only when the selected commit has a linked PR", () => {
+    const headCommit = PREVIEW_GRAPH_SNAPSHOT.commits[0];
+    const nonPrCommit = PREVIEW_GRAPH_SNAPSHOT.commits[PREVIEW_GRAPH_SNAPSHOT.commits.length - 1];
+    const openPrs = [
+      {
+        number: 42,
+        kind: "pull_request" as const,
+        title: "Full module diff viewer",
+        head_ref: "feat/full-module-diff",
+        base_ref: "main",
+        url: "https://github.com/example/repo/pull/42",
+        state: "OPEN",
+        author_login: "dev",
+        is_bot_author: false,
+      },
+    ];
+
+    // Vertical: selected commit matches open PR #42 by branch ref
+    const verticalWithPrHtml = renderToStaticMarkup(
+      <GraphScreen
+        repo={PREVIEW_GRAPH_SNAPSHOT.repo}
+        orientation="vertical"
+        sidebarOpen={false}
+        onToggleSidebar={vi.fn()}
+        onOpenDiff={vi.fn()}
+        onBriefMe={vi.fn()}
+        onOpenLinkedPr={vi.fn()}
+        snapshotOverride={PREVIEW_GRAPH_SNAPSHOT}
+        initialSelectedCommitOid={headCommit.oid}
+        ghItemsOverride={openPrs}
+      />,
+    );
+    expect(verticalWithPrHtml).toContain('data-testid="commit-inspector-linked-pr"');
+    expect(verticalWithPrHtml).toContain('data-testid="commit-inspector-open-pr-btn"');
+    expect(verticalWithPrHtml).toContain("PR #42 を開く（原文・レビュー）");
+    expect(verticalWithPrHtml).toContain("Brief Me (#42)");
+
+    // Vertical: non-PR commit hides linked PR card and uses plain Brief Me
+    const verticalWithoutPrHtml = renderToStaticMarkup(
+      <GraphScreen
+        repo={PREVIEW_GRAPH_SNAPSHOT.repo}
+        orientation="vertical"
+        sidebarOpen={false}
+        onToggleSidebar={vi.fn()}
+        onOpenDiff={vi.fn()}
+        onBriefMe={vi.fn()}
+        onOpenLinkedPr={vi.fn()}
+        snapshotOverride={PREVIEW_GRAPH_SNAPSHOT}
+        initialSelectedCommitOid={nonPrCommit.oid}
+        ghItemsOverride={openPrs}
+      />,
+    );
+    expect(verticalWithoutPrHtml).not.toContain('data-testid="commit-inspector-linked-pr"');
+    expect(verticalWithoutPrHtml).not.toContain('data-testid="commit-inspector-open-pr-btn"');
+    expect(verticalWithoutPrHtml).not.toContain("Brief Me (#42)");
+
+    // Horizontal: selected commit with linked PR renders direct open PR + Brief Me (#42)
+    const horizontalWithPrHtml = renderToStaticMarkup(
+      <GraphScreen
+        repo={PREVIEW_GRAPH_SNAPSHOT.repo}
+        orientation="horizontal"
+        sidebarOpen={false}
+        onToggleSidebar={vi.fn()}
+        onOpenDiff={vi.fn()}
+        onBriefMe={vi.fn()}
+        onOpenLinkedPr={vi.fn()}
+        snapshotOverride={PREVIEW_GRAPH_SNAPSHOT}
+        initialSelectedCommitOid={headCommit.oid}
+        ghItemsOverride={openPrs}
+      />,
+    );
+    expect(horizontalWithPrHtml).toContain('data-testid="horizontal-open-pr-btn"');
+    expect(horizontalWithPrHtml).toContain("PR #42 を開く（原文・レビュー）");
+    expect(horizontalWithPrHtml).toContain("Brief Me (#42)");
+
+    // Horizontal: non-PR commit omits unrelated PR open button
+    const horizontalWithoutPrHtml = renderToStaticMarkup(
+      <GraphScreen
+        repo={PREVIEW_GRAPH_SNAPSHOT.repo}
+        orientation="horizontal"
+        sidebarOpen={false}
+        onToggleSidebar={vi.fn()}
+        onOpenDiff={vi.fn()}
+        onBriefMe={vi.fn()}
+        onOpenLinkedPr={vi.fn()}
+        snapshotOverride={PREVIEW_GRAPH_SNAPSHOT}
+        initialSelectedCommitOid={nonPrCommit.oid}
+        ghItemsOverride={openPrs}
+      />,
+    );
+    expect(horizontalWithoutPrHtml).not.toContain('data-testid="horizontal-open-pr-btn"');
+    expect(horizontalWithoutPrHtml).not.toContain("Brief Me (#42)");
+  });
 });

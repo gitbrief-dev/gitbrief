@@ -91,7 +91,12 @@ import {
 import type { ModuleSelection } from "./features/diff/ModuleSidebar";
 import { GraphScreen, type TreeOrientation } from "./features/graph/GraphScreen";
 import { hasGithubRemote, loadRecentRepos, recordRecentRepo } from "./features/graph/recentRepos";
-import type { GraphBriefingContext, PrIssueItem, RecentRepoEntry } from "./features/graph/types";
+import type {
+  GraphBriefingContext,
+  GraphSelectionContext,
+  PrIssueItem,
+  RecentRepoEntry,
+} from "./features/graph/types";
 import { VoiceDock } from "./features/voice/VoiceDock";
 import {
   type AgentBotStatus,
@@ -120,6 +125,30 @@ export type ActiveScreen = "graph" | "diff";
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+export interface TopbarGhContext {
+  primaryPrItem: GhContextItem | null;
+  primaryGhNumber: number | undefined;
+  activeSourceLabel: string;
+}
+
+/**
+ * Derives topbar PR button, Brief Me badge number, and inline review source label strictly
+ * from the active `selectedGhItem` (and current `diffTarget`), never sticking to `ghItems[0]`
+ * when the user selects a different PR, an issue, or a non-PR commit.
+ */
+export function resolveTopbarGhContext(params: {
+  selectedGhItem: GhContextItem | null;
+  diffTarget: DiffTarget;
+}): TopbarGhContext {
+  const { selectedGhItem, diffTarget } = params;
+  const primaryPrItem = selectedGhItem?.kind === "pull_request" ? selectedGhItem : null;
+  const primaryGhNumber = selectedGhItem?.number;
+  const activeSourceLabel = selectedGhItem
+    ? `${selectedGhItem.kind === "pull_request" ? "PR" : "Issue"} #${selectedGhItem.number}`
+    : formatTargetBadge(diffTarget);
+  return { primaryPrItem, primaryGhNumber, activeSourceLabel };
 }
 
 function extractSymbolsFromFile(file: FullFileDiff | undefined): string[] {
@@ -631,9 +660,19 @@ export function App() {
 
   const handleSelectPrIssue = useCallback(
     async (item: PrIssueItem) => {
-      const matched =
-        ghItems.find((gh) => gh.number === item.number && (!item.kind || gh.kind === item.kind)) ??
-        null;
+      const matched: GhContextItem = ghItems.find(
+        (gh) => gh.number === item.number && (!item.kind || gh.kind === item.kind),
+      ) ?? {
+        number: item.number,
+        kind: item.kind ?? "pull_request",
+        title: item.title,
+        head_ref: item.branch ?? null,
+        base_ref: item.baseRef ?? null,
+        url: item.url ?? null,
+        state: item.state ?? "OPEN",
+        author_login: null,
+        is_bot_author: false,
+      };
       setSelectedGhItem(matched);
 
       if (item.kind === "issue") {
@@ -737,18 +776,29 @@ export function App() {
     return extractSymbolsFromFile(targetFile);
   }, [screen, streamFiles, selectedAnchor?.file_path, activeFilePath]);
 
-  const activeSourceLabel = useMemo(() => {
-    const firstPr = ghItems.find((i) => i.kind === "pull_request") ?? ghItems[0];
-    if (firstPr) {
-      return `${firstPr.kind === "pull_request" ? "PR" : "Issue"} #${firstPr.number}`;
-    }
-    return formatTargetBadge(diffTarget);
-  }, [ghItems, diffTarget]);
+  const topbarGhContext = useMemo(
+    () => resolveTopbarGhContext({ selectedGhItem, diffTarget }),
+    [selectedGhItem, diffTarget],
+  );
+  const { primaryPrItem, primaryGhNumber, activeSourceLabel } = topbarGhContext;
+
+  const handleGraphSelectionContextChange = useCallback(
+    (context: GraphSelectionContext) => {
+      applyDiffTarget(context.activeTarget ?? { kind: "working_tree" });
+      setSelectedGhItem(context.linkedPr?.ghItem ?? null);
+    },
+    [applyDiffTarget],
+  );
 
   const handleOpenBriefMe = useCallback(
     (target?: DiffTarget, context?: GraphBriefingContext) => {
       if (target) {
         applyDiffTarget(target);
+      }
+      if (context && "linkedPr" in context) {
+        setSelectedGhItem(context.linkedPr ?? null);
+      } else if (target?.kind === "range") {
+        setSelectedGhItem(null);
       }
       if (context) {
         setBriefingScenario(context.scenario);
@@ -1341,11 +1391,10 @@ export function App() {
 
   const handleOpenPrCompletion = useCallback(
     (prItem?: GhContextItem | null) => {
-      const targetPr =
-        prItem ??
-        (selectedGhItem?.kind === "pull_request" ? selectedGhItem : null) ??
-        ghItems.find((item) => item.kind === "pull_request") ??
-        null;
+      const targetPr = prItem ?? (selectedGhItem?.kind === "pull_request" ? selectedGhItem : null);
+      if (prItem?.kind === "pull_request") {
+        setSelectedGhItem(prItem);
+      }
       setPrCompletionTargetPr(targetPr);
       setBriefingOpen(false);
       setPrCompletionOpen(true);
@@ -1360,7 +1409,7 @@ export function App() {
           .catch(() => {});
       }
     },
-    [selectedGhItem, ghItems, repo],
+    [selectedGhItem, repo],
   );
 
   const handlePushAsBot = useCallback(async () => {
@@ -1441,10 +1490,7 @@ export function App() {
   );
 
   const activeCompletionPr =
-    prCompletionTargetPr ??
-    (selectedGhItem?.kind === "pull_request" ? selectedGhItem : null) ??
-    ghItems.find((item) => item.kind === "pull_request") ??
-    null;
+    prCompletionTargetPr ?? (selectedGhItem?.kind === "pull_request" ? selectedGhItem : null);
 
   const activeAvailableModelIds = useMemo(
     () => providers.find((entry) => entry.provider === provider)?.models.map((m) => m.id) ?? [],
@@ -1872,11 +1918,6 @@ export function App() {
     generateWalkthroughForFile,
   ]);
 
-  const primaryPrItem =
-    selectedGhItem?.kind === "pull_request"
-      ? selectedGhItem
-      : (ghItems.find((i) => i.kind === "pull_request") ?? null);
-  const primaryGhNumber = ghItems[0]?.number;
   const tourIsActive = Boolean(tourState?.isOpen || prOverviewLoading);
 
   return (
@@ -2269,12 +2310,15 @@ export function App() {
             onRepoMutated={handleRepoMutated}
             workingTreeStatus={workingTreeStatus}
             prIssuesOverride={prIssueSidebarItems}
+            ghItemsOverride={ghItems}
             prIssuesLoading={prIssuesLoading}
             prIssuesError={prIssuesError}
             ghAvailable={hasGithubRemote(workingTreeStatus?.remote_url)}
             onRefreshPrIssues={() => {
               if (repo) refreshPrIssuesBackground(repo.path);
             }}
+            onSelectionContextChange={handleGraphSelectionContextChange}
+            onOpenLinkedPr={handleOpenPrCompletion}
             worktreesOverride={worktrees}
             worktreeCleanupRequest={worktreeCleanupRequest}
             onWorktreesMutated={() => {
