@@ -9,8 +9,9 @@ use tauri_specta::{collect_commands, Builder};
 use crate::contracts::{AppError, ManifestSetupReadyPayload, VoiceWaveformPayload};
 use crate::features::{
     agent_auth::{
-        cancel_github_app_manifest_setup, create_pull_request_as_bot, disconnect_agent_bot,
-        get_account_bot_status, get_agent_bot_status, install_agent_cli_hooks, list_bot_accounts,
+        cancel_github_app_manifest_setup, connect_shared_bot, create_pull_request_as_bot,
+        disconnect_agent_bot, get_account_bot_status, get_agent_bot_status,
+        install_agent_cli_hooks, list_bot_accounts, list_organization_bot_candidates,
         open_agent_installation, push_branch_as_bot, refresh_agent_bot_status,
         register_github_app_manual, set_agent_hook_policy, start_github_app_manifest_setup,
         test_agent_bot_token, uninstall_agent_cli_hooks,
@@ -105,6 +106,8 @@ pub fn build_specta_builder() -> Builder<tauri::Wry> {
             get_agent_bot_status,
             get_account_bot_status,
             list_bot_accounts,
+            list_organization_bot_candidates,
+            connect_shared_bot,
             open_agent_installation,
             refresh_agent_bot_status,
             start_github_app_manifest_setup,

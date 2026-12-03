@@ -9,10 +9,12 @@ import {
   Loader2,
   Lock,
   RefreshCw,
+  Settings,
   ShieldCheck,
   SlidersHorizontal,
   Terminal,
   Unlink,
+  Users,
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -61,6 +63,7 @@ import {
 } from "./agentAuthModel";
 
 import { BotAccountPicker } from "./BotAccountPicker";
+import { SharedBotSettings } from "./SharedBotSettings";
 
 export interface AgentBotSetupModalProps {
   isOpen: boolean;
@@ -115,6 +118,11 @@ export function AgentBotSetupModal({
   onUninstallCliHooks,
   onSetHookPolicy,
 }: AgentBotSetupModalProps) {
+  const [section, setSection] = useState<"setup" | "shared">("setup");
+  useEffect(() => {
+    if (!isOpen) setSection("setup");
+  }, [isOpen]);
+
   const [internalStatus, setInternalStatus] = useState<AgentBotStatus>(
     statusProp ?? DEFAULT_AGENT_BOT_STATUS,
   );
@@ -417,6 +425,26 @@ export function AgentBotSetupModal({
     }
   }
 
+  function selectOrganization(login: string) {
+    setOrganizationLogin(login);
+    setAppName("");
+    setShowAppName(false);
+    setManualFormOpen(false);
+    setManualPrivateKeyPem("");
+    setTokenTestResult(null);
+  }
+
+  async function connectSharedBot(appId: string, appSlug: string, file: File) {
+    if (!organizationLogin || !tauriActive) return;
+    await runStatusMutation("connect-shared", async () => {
+      if (file.size > 65536) throw new Error("64 KiB 以下の PEM ファイルを選択してください。");
+      const input = { appId, appSlug, privateKeyPem: await file.text() };
+      const invalid = validateManualAppInput(input);
+      if (invalid) throw new Error(invalid);
+      return commands.connectSharedBot(organizationLogin, buildRegisterManualAppRequest(input));
+    });
+  }
+
   async function handleManualSubmit(event: React.FormEvent) {
     event.preventDefault();
     const validationError = validateManualAppInput({
@@ -531,9 +559,9 @@ export function AgentBotSetupModal({
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="Agent Bot・3 大 AI CLI 連携設定"
+      aria-label="GitBrief の設定"
       data-testid="agent-bot-setup-modal"
-      className="fixed inset-0 z-50 flex items-start justify-center px-4 pt-10 pb-8"
+      className="fixed inset-0 z-50 flex items-stretch justify-center p-1.5 sm:px-4 sm:pt-8 sm:pb-6"
     >
       <button
         type="button"
@@ -543,20 +571,12 @@ export function AgentBotSetupModal({
         className="fixed inset-0 bg-black/65 backdrop-blur-xs"
       />
 
-      <div className="relative z-10 flex max-h-full w-full max-w-5xl flex-col overflow-hidden rounded-xl border border-[var(--gb-border)] bg-[var(--gb-surface)] text-xs text-[var(--gb-fg)] shadow-2xl">
+      <div className="relative z-10 grid max-h-full w-full max-w-7xl grid-cols-[3rem_minmax(0,1fr)] grid-rows-[auto_minmax(0,1fr)] sm:grid-cols-[9rem_minmax(0,1fr)] overflow-hidden rounded-xl border border-[var(--gb-border)] bg-[var(--gb-surface)] text-xs text-[var(--gb-fg)] shadow-2xl">
         {/* Header */}
-        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--gb-border)] bg-[var(--gb-elevated)] px-5 py-3.5">
+        <div className="col-span-2 flex shrink-0 items-center justify-between gap-3 border-b border-[var(--gb-border)] bg-[var(--gb-elevated)] px-5 py-3.5">
           <div className="flex min-w-0 items-center gap-2.5">
-            <Bot className="h-4 w-4 shrink-0 text-[var(--gb-teal)]" />
-            <div className="min-w-0">
-              <h2 className="truncate font-semibold text-sm text-[var(--gb-fg)]">
-                Agent Bot・3 大 AI CLI 連携設定 (v0.3.0)
-              </h2>
-              <p className="truncate text-[11px] text-[var(--gb-muted)]">
-                AI による Push / PR 作成を専用 Bot 名義へ分離し、人間アカウントでの Approve
-                を確実に通します
-              </p>
-            </div>
+            <Settings className="h-5 w-5 shrink-0 text-[var(--gb-teal)]" />
+            <h2 className="font-semibold text-sm">GitBrief — 設定</h2>
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
@@ -575,7 +595,7 @@ export function AgentBotSetupModal({
             <button
               type="button"
               onClick={onClose}
-              aria-label="Agent Bot 設定モーダルを閉じる"
+              aria-label="設定を閉じる"
               data-testid="agent-bot-close-btn"
               className="flex items-center gap-1 rounded-md border border-[var(--gb-border)] bg-[var(--gb-surface)] px-2 py-1 text-xs text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
             >
@@ -585,8 +605,37 @@ export function AgentBotSetupModal({
           </div>
         </div>
 
-        {/* Scrollable Body */}
-        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-5">
+        <nav
+          aria-label="設定の項目"
+          className="w-12 shrink-0 space-y-1 border-r border-[var(--gb-border)] bg-[var(--gb-bg)] p-1.5 sm:w-36 sm:p-2"
+        >
+          {(
+            [
+              { id: "setup", label: "Bot の導入", icon: Bot },
+              { id: "shared", label: "共通 Bot", icon: Users },
+            ] as const
+          ).map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              aria-current={section === item.id ? "page" : undefined}
+              aria-label={item.label}
+              disabled={busyAction !== null || manifestWaiting}
+              title={item.label}
+              onClick={() => {
+                setSection(item.id);
+                setManualPrivateKeyPem("");
+                setError(null);
+                setNotice(null);
+              }}
+              className={`flex w-full items-center justify-center gap-2 rounded px-2 py-2 font-medium sm:justify-start ${section === item.id ? "bg-[var(--gb-teal)]/15 text-[var(--gb-teal)]" : "text-[var(--gb-muted)] hover:bg-[var(--gb-elevated)]"}`}
+            >
+              <item.icon size={16} />
+              <span className="hidden sm:inline">{item.label}</span>
+            </button>
+          ))}
+        </nav>
+        <div className="min-h-0 min-w-0 flex-1 space-y-4 overflow-y-auto p-3 sm:p-5">
           {!tauriActive && (
             <div
               data-testid="agent-bot-non-tauri-notice"
@@ -617,7 +666,23 @@ export function AgentBotSetupModal({
             </div>
           )}
 
-          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+          {section === "shared" && (
+            <SharedBotSettings
+              accounts={accounts}
+              accountError={accountError}
+              organization={organizationLogin}
+              status={effectiveStatus}
+              busy={isBusy}
+              profileLoading={profileLoading}
+              canTest={Boolean(repoPath && repoMatches && !profileError)}
+              tokenResult={tokenTestResult}
+              onSelect={selectOrganization}
+              onReloadAccounts={() => setAccountReload((n) => n + 1)}
+              onConnect={connectSharedBot}
+              onTest={handleTestToken}
+            />
+          )}
+          <div className={section === "setup" ? "grid grid-cols-1 gap-4 xl:grid-cols-2" : "hidden"}>
             {/* Left Column: (1) Personal GitHub App Bot + (3) Token Test */}
             <div className="space-y-4">
               {/* Section 1: Personal GitHub App Bot */}
@@ -649,13 +714,7 @@ export function AgentBotSetupModal({
                     accounts={accounts}
                     organization={organizationLogin}
                     disabled={busyAction !== null || manifestWaiting}
-                    onSelect={(login) => {
-                      setOrganizationLogin(login);
-                      setAppName("");
-                      setShowAppName(false);
-                      setManualFormOpen(false);
-                      setManualPrivateKeyPem("");
-                    }}
+                    onSelect={selectOrganization}
                   />
                 )}
                 {liveAccounts && !accounts && (

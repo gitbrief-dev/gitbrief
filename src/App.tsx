@@ -3,10 +3,10 @@ import {
   ArrowDown,
   ArrowLeft,
   ArrowUp,
-  Bot,
   FolderOpen,
   GitPullRequest,
   Home,
+  Settings,
   Sparkles,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -1993,26 +1993,11 @@ export function App() {
             type="button"
             onClick={() => setAgentBotModalOpen(true)}
             data-testid="topbar-agent-bot-btn"
-            className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-2 py-1 text-xs font-medium transition-colors ${
-              agentBotConfigured
-                ? "border-[var(--gb-teal)]/45 bg-[var(--gb-teal)]/15 text-teal-200 hover:bg-[var(--gb-teal)]/25"
-                : "border-[var(--gb-border)] bg-[var(--gb-elevated)] text-[var(--gb-fg)] hover:border-[var(--gb-teal)]/60"
-            }`}
-            title={
-              agentBotConfigured
-                ? `Agent Bot (${botActorLogin ?? "設定済み"}) の連携・3大CLIフック・トークン疎通を確認`
-                : "Agent Bot（個人 GitHub App Bot）・3大CLIフックを設定"
-            }
+            className="inline-flex shrink-0 items-center rounded-md border border-[var(--gb-border)] bg-[var(--gb-elevated)] p-1.5 text-[var(--gb-fg)] hover:border-[var(--gb-teal)]"
+            aria-label="設定を開く"
+            title="設定を開く"
           >
-            <Bot
-              className={`h-3.5 w-3.5 ${
-                agentBotConfigured ? "text-[var(--gb-teal)]" : "text-[var(--gb-muted)]"
-              }`}
-            />
-            <span className="hidden max-w-28 truncate md:inline">
-              {agentBotConfigured ? (agentBotStatus?.app_slug ?? "Bot 連携中") : "Bot 設定"}
-            </span>
-            <span className="md:hidden">Bot</span>
+            <Settings className="h-4 w-4" aria-hidden="true" />
           </button>
           {repo && primaryPrItem && (
             <button

@@ -122,7 +122,7 @@ describe("GitBrief v0.2.0 contracts, runtime & inline window policy", () => {
   it("renders root App shell with Agent Bot topbar trigger cleanly in SSR", () => {
     const html = renderToStaticMarkup(createElement(App));
     expect(html).toContain('data-testid="topbar-agent-bot-btn"');
-    expect(html).toContain("Bot 設定");
+    expect(html).toContain('aria-label="設定を開く"');
     expect(html).not.toMatch(/whisper/i);
   });
 });

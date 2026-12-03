@@ -79,7 +79,7 @@ pub struct StartManifestSetupRequest {
     pub organization_login: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[derive(Clone, Serialize, Deserialize, Type)]
 pub struct RegisterManualAppRequest {
     pub app_id: String,
     pub app_slug: Option<String>,
@@ -151,4 +151,11 @@ pub struct BotAccounts {
     pub personal_login: String,
     pub organizations: Vec<BotOrganization>,
     pub repository_owner: Option<String>,
+}
+
+/// Public identifiers returned for an App installed on the selected organization.
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct InstalledBotCandidate {
+    pub app_id: String,
+    pub app_slug: String,
 }

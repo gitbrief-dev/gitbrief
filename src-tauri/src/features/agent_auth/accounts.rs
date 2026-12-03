@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
 
-use crate::contracts::{AgentBotStatus, AppError, BotAccounts, BotOrganization};
+use crate::contracts::{
+    AgentBotStatus, AppError, BotAccounts, BotOrganization, InstalledBotCandidate,
+};
 use crate::features::briefing::gh::{GhCliFailure, GhRunner, SystemGhRunner};
 
 use super::github_api::{GitHubAppApi, ReqwestGitHubAppApi};
@@ -216,4 +218,38 @@ pub async fn get_account_bot_status(
         Ok(status)
     })
     .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn list_organization_bot_candidates(
+    organization: String,
+) -> Result<Vec<InstalledBotCandidate>, AppError> {
+    crate::run_blocking(move || organization_bot_candidates(&organization, &SystemGhRunner)).await
+}
+
+pub(super) fn organization_bot_candidates(
+    organization: &str,
+    runner: &dyn GhRunner,
+) -> Result<Vec<InstalledBotCandidate>, AppError> {
+    validate_org_login(organization)?;
+    let endpoint = format!("orgs/{organization}/installations?per_page=100");
+    let raw = runner.run(&std::env::temp_dir(), &[
+        "api", "--hostname", "github.com", "--paginate", &endpoint, "--jq",
+        ".installations[] | select(.suspended_at == null) | {app_id:(.app_id|tostring),app_slug}",
+    ]).map_err(|err| match err {
+        GhCliFailure::NotAuthenticated | GhCliFailure::NotFound => account_list_error(err),
+        _ => AppError::GitError("組織のインストール一覧を取得できません。組織管理者に App ID とこの端末用の鍵を確認し、App ID を指定して接続できます。".into()),
+    })?;
+    let mut apps: Vec<InstalledBotCandidate> = raw
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            serde_json::from_str(line).map_err(|_| {
+                AppError::GitError("GitHub のインストール一覧を読み取れません。".into())
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    apps.sort_unstable_by(|left, right| left.app_slug.cmp(&right.app_slug));
+    Ok(apps)
 }
