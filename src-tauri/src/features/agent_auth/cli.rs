@@ -233,7 +233,7 @@ fn cmd_hook(
         Ok(data) => data,
         Err(err) => {
             let _ = writeln!(stderr, "{err}");
-            let _ = writeln!(stdout, "{{}}");
+            write_hook_passthrough(stdout, explicit_client);
             return 0;
         }
     };
@@ -242,13 +242,13 @@ fn cmd_hook(
     let client =
         explicit_client.unwrap_or_else(|| super::integrations::detect_client_from_payload(&parsed));
     let Some(command) = super::integrations::extract_command_from_payload(&parsed, client) else {
-        let _ = writeln!(stdout, "{{}}");
+        write_hook_passthrough(stdout, Some(client));
         return 0;
     };
     if super::integrations::classify_shell_command(&command)
         == super::integrations::CommandInterception::Ignore
     {
-        let _ = writeln!(stdout, "{{}}");
+        write_hook_passthrough(stdout, Some(client));
         return 0;
     }
     let cwd = parsed
@@ -283,9 +283,19 @@ fn cmd_hook(
         &config,
         key_available,
     );
-    let serialized = serde_json::to_string(&output).unwrap_or_else(|_| "{}".to_string());
+    let serialized = serde_json::to_string(&output)
+        .unwrap_or_else(|_| super::integrations::format_passthrough_response(client).to_string());
     let _ = writeln!(stdout, "{serialized}");
     0
+}
+
+fn write_hook_passthrough(stdout: &mut dyn Write, client: Option<AgentCliClient>) {
+    let payload = match client {
+        Some(c) => super::integrations::format_passthrough_response(c),
+        None => serde_json::json!({}),
+    };
+    let serialized = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
+    let _ = writeln!(stdout, "{serialized}");
 }
 
 fn cmd_test(

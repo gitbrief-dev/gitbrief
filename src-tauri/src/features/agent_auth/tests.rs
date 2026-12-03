@@ -17,10 +17,10 @@ use rsa::RsaPrivateKey;
 use serde_json::Value;
 
 use crate::contracts::{
-    AgentBotInstallation, AgentCliClient, BotInstallationScope, CreateBotPullRequestRequest,
-    HookExecutionPolicy, InstallCliHooksRequest, KeyStorageBackend, ManifestSetupReadyPayload,
-    RegisterManualAppRequest, SetAgentHookPolicyRequest, StartManifestSetupRequest,
-    UninstallCliHooksRequest,
+    AgentBotInstallation, AgentCliClient, AppError, BotInstallationScope,
+    CreateBotPullRequestRequest, HookExecutionPolicy, InstallCliHooksRequest, KeyStorageBackend,
+    ManifestSetupReadyPayload, RegisterManualAppRequest, SetAgentHookPolicyRequest,
+    StartManifestSetupRequest, UninstallCliHooksRequest,
 };
 
 use super::cli::{execute_askpass, run_headless_cli_with_deps};
@@ -1014,10 +1014,60 @@ fn hook_evaluates_exact_json_schemas_for_agy_claude_and_codex() {
         "allow"
     );
 
-    // Non-matching command returns empty {}
+    // Non-matching commands: Agy requires explicit {"decision":"allow"}, while Claude/Codex return {}
+    let agy_read_in = r#"{"toolCall":{"name":"run_command","args":{"CommandLine":"git status"}}}"#;
+    let agy_read_out = evaluate_hook_stdin(agy_read_in, Some(AgentCliClient::Agy), exe, &cfg, true);
+    assert_eq!(agy_read_out, serde_json::json!({"decision": "allow"}));
+
     let read_in = r#"{"tool_input":{"command":"gh pr review 10 --approve"}}"#;
-    let read_out = evaluate_hook_stdin(read_in, Some(AgentCliClient::Claude), exe, &cfg, true);
-    assert_eq!(read_out, serde_json::json!({}));
+    let claude_read_out =
+        evaluate_hook_stdin(read_in, Some(AgentCliClient::Claude), exe, &cfg, true);
+    assert_eq!(claude_read_out, serde_json::json!({}));
+    let codex_read_out = evaluate_hook_stdin(read_in, Some(AgentCliClient::Codex), exe, &cfg, true);
+    assert_eq!(codex_read_out, serde_json::json!({}));
+
+    // Passthrough on unconfigured app/missing key or malformed/incomplete stdin
+    let unconfigured = AgentBotConfig {
+        app_id: None,
+        policy: HookExecutionPolicy::AutoRewrite,
+        ..Default::default()
+    };
+    assert_eq!(
+        evaluate_hook_stdin(agy_in, Some(AgentCliClient::Agy), exe, &unconfigured, false),
+        serde_json::json!({"decision": "allow"})
+    );
+    assert_eq!(
+        evaluate_hook_stdin(agy_in, Some(AgentCliClient::Agy), exe, &cfg, false),
+        serde_json::json!({"decision": "allow"})
+    );
+    assert_eq!(
+        evaluate_hook_stdin("not-json", Some(AgentCliClient::Agy), exe, &cfg, true),
+        serde_json::json!({"decision": "allow"})
+    );
+    assert_eq!(
+        evaluate_hook_stdin(
+            r#"{"toolCall":{"name":"run_command","args":{}}}"#,
+            None,
+            exe,
+            &cfg,
+            true
+        ),
+        serde_json::json!({"decision": "allow"})
+    );
+    assert_eq!(
+        evaluate_hook_stdin(
+            claude_in,
+            Some(AgentCliClient::Claude),
+            exe,
+            &unconfigured,
+            false
+        ),
+        serde_json::json!({})
+    );
+    assert_eq!(
+        evaluate_hook_stdin("not-json", Some(AgentCliClient::Codex), exe, &cfg, true),
+        serde_json::json!({})
+    );
 
     // BlockAiPush policy denies
     cfg.policy = HookExecutionPolicy::BlockAiPush;
@@ -1036,6 +1086,150 @@ fn hook_evaluates_exact_json_schemas_for_agy_claude_and_codex() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn headless_cli_hook_returns_allow_decision_for_agy_passthrough_and_empty_object_for_others() {
+    let guard = TempDirGuard::new("headless-hook-agy");
+    let paths = guard.paths();
+    let repo_dir = guard.path.join("repo");
+    init_test_github_repo(&repo_dir, "https://github.com/gitbrief-dev/gitbrief.git");
+
+    let store =
+        SystemSecretStore::with_os_backend(&paths, Box::new(FailingOsSecretBackend { kind: None }));
+    let cache = TokenCache::new();
+    let api = MockGitHubAppApi::new(MockGitHubAppApiState::default());
+    let exe = "/usr/local/bin/gitbrief";
+
+    let run_hook = |client_flag: &str, stdin_res: Result<String, AppError>| -> (i32, Value) {
+        let mut stdout = Cursor::new(Vec::new());
+        let mut stderr = Cursor::new(Vec::new());
+        let code = run_headless_cli_with_deps(
+            &[
+                "hook".to_string(),
+                "--client".to_string(),
+                client_flag.to_string(),
+            ],
+            &|| stdin_res.clone(),
+            &paths,
+            &store,
+            &cache,
+            &api,
+            exe,
+            &mut stdout,
+            &mut stderr,
+        );
+        let out_str = String::from_utf8(stdout.into_inner()).unwrap();
+        let parsed: Value = serde_json::from_str(out_str.trim()).expect("hook output valid JSON");
+        (code, parsed)
+    };
+
+    let agy_push_payload = serde_json::json!({
+        "toolCall": {
+            "id": "toolu_01",
+            "name": "run_command",
+            "args": { "CommandLine": "git push origin HEAD" }
+        },
+        "cwd": repo_dir.to_string_lossy()
+    })
+    .to_string();
+    let agy_noop_payload = serde_json::json!({
+        "toolCall": {
+            "id": "toolu_02",
+            "name": "run_command",
+            "args": { "CommandLine": "git status" }
+        },
+        "cwd": repo_dir.to_string_lossy()
+    })
+    .to_string();
+    let agy_missing_cmd_payload = serde_json::json!({
+        "toolCall": { "id": "toolu_03", "name": "run_command", "args": {} },
+        "cwd": repo_dir.to_string_lossy()
+    })
+    .to_string();
+    let claude_noop_payload = r#"{"tool_input":{"command":"git status"}}"#.to_string();
+    let claude_push_payload = r#"{"tool_input":{"command":"git push origin HEAD"}}"#.to_string();
+
+    // 1. Agy passthrough paths all return {"decision":"allow"} (never {})
+    let (code, out) = run_hook("agy", Err(AppError::IoError("stdin broken".to_string())));
+    assert_eq!(code, 0);
+    assert_eq!(out, serde_json::json!({"decision": "allow"}));
+
+    let (code, out) = run_hook("agy", Ok("invalid-json".to_string()));
+    assert_eq!(code, 0);
+    assert_eq!(out, serde_json::json!({"decision": "allow"}));
+
+    let (code, out) = run_hook("agy", Ok(agy_missing_cmd_payload));
+    assert_eq!(code, 0);
+    assert_eq!(out, serde_json::json!({"decision": "allow"}));
+
+    let (code, out) = run_hook("agy", Ok(agy_noop_payload));
+    assert_eq!(code, 0);
+    assert_eq!(out, serde_json::json!({"decision": "allow"}));
+
+    // AutoRewrite when Bot is not configured yet -> passthrough allow
+    let (code, out) = run_hook("agy", Ok(agy_push_payload.clone()));
+    assert_eq!(code, 0);
+    assert_eq!(out, serde_json::json!({"decision": "allow"}));
+
+    // 2. Claude & Codex passthrough paths stay {}
+    for client_flag in ["claude", "codex"] {
+        let (code, out) = run_hook(
+            client_flag,
+            Err(AppError::IoError("stdin broken".to_string())),
+        );
+        assert_eq!(code, 0);
+        assert_eq!(out, serde_json::json!({}));
+
+        let (code, out) = run_hook(client_flag, Ok("{}".to_string()));
+        assert_eq!(code, 0);
+        assert_eq!(out, serde_json::json!({}));
+
+        let (code, out) = run_hook(client_flag, Ok(claude_noop_payload.clone()));
+        assert_eq!(code, 0);
+        assert_eq!(out, serde_json::json!({}));
+
+        let (code, out) = run_hook(client_flag, Ok(claude_push_payload.clone()));
+        assert_eq!(code, 0);
+        assert_eq!(out, serde_json::json!({}));
+    }
+
+    // 3. Agy rewrite when Bot + key are configured for the repo owner
+    let keypair = generate_test_rsa_key();
+    let org_paths = super::accounts::AccountPaths::new(&paths, Some("gitbrief-dev")).unwrap();
+    let storage = store
+        .store_private_key("55555", &keypair.pkcs8_pem)
+        .unwrap();
+    AgentBotConfig {
+        registered_owner: Some("gitbrief-dev".to_string()),
+        app_id: Some("55555".to_string()),
+        app_slug: Some("gitbrief-agent".to_string()),
+        bot_actor_login: Some("gitbrief-agent[bot]".to_string()),
+        key_storage: Some(storage),
+        policy: HookExecutionPolicy::AutoRewrite,
+        ..Default::default()
+    }
+    .save(&org_paths)
+    .unwrap();
+
+    let (code, out) = run_hook("agy", Ok(agy_push_payload.clone()));
+    assert_eq!(code, 0);
+    assert_eq!(out["decision"], "allow");
+    let rewritten = out["overwrite"]["CommandLine"].as_str().unwrap();
+    assert!(rewritten.starts_with("/usr/local/bin/gitbrief agent-auth run --cwd "));
+    assert!(rewritten.contains("--cmd-b64 "));
+
+    // 4. Agy deny when global policy is BlockAiPush
+    AgentBotConfig {
+        policy: HookExecutionPolicy::BlockAiPush,
+        ..Default::default()
+    }
+    .save(&paths)
+    .unwrap();
+    let (code, out) = run_hook("agy", Ok(agy_push_payload));
+    assert_eq!(code, 0);
+    assert_eq!(out["decision"], "deny");
+    assert!(!out["reason"].as_str().unwrap().is_empty());
 }
 
 #[test]

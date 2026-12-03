@@ -397,12 +397,16 @@ pub(crate) fn evaluate_hook_stdin(
 ) -> Value {
     let parsed: Value = match serde_json::from_str(stdin_json) {
         Ok(val) => val,
-        Err(_) => return json!({}),
+        Err(_) => {
+            return explicit_client
+                .map(format_passthrough_response)
+                .unwrap_or_else(|| json!({}));
+        }
     };
 
     let client = explicit_client.unwrap_or_else(|| detect_client_from_payload(&parsed));
     let Some(command) = extract_command_from_payload(&parsed, client) else {
-        return json!({});
+        return format_passthrough_response(client);
     };
 
     evaluate_hook_command(client, &command, exe_path, None, config, bot_key_available)
@@ -418,7 +422,7 @@ pub(crate) fn evaluate_hook_command(
 ) -> Value {
     let interception = classify_shell_command(command);
     if interception == CommandInterception::Ignore {
-        return json!({});
+        return format_passthrough_response(client);
     }
 
     match config.policy {
@@ -428,7 +432,7 @@ pub(crate) fn evaluate_hook_command(
         }
         HookExecutionPolicy::AutoRewrite => {
             if config.app_id.is_none() || !bot_key_available {
-                return json!({});
+                return format_passthrough_response(client);
             }
             let b64 = URL_SAFE_NO_PAD.encode(command.as_bytes());
             let working_dir = cwd
@@ -440,6 +444,15 @@ pub(crate) fn evaluate_hook_command(
             );
             format_allow_rewrite_response(client, &rewritten)
         }
+    }
+}
+
+pub(crate) fn format_passthrough_response(client: AgentCliClient) -> Value {
+    match client {
+        AgentCliClient::Agy => json!({
+            "decision": "allow"
+        }),
+        AgentCliClient::Claude | AgentCliClient::Codex => json!({}),
     }
 }
 
