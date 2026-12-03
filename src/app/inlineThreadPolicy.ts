@@ -3,7 +3,12 @@ import {
   type InlineReviewMessage,
 } from "../features/briefing/briefingModel";
 import { type DiffSelectionSide, resolveRowLineNumber } from "../features/diff/diffModel";
-import type { CodeAnchor, HunkWalkthroughGuide, SplitDiffRow } from "../generated/bindings";
+import type {
+  AiProviderKind,
+  CodeAnchor,
+  HunkWalkthroughGuide,
+  SplitDiffRow,
+} from "../generated/bindings";
 
 export interface AnchorThreadState {
   key: string;
@@ -11,7 +16,7 @@ export interface AnchorThreadState {
   diffSide?: DiffSelectionSide;
   sourceLabel: string;
   messages: InlineReviewMessage[];
-  sessionId: string | null;
+  sessions: Partial<Record<AiProviderKind, string>>;
   collapsed: boolean;
   draftText: string;
   autoFocusInput?: boolean;
@@ -79,7 +84,7 @@ export function toggleOrFocusInlineThread(
     diffSide: options?.diffSide ?? existing?.diffSide ?? "right",
     sourceLabel: existing?.sourceLabel ?? sourceLabel,
     messages: existing?.messages ?? [],
-    sessionId: existing?.sessionId ?? null,
+    sessions: existing?.sessions ?? {},
     collapsed: false,
     closed: false,
     draftText: existing?.draftText ?? "",

@@ -7,7 +7,7 @@ use super::cli_runner::{
     compose_prompt, effort_label, looks_like_auth_error, parse_version_line,
     validate_execute_request, CliInvocation, CliRunError, CommandRunner,
 };
-use super::parser::{parse_agy_models, parse_agy_stream_json};
+use super::parser::{agy_model_effort, parse_agy_models, parse_agy_stream_json};
 use super::{AiProvider, ProviderPromptRequest, ProviderPromptResponse};
 
 pub(crate) struct AgyProvider {
@@ -21,20 +21,16 @@ impl AgyProvider {
 }
 
 pub(crate) fn build_agy_args(request: &ProviderPromptRequest) -> Vec<String> {
-    let mut args = vec![
-        "--output-format".to_string(),
-        "stream-json".to_string(),
-        "--effort".to_string(),
-        effort_label(request.effort).to_string(),
-        "--mode".to_string(),
-        if request.allow_edits {
-            "accept-edits".to_string()
-        } else {
-            "plan".to_string()
-        },
-    ];
-
+    let mut args = vec!["--output-format".to_string(), "stream-json".to_string()];
     let model_id = request.model_id.trim();
+    if agy_model_effort(model_id).is_none() {
+        args.extend(["--effort".into(), effort_label(request.effort).into()]);
+    }
+    if request.allow_edits {
+        args.extend(["--mode".into(), "accept-edits".into()]);
+    } else {
+        args.extend(["--disable-slash-commands".into(), "--sandbox".into()]);
+    }
     if !model_id.is_empty() {
         args.push("--model".to_string());
         args.push(model_id.to_string());
@@ -62,7 +58,10 @@ pub(crate) fn build_agy_args(request: &ProviderPromptRequest) -> Vec<String> {
 
     // Attach the prompt directly to `-p=<prompt>` after `--output-format` so `agy`
     // does not treat subsequent flags or leading `-` prompts as option flags.
-    let effective_prompt = compose_prompt(request.system_prompt.as_deref(), &request.prompt);
+    let mut effective_prompt = compose_prompt(request.system_prompt.as_deref(), &request.prompt);
+    if !request.allow_edits {
+        effective_prompt.insert_str(0, "Use only the supplied review context. Answer directly without tools, shell commands, or workspace exploration. Identify any missing information in your answer.\n\n");
+    }
     args.push(format!("-p={effective_prompt}"));
     args
 }
@@ -88,6 +87,7 @@ impl AiProvider for AgyProvider {
                     command_kind: "version",
                     binary: "agy",
                     args: version_args_ref,
+                    input: None,
                     current_dir: None,
                 })
             });
@@ -97,6 +97,7 @@ impl AiProvider for AgyProvider {
                 command_kind: "models",
                 binary: "agy",
                 args: &models_args,
+                input: None,
                 current_dir: None,
             });
 
@@ -190,6 +191,7 @@ impl AiProvider for AgyProvider {
                 command_kind: "execute",
                 binary: "agy",
                 args: &args,
+                input: None,
                 current_dir: Some(Path::new(&request.repo_path)),
             })
             .map_err(|err| match err {

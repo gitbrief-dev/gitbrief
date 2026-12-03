@@ -105,9 +105,15 @@ impl BrowserLauncher for SystemBrowserLauncher {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()
-            .map(|_| ())
+            .status()
             .map_err(|err| format!("failed to launch browser: {err}"))
+            .and_then(|status| {
+                if status.success() {
+                    Ok(())
+                } else {
+                    Err(format!("browser launcher exited with {status}"))
+                }
+            })
     }
 }
 

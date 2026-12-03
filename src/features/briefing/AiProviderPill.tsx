@@ -207,6 +207,13 @@ export function AiProviderPill({
             </div>
           )}
 
+          {activeProviderStatus.provider === "claude" &&
+            activeProviderStatus.status === "login_required" && (
+              <p className="my-2 text-xs">
+                Claude Code CLI で <code>claude auth login</code> を実行してから Refresh
+                を押してください。
+              </p>
+            )}
           {/* Provider List (Gemini agy prioritized first) */}
           <div className="space-y-1">
             {sortedProviders.map((item) => {

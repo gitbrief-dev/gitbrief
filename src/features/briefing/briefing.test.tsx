@@ -84,6 +84,7 @@ import {
   resolvePrApprovalEligibility,
   resolveProviderSelection,
   resolveProviderStatus,
+  resolveWalkthroughSession,
   selectTourStep,
   setCommitWalkthroughLoading,
   setFileWalkthroughLoading,
@@ -2466,4 +2467,12 @@ describe("PR Completion Modal: Bot-authored approval & Self-PR safety guard", ()
     expect(eligibleHtml).not.toMatch(/<button[^>]*disabled=""[^>]*data-testid="pr-quick-lgtm-btn"/);
     assertCleanReviewUi(eligibleHtml);
   });
+});
+
+it("resumes only sessions belonging to the selected provider", () => {
+  const codex = { provider: "codex" as const, session_id: "codex-review" };
+  const claude = { provider: "claude" as const, session_id: "claude-review" };
+  expect(resolveWalkthroughSession("claude", codex)).toBeNull();
+  expect(resolveWalkthroughSession("claude", codex, claude)).toBe("claude-review");
+  expect(resolveWalkthroughSession("codex", codex, claude)).toBe("codex-review");
 });

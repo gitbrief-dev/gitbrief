@@ -4,13 +4,16 @@ use std::sync::Arc;
 use crate::contracts::{AiProviderKind, AppError, ModelOption, ProviderAuthStatus, ProviderStatus};
 
 use super::cli_runner::{
-    all_efforts, effort_label, parse_version_line, validate_execute_request, CliInvocation,
-    CliRunError, CommandRunner,
+    effort_label, parse_version_line, validate_execute_request, CliInvocation, CliRunError,
+    CommandRunner,
 };
 use super::parser::{parse_claude_auth_status, parse_claude_stream_json};
 use super::{AiProvider, ProviderPromptRequest, ProviderPromptResponse};
 
-const DEFAULT_CLAUDE_MODEL_ID: &str = "sonnet";
+const INITIALIZE: &str = concat!(
+    r#"{"type":"control_request","request_id":"catalog","request":{"subtype":"initialize"}}"#,
+    "\n"
+);
 
 pub(crate) struct ClaudeProvider {
     runner: Arc<dyn CommandRunner>,
@@ -22,35 +25,43 @@ impl ClaudeProvider {
     }
 }
 
-pub(crate) fn claude_representative_models() -> Vec<ModelOption> {
-    let efforts = all_efforts();
-    vec![
-        ModelOption {
-            id: "sonnet".to_string(),
-            label: "Claude Sonnet (Latest)".to_string(),
-            supported_efforts: efforts.clone(),
-        },
-        ModelOption {
-            id: "opus".to_string(),
-            label: "Claude Opus (Latest)".to_string(),
-            supported_efforts: efforts.clone(),
-        },
-        ModelOption {
-            id: "claude-sonnet-4-5".to_string(),
-            label: "Claude Sonnet 4.5".to_string(),
-            supported_efforts: efforts.clone(),
-        },
-        ModelOption {
-            id: "claude-opus-4-5".to_string(),
-            label: "Claude Opus 4.5".to_string(),
-            supported_efforts: efforts.clone(),
-        },
-        ModelOption {
-            id: "haiku".to_string(),
-            label: "Claude Haiku (Latest)".to_string(),
-            supported_efforts: efforts,
-        },
-    ]
+fn parse_claude_catalog(stdout: &str) -> Vec<ModelOption> {
+    for line in stdout.lines() {
+        let Ok(event) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if event
+            .pointer("/response/request_id")
+            .and_then(|id| id.as_str())
+            != Some("catalog")
+        {
+            continue;
+        }
+        if let Some(models) = event
+            .pointer("/response/response/models")
+            .and_then(|v| v.as_array())
+        {
+            return models
+                .iter()
+                .filter_map(|model| {
+                    let id = model.get("value")?.as_str()?;
+                    let name = model.get("displayName")?.as_str()?;
+                    let resolved = model
+                        .get("resolvedModel")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(id);
+                    Some(ModelOption {
+                        id: id.into(),
+                        label: format!("{name} · {resolved}"),
+                        supported_efforts: super::parser::parse_efforts(
+                            model.get("supportedEffortLevels"),
+                        ),
+                    })
+                })
+                .collect();
+        }
+    }
+    Vec::new()
 }
 
 pub(crate) fn build_claude_args(request: &ProviderPromptRequest) -> Vec<String> {
@@ -125,6 +136,7 @@ impl AiProvider for ClaudeProvider {
             command_kind: "version",
             binary: "claude",
             args: &version_args,
+            input: None,
             current_dir: None,
         }) {
             Ok(out) => out,
@@ -148,6 +160,7 @@ impl AiProvider for ClaudeProvider {
             command_kind: "auth_status",
             binary: "claude",
             args: &auth_args,
+            input: None,
             current_dir: None,
         }) {
             Ok(out) => out,
@@ -170,12 +183,37 @@ impl AiProvider for ClaudeProvider {
             ProviderAuthStatus::LoginRequired
         };
 
+        let catalog_args = [
+            "-p",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--no-session-persistence",
+        ]
+        .map(String::from);
+        let models = self
+            .runner
+            .run(&CliInvocation {
+                provider: AiProviderKind::Claude,
+                command_kind: "models",
+                binary: "claude",
+                args: &catalog_args,
+                input: Some(INITIALIZE),
+                current_dir: None,
+            })
+            .ok()
+            .filter(|out| out.exit_code == Some(0))
+            .map(|out| parse_claude_catalog(&out.stdout))
+            .unwrap_or_default();
+        let default_model_id = models.first().map(|m| m.id.clone());
         Ok(ProviderStatus {
             provider: AiProviderKind::Claude,
             status,
             cli_version,
-            models: claude_representative_models(),
-            default_model_id: Some(DEFAULT_CLAUDE_MODEL_ID.to_string()),
+            models,
+            default_model_id,
         })
     }
 
@@ -204,7 +242,8 @@ impl AiProvider for ClaudeProvider {
                 command_kind: "execute",
                 binary: "claude",
                 args: &args,
-                current_dir: Some(Path::new(&request.repo_path)),
+                input: None,
+            current_dir: Some(Path::new(&request.repo_path)),
             })
             .map_err(|err| match err {
                 CliRunError::NotFound => AppError::ProviderUnavailable(

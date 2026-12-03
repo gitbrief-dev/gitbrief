@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
@@ -24,6 +25,7 @@ pub(crate) struct CliInvocation<'a> {
     pub command_kind: &'static str,
     pub binary: &'a str,
     pub args: &'a [String],
+    pub input: Option<&'a str>,
     pub current_dir: Option<&'a Path>,
 }
 
@@ -51,7 +53,11 @@ impl CommandRunner for SystemCommandRunner {
         let mut command = Command::new(&resolved);
         command
             .args(invocation.args)
-            .stdin(Stdio::null())
+            .stdin(if invocation.input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
@@ -59,13 +65,24 @@ impl CommandRunner for SystemCommandRunner {
             command.current_dir(dir);
         }
 
-        let output = command.output().map_err(|err| {
+        let mut child = command.spawn().map_err(|err| {
             if err.kind() == std::io::ErrorKind::NotFound {
                 CliRunError::NotFound
             } else {
                 CliRunError::Io(err.to_string())
             }
         })?;
+
+        if let (Some(input), Some(mut stdin)) = (invocation.input, child.stdin.take()) {
+            if let Err(err) = stdin.write_all(input.as_bytes()) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(CliRunError::Io(err.to_string()));
+            }
+        }
+        let output = child
+            .wait_with_output()
+            .map_err(|e| CliRunError::Io(e.to_string()))?;
 
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let exit_code = output.status.code();

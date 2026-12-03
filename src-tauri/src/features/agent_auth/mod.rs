@@ -33,12 +33,38 @@ use self::github_api::{
 use self::integrations::{inspect_all_cli_hooks, install_cli_hook, uninstall_cli_hook};
 use self::jwt::{current_unix_secs, generate_github_app_jwt};
 use self::manifest_server::{
-    cancel_active_manifest_setup, run_manifest_setup_default_timeout, SystemBrowserLauncher,
+    cancel_active_manifest_setup, run_manifest_setup_default_timeout, BrowserLauncher,
+    SystemBrowserLauncher,
 };
 use self::store::{
     global_token_cache, redact_secrets, validate_app_id, AgentAuthPaths, AgentBotConfig,
     DefaultAgentAuthPaths, SecretStore, SystemSecretStore, TokenCache,
 };
+
+/// Open the installation flow for a GitHub App without accepting an arbitrary external URL.
+#[tauri::command]
+#[specta::specta]
+pub async fn open_agent_installation(url: String) -> Result<(), AppError> {
+    let parsed = reqwest::Url::parse(&url).map_err(|e| AppError::IoError(e.to_string()))?;
+    if parsed.origin().ascii_serialization() != "https://github.com"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !parsed
+            .path()
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/-_".contains(&b))
+    {
+        return Err(AppError::IoError("GitHub の導入 URL が無効です".into()));
+    }
+    crate::run_blocking(move || {
+        SystemBrowserLauncher
+            .open_url(parsed.as_str())
+            .map_err(AppError::IoError)
+    })
+    .await
+}
 
 pub const MANIFEST_READY_EVENT: &str = "agent-auth://manifest-ready";
 

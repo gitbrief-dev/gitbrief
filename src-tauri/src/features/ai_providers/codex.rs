@@ -4,9 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use crate::contracts::{
-    AiProviderKind, AppError, EffortLevel, ModelOption, ProviderAuthStatus, ProviderStatus,
-};
+use crate::contracts::{AiProviderKind, AppError, ModelOption, ProviderAuthStatus, ProviderStatus};
 
 use super::cli_runner::{
     compose_prompt, effort_label, parse_version_line, validate_execute_request, CliInvocation,
@@ -15,7 +13,6 @@ use super::cli_runner::{
 use super::parser::{parse_codex_jsonl, parse_codex_login_status};
 use super::{AiProvider, ProviderPromptRequest, ProviderPromptResponse};
 
-const DEFAULT_CODEX_MODEL_ID: &str = "gpt-5.4";
 static SCHEMA_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) struct CodexProvider {
@@ -28,39 +25,25 @@ impl CodexProvider {
     }
 }
 
-pub(crate) fn codex_representative_models() -> Vec<ModelOption> {
-    let efforts = vec![
-        EffortLevel::Low,
-        EffortLevel::Medium,
-        EffortLevel::High,
-        EffortLevel::XHigh,
-    ];
-    vec![
-        ModelOption {
-            id: "gpt-5.4".to_string(),
-            label: "GPT-5.4".to_string(),
-            supported_efforts: efforts.clone(),
-        },
-        ModelOption {
-            id: "o3".to_string(),
-            label: "o3".to_string(),
-            supported_efforts: efforts.clone(),
-        },
-        ModelOption {
-            id: "codex".to_string(),
-            label: "Codex".to_string(),
-            supported_efforts: efforts,
-        },
-    ]
-}
-
-fn codex_effort_value(effort: EffortLevel) -> &'static str {
-    match effort {
-        EffortLevel::Low => "low",
-        EffortLevel::Medium => "medium",
-        EffortLevel::High => "high",
-        EffortLevel::XHigh | EffortLevel::Max => "xhigh",
-    }
+fn parse_codex_catalog(stdout: &str) -> Vec<ModelOption> {
+    let Ok(catalog) = serde_json::from_str::<serde_json::Value>(stdout) else {
+        return Vec::new();
+    };
+    catalog["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|model| model["visibility"] == "list")
+        .filter_map(|model| {
+            Some(ModelOption {
+                id: model["slug"].as_str()?.into(),
+                label: model["display_name"].as_str()?.into(),
+                supported_efforts: super::parser::parse_efforts(
+                    model.get("supported_reasoning_levels"),
+                ),
+            })
+        })
+        .collect()
 }
 
 struct TempSchemaFile {
@@ -110,7 +93,7 @@ pub(crate) fn build_codex_args(
     let model_id = request.model_id.trim();
     let effort_cfg = format!(
         "model_reasoning_effort=\"{}\"",
-        codex_effort_value(request.effort)
+        effort_label(request.effort)
     );
 
     if let Some(session_id) = request
@@ -168,7 +151,7 @@ pub(crate) fn build_codex_args(
     args.push(request.repo_path.clone());
 
     if request.allow_edits {
-        args.push("--full-auto".to_string());
+        args.extend(["--sandbox".into(), "workspace-write".into()]);
     } else {
         args.push("--sandbox".to_string());
         args.push("read-only".to_string());
@@ -199,6 +182,7 @@ impl AiProvider for CodexProvider {
             command_kind: "version",
             binary: "codex",
             args: &version_args,
+            input: None,
             current_dir: None,
         }) {
             Ok(out) => out,
@@ -222,6 +206,7 @@ impl AiProvider for CodexProvider {
             command_kind: "auth_status",
             binary: "codex",
             args: &login_args,
+            input: None,
             current_dir: None,
         }) {
             Ok(out) => out,
@@ -245,12 +230,28 @@ impl AiProvider for CodexProvider {
             ProviderAuthStatus::LoginRequired
         };
 
+        let catalog_args = ["debug", "models"].map(String::from);
+        let models = self
+            .runner
+            .run(&CliInvocation {
+                provider: AiProviderKind::Codex,
+                command_kind: "models",
+                binary: "codex",
+                args: &catalog_args,
+                input: None,
+                current_dir: None,
+            })
+            .ok()
+            .filter(|out| out.exit_code == Some(0))
+            .map(|out| parse_codex_catalog(&out.stdout))
+            .unwrap_or_default();
+        let default_model_id = models.first().map(|m| m.id.clone());
         Ok(ProviderStatus {
             provider: AiProviderKind::Codex,
             status,
             cli_version,
-            models: codex_representative_models(),
-            default_model_id: Some(DEFAULT_CODEX_MODEL_ID.to_string()),
+            models,
+            default_model_id,
         })
     }
 
@@ -288,7 +289,8 @@ impl AiProvider for CodexProvider {
                 command_kind: "execute",
                 binary: "codex",
                 args: &args,
-                current_dir: Some(Path::new(&request.repo_path)),
+                input: None,
+            current_dir: Some(Path::new(&request.repo_path)),
             })
             .map_err(|err| match err {
                 CliRunError::NotFound => AppError::ProviderUnavailable(
