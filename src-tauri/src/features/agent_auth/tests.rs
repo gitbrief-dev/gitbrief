@@ -571,7 +571,21 @@ fn manifest_start_page_builds_personal_and_org_forms_with_required_permissions()
         .contains("&quot;pull_requests&quot;:&quot;write&quot;"));
     assert!(personal
         .start_html
+        .contains("&quot;workflows&quot;:&quot;write&quot;"));
+    assert!(personal
+        .start_html
+        .contains("&quot;issues&quot;:&quot;write&quot;"));
+    assert!(personal
+        .start_html
+        .contains("&quot;actions&quot;:&quot;read&quot;"));
+    assert!(personal
+        .start_html
+        .contains("&quot;checks&quot;:&quot;read&quot;"));
+    assert!(personal
+        .start_html
         .contains("&quot;metadata&quot;:&quot;read&quot;"));
+    assert!(!personal.start_html.contains("administration"));
+    assert!(!personal.start_html.contains("secrets"));
 
     let org = build_manifest_start_page(
         45123,
@@ -1947,4 +1961,204 @@ fn organization_candidate_query_uses_the_requested_org_and_handles_empty_or_unav
     )
     .is_err());
     assert!(organization_bot_candidates("../invalid", &Catalog(Ok(String::new()))).is_err());
+}
+
+#[test]
+fn requested_token_permissions_follow_granted_installation_permissions_safely() {
+    use std::collections::BTreeMap;
+
+    use super::github_api::build_requested_token_permissions;
+
+    // 1. 従来の最小権限 App（contents + pull_requests のみ）では未付与の拡張権限を要求しない（422 回避）
+    let legacy: BTreeMap<String, String> = [
+        ("contents", "write"),
+        ("pull_requests", "write"),
+        ("metadata", "read"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    let legacy_req = build_requested_token_permissions(&legacy);
+    assert_eq!(legacy_req.len(), 2);
+    assert_eq!(legacy_req.get("contents"), Some(&"write"));
+    assert_eq!(legacy_req.get("pull_requests"), Some(&"write"));
+    assert!(!legacy_req.contains_key("workflows"));
+    assert!(!legacy_req.contains_key("issues"));
+
+    // 2. 新規作成 App（推奨権限セット）では workflows/issues/actions/checks を正しく要求する
+    let full: BTreeMap<String, String> = [
+        ("contents", "write"),
+        ("pull_requests", "write"),
+        ("workflows", "write"),
+        ("issues", "write"),
+        ("actions", "read"),
+        ("checks", "read"),
+        ("metadata", "read"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    let full_req = build_requested_token_permissions(&full);
+    assert_eq!(full_req.get("contents"), Some(&"write"));
+    assert_eq!(full_req.get("pull_requests"), Some(&"write"));
+    assert_eq!(full_req.get("workflows"), Some(&"write"));
+    assert_eq!(full_req.get("issues"), Some(&"write"));
+    assert_eq!(full_req.get("actions"), Some(&"read"));
+    assert_eq!(full_req.get("checks"), Some(&"read"));
+    assert_eq!(full_req.len(), 6);
+
+    // 3. 過剰な権限が App に付いていても actions/checks は read に抑え、administration/secrets 等は一切要求しない
+    let over_privileged: BTreeMap<String, String> = [
+        ("contents", "write"),
+        ("pull_requests", "write"),
+        ("workflows", "write"),
+        ("actions", "write"),
+        ("checks", "write"),
+        ("administration", "write"),
+        ("secrets", "write"),
+        ("deployments", "write"),
+        ("issues", "read"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    let capped_req = build_requested_token_permissions(&over_privileged);
+    assert_eq!(capped_req.get("workflows"), Some(&"write"));
+    assert_eq!(capped_req.get("actions"), Some(&"read"));
+    assert_eq!(capped_req.get("checks"), Some(&"read"));
+    assert!(!capped_req.contains_key("issues"));
+    assert!(!capped_req.contains_key("administration"));
+    assert!(!capped_req.contains_key("secrets"));
+    assert!(!capped_req.contains_key("deployments"));
+}
+
+#[test]
+fn acquire_installation_token_requests_workflows_only_when_granted_on_installation() {
+    use std::collections::BTreeMap;
+
+    let guard = TempDirGuard::new("token-perms-negotiation");
+    let paths = guard.paths();
+    let keypair = generate_test_rsa_key();
+    let store =
+        SystemSecretStore::with_os_backend(&paths, Box::new(FailingOsSecretBackend { kind: None }));
+    let cache = TokenCache::new();
+    let storage = store
+        .store_private_key("99100", &keypair.pkcs8_pem)
+        .unwrap();
+
+    let cfg = AgentBotConfig {
+        app_id: Some("99100".to_string()),
+        app_slug: Some("gitbrief-agent".to_string()),
+        bot_actor_login: Some("gitbrief-agent[bot]".to_string()),
+        key_storage: Some(storage),
+        ..AgentBotConfig::default()
+    };
+    cfg.save(&paths).unwrap();
+
+    let api = MockGitHubAppApi::new(MockGitHubAppApiState {
+        repo_installation: Some(Ok(AgentBotInstallation {
+            installation_id: "777001".to_string(),
+            account_login: "gitbrief-dev".to_string(),
+            account_type: "Organization".to_string(),
+            scope: BotInstallationScope::AllRepositories,
+            html_url: None,
+        })),
+        repo_installation_permissions: [
+            ("contents", "write"),
+            ("pull_requests", "write"),
+            ("workflows", "write"),
+            ("issues", "write"),
+            ("actions", "read"),
+            ("checks", "read"),
+            ("metadata", "read"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect(),
+        access_token_queue: VecDeque::from([
+            Ok(GitHubInstallationAccessToken {
+                token: "ghs_with_workflows".to_string(),
+                expires_at: "2026-04-20T01:00:00Z".to_string(),
+                permissions: vec![
+                    "actions: read".to_string(),
+                    "checks: read".to_string(),
+                    "contents: write".to_string(),
+                    "issues: write".to_string(),
+                    "metadata: read".to_string(),
+                    "pull_requests: write".to_string(),
+                    "workflows: write".to_string(),
+                ],
+            }),
+            Ok(GitHubInstallationAccessToken {
+                token: "ghs_legacy_only".to_string(),
+                expires_at: "2026-04-20T02:00:00Z".to_string(),
+                permissions: vec![
+                    "contents: write".to_string(),
+                    "metadata: read".to_string(),
+                    "pull_requests: write".to_string(),
+                ],
+            }),
+        ]),
+        ..MockGitHubAppApiState::default()
+    });
+
+    let ctx = AgentAuthContext {
+        paths: &paths,
+        secret_store: &store,
+        cache: &cache,
+        api: &api,
+    };
+
+    let (issued_full, _) =
+        acquire_installation_token_at(&ctx, "gitbrief-dev", "gitbrief", true, 1_776_643_200)
+            .unwrap();
+    assert!(issued_full
+        .permissions
+        .iter()
+        .any(|p| p == "workflows: write"));
+    let requested_full = api
+        .state
+        .lock()
+        .unwrap()
+        .last_token_permissions_requested
+        .clone()
+        .unwrap();
+    assert_eq!(
+        requested_full,
+        BTreeMap::from([
+            ("actions".to_string(), "read".to_string()),
+            ("checks".to_string(), "read".to_string()),
+            ("contents".to_string(), "write".to_string()),
+            ("issues".to_string(), "write".to_string()),
+            ("pull_requests".to_string(), "write".to_string()),
+            ("workflows".to_string(), "write".to_string()),
+        ])
+    );
+
+    // 既存 App（workflows 未付与）へ切り替えた場合は contents + pull_requests のみ要求する
+    api.state.lock().unwrap().repo_installation_permissions = BTreeMap::from([
+        ("contents".to_string(), "write".to_string()),
+        ("pull_requests".to_string(), "write".to_string()),
+    ]);
+    let (issued_legacy, _) =
+        acquire_installation_token_at(&ctx, "gitbrief-dev", "gitbrief", true, 1_776_643_210)
+            .unwrap();
+    assert!(!issued_legacy
+        .permissions
+        .iter()
+        .any(|p| p == "workflows: write"));
+    let requested_legacy = api
+        .state
+        .lock()
+        .unwrap()
+        .last_token_permissions_requested
+        .clone()
+        .unwrap();
+    assert_eq!(
+        requested_legacy,
+        BTreeMap::from([
+            ("contents".to_string(), "write".to_string()),
+            ("pull_requests".to_string(), "write".to_string()),
+        ])
+    );
 }

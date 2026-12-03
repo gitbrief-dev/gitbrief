@@ -127,6 +127,10 @@ struct GitHubAppManifestHookAttributes<'a> {
 struct GitHubAppManifestPermissions<'a> {
     contents: &'a str,
     pull_requests: &'a str,
+    workflows: &'a str,
+    issues: &'a str,
+    actions: &'a str,
+    checks: &'a str,
     metadata: &'a str,
 }
 
@@ -195,6 +199,10 @@ pub(crate) fn build_manifest_start_page(
         default_permissions: GitHubAppManifestPermissions {
             contents: "write",
             pull_requests: "write",
+            workflows: "write",
+            issues: "write",
+            actions: "read",
+            checks: "read",
             metadata: "read",
         },
         default_events: [],
