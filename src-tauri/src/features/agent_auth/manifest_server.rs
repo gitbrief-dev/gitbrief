@@ -1,6 +1,6 @@
 use std::collections::HashMap;
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -16,7 +16,10 @@ use super::store::{AgentAuthPaths, AgentBotConfig, SecretStore, TokenCache};
 const MANIFEST_APP_HOME_URL: &str = "https://github.com/gitbrief-dev/gitbrief";
 const DEFAULT_MANIFEST_APP_NAME: &str = "GitBrief Agent Bot";
 const DEFAULT_SETUP_TIMEOUT: Duration = Duration::from_secs(600);
-const MAX_HTTP_REQUEST_BYTES: usize = 16 * 1024;
+const MAX_REQUEST_LINE_BYTES: usize = 8 * 1024;
+const MAX_HEADER_DRAIN_BYTES: usize = 128 * 1024;
+const MAX_PENDING_CONNECTIONS: usize = 16;
+const IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(3);
 
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 static ACTIVE_SESSION: OnceLock<Mutex<Option<ActiveManifestSession>>> = OnceLock::new();
@@ -292,6 +295,7 @@ where
     }
 
     let started = Instant::now();
+    let mut pending: Vec<PendingConnection> = Vec::new();
     loop {
         if session_guard.cancelled.load(Ordering::Acquire)
             || external_cancel
@@ -309,29 +313,165 @@ where
             ));
         }
 
-        match listener.accept() {
-            Ok((mut stream, _addr)) => {
-                if let Some(outcome) = handle_http_connection(
-                    &mut stream,
-                    &prepared,
-                    ctx.api,
-                    ctx.paths,
-                    ctx.secret_store,
-                    ctx.cache,
-                ) {
-                    return outcome;
+        let mut made_progress = false;
+        while pending.len() < MAX_PENDING_CONNECTIONS {
+            match listener.accept() {
+                Ok((stream, _addr)) => {
+                    if let Err(err) = stream.set_nonblocking(true) {
+                        tracing::warn!(
+                            error = %err,
+                            "failed to configure non-blocking mode on manifest callback socket"
+                        );
+                        continue;
+                    }
+                    pending.push(PendingConnection {
+                        stream,
+                        buf: Vec::new(),
+                        accepted_at: Instant::now(),
+                    });
+                    made_progress = true;
+                }
+                Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    return Err(AppError::IoError(format!(
+                        "Manifest コールバック待受中にエラーが発生しました: {err}"
+                    )));
                 }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(40));
+        }
+
+        let mut next_pending = Vec::with_capacity(pending.len());
+        for mut conn in pending {
+            match poll_pending_connection(&mut conn) {
+                ConnectionReadState::NeedMore(progressed) => {
+                    if progressed {
+                        made_progress = true;
+                    }
+                    next_pending.push(conn);
+                }
+                ConnectionReadState::EmptyOrIdle => {
+                    tracing::debug!(
+                        elapsed_ms = conn.accepted_at.elapsed().as_millis() as u64,
+                        "closed idle or empty manifest callback connection without error"
+                    );
+                    made_progress = true;
+                }
+                ConnectionReadState::Malformed(reason) => {
+                    tracing::warn!(
+                        reason,
+                        bytes_read = conn.buf.len(),
+                        "rejected malformed HTTP request line on manifest callback server"
+                    );
+                    let _ = write_html_response(
+                        &mut conn.stream,
+                        400,
+                        "Bad Request",
+                        "<h1>Bad Request</h1>",
+                    );
+                    made_progress = true;
+                }
+                ConnectionReadState::Ready { method, target } => {
+                    made_progress = true;
+                    if let Some(outcome) = dispatch_http_request(
+                        &mut conn.stream,
+                        &method,
+                        &target,
+                        &prepared,
+                        ctx.api,
+                        ctx.paths,
+                        ctx.secret_store,
+                        ctx.cache,
+                    ) {
+                        return outcome;
+                    }
+                }
             }
-            Err(err) => {
-                return Err(AppError::IoError(format!(
-                    "Manifest コールバック待受中にエラーが発生しました: {err}"
-                )));
+        }
+        pending = next_pending;
+
+        if !made_progress {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+struct PendingConnection {
+    stream: TcpStream,
+    buf: Vec<u8>,
+    accepted_at: Instant,
+}
+
+enum ConnectionReadState {
+    NeedMore(bool),
+    EmptyOrIdle,
+    Malformed(&'static str),
+    Ready { method: String, target: String },
+}
+
+fn poll_pending_connection(conn: &mut PendingConnection) -> ConnectionReadState {
+    let mut chunk = [0_u8; 2048];
+    let mut progressed = false;
+
+    loop {
+        if let Some(line_end) = conn.buf.iter().position(|&b| b == b'\n') {
+            return match parse_http_request_line(&conn.buf[..line_end]) {
+                Ok((method, target)) => ConnectionReadState::Ready { method, target },
+                Err(reason) => ConnectionReadState::Malformed(reason),
+            };
+        }
+
+        if conn.buf.len() >= MAX_REQUEST_LINE_BYTES {
+            return ConnectionReadState::Malformed("request_line_too_long");
+        }
+
+        let remaining = MAX_REQUEST_LINE_BYTES - conn.buf.len();
+        let to_read = remaining.min(chunk.len());
+        match conn.stream.read(&mut chunk[..to_read]) {
+            Ok(0) => {
+                if conn.buf.is_empty() {
+                    return ConnectionReadState::EmptyOrIdle;
+                }
+                return match parse_http_request_line(&conn.buf) {
+                    Ok((method, target)) => ConnectionReadState::Ready { method, target },
+                    Err(reason) => ConnectionReadState::Malformed(reason),
+                };
+            }
+            Ok(n) => {
+                conn.buf.extend_from_slice(&chunk[..n]);
+                progressed = true;
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+            Err(_) => {
+                if conn.buf.is_empty() {
+                    return ConnectionReadState::EmptyOrIdle;
+                }
+                return ConnectionReadState::Malformed("socket_read_error");
             }
         }
     }
+
+    if conn.accepted_at.elapsed() >= IDLE_CONNECTION_TIMEOUT {
+        if conn.buf.is_empty() {
+            return ConnectionReadState::EmptyOrIdle;
+        }
+        return ConnectionReadState::Malformed("incomplete_request_line_timeout");
+    }
+
+    ConnectionReadState::NeedMore(progressed)
+}
+
+pub(crate) fn parse_http_request_line(raw_line: &[u8]) -> Result<(String, String), &'static str> {
+    let trimmed_bytes = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+    let line = std::str::from_utf8(trimmed_bytes).map_err(|_| "non_utf8_request_line")?;
+    let mut parts = line.split_whitespace();
+    let method = parts.next().ok_or("missing_method")?.to_string();
+    let target = parts.next().ok_or("missing_target")?.to_string();
+    if method.is_empty() || target.is_empty() {
+        return Err("empty_method_or_target");
+    }
+    Ok((method, target))
 }
 
 pub(crate) fn run_manifest_setup_default_timeout<F>(
@@ -353,26 +493,18 @@ where
     )
 }
 
-fn handle_http_connection(
+#[allow(clippy::too_many_arguments)]
+fn dispatch_http_request(
     stream: &mut TcpStream,
+    method: &str,
+    target: &str,
     prepared: &PreparedManifestHtml,
     api: &dyn GitHubAppApi,
     paths: &dyn AgentAuthPaths,
     secret_store: &dyn SecretStore,
     cache: &TokenCache,
 ) -> Option<Result<GitHubAppManifestConversion, AppError>> {
-    let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-
-    let request_line = match read_http_request_target(stream) {
-        Ok(target) => target,
-        Err(_) => {
-            let _ = write_html_response(stream, 400, "Bad Request", "<h1>Bad Request</h1>");
-            return None;
-        }
-    };
-
-    let (method, target) = request_line;
+    drain_incoming_nonblocking(stream);
     if method != "GET" {
         let _ = write_html_response(
             stream,
@@ -383,7 +515,7 @@ fn handle_http_connection(
         return None;
     }
 
-    let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
     match path {
         "/start" => {
             let _ = write_html_response(stream, 200, "OK", &prepared.start_html);
@@ -544,25 +676,20 @@ fn persist_converted_app(
     config.save(paths)
 }
 
-fn read_http_request_target(stream: &mut TcpStream) -> Result<(String, String), ()> {
-    let mut buf = [0_u8; MAX_HTTP_REQUEST_BYTES];
-    let mut filled = 0usize;
-    loop {
-        let read = stream.read(&mut buf[filled..]).map_err(|_| ())?;
-        if read == 0 {
-            break;
-        }
-        filled += read;
-        if buf[..filled].windows(4).any(|w| w == b"\r\n\r\n") || filled >= buf.len() {
-            break;
+fn drain_incoming_nonblocking(stream: &mut TcpStream) {
+    if stream.set_nonblocking(true).is_err() {
+        return;
+    }
+    let mut discard = [0_u8; 4096];
+    let mut drained = 0usize;
+    while drained < MAX_HEADER_DRAIN_BYTES {
+        match stream.read(&mut discard) {
+            Ok(0) => break,
+            Ok(n) => drained += n,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
         }
     }
-    let raw = std::str::from_utf8(&buf[..filled]).map_err(|_| ())?;
-    let first_line = raw.lines().next().ok_or(())?;
-    let mut parts = first_line.split_whitespace();
-    let method = parts.next().ok_or(())?.to_string();
-    let target = parts.next().ok_or(())?.to_string();
-    Ok((method, target))
 }
 
 fn write_html_response(
@@ -571,6 +698,9 @@ fn write_html_response(
     reason: &str,
     body: &str,
 ) -> std::io::Result<()> {
+    drain_incoming_nonblocking(stream);
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
     let bytes = body.as_bytes();
     let header = format!(
         "HTTP/1.1 {status_code} {reason}\r\n\
@@ -583,7 +713,9 @@ fn write_html_response(
     );
     stream.write_all(header.as_bytes())?;
     stream.write_all(bytes)?;
-    stream.flush()
+    stream.flush()?;
+    let _ = stream.shutdown(Shutdown::Write);
+    Ok(())
 }
 
 fn render_status_html(title: &str, message: &str, ok: bool) -> String {
