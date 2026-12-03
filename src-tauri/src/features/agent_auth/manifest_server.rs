@@ -491,20 +491,36 @@ fn handle_callback(
 fn persist_converted_app(
     paths: &dyn AgentAuthPaths,
     secret_store: &dyn SecretStore,
-    cache: &TokenCache,
+    _cache: &TokenCache,
     api: &dyn GitHubAppApi,
     conversion: &GitHubAppManifestConversion,
 ) -> Result<(), AppError> {
     let mut config = AgentBotConfig::load(paths)?;
-    if let Some(old_id) = config.app_id.as_deref() {
-        if old_id != conversion.id {
-            let _ = secret_store.delete_private_key(old_id);
+    if config
+        .app_id
+        .as_ref()
+        .is_some_and(|id| id != &conversion.id)
+    {
+        return Err(AppError::GitError(
+            "この導入先には別の App が登録されています。".into(),
+        ));
+    }
+
+    if let (Some(expected), Some(actual)) =
+        (paths.organization(), conversion.owner_login.as_deref())
+    {
+        if !expected.eq_ignore_ascii_case(actual) {
+            return Err(AppError::GitError(
+                "GitHub が返した App 所有者と導入先が一致しません。".into(),
+            ));
         }
     }
-    cache.clear_all(paths)?;
-
     let storage_backend = secret_store.store_private_key(&conversion.id, &conversion.pem)?;
     let slug = conversion.slug.clone();
+    config.registered_owner = conversion
+        .owner_login
+        .clone()
+        .or_else(|| paths.organization().map(str::to_owned));
     config.app_id = Some(conversion.id.clone());
     config.app_slug = Some(slug.clone());
     config.bot_actor_login = Some(format!("{slug}[bot]"));
@@ -637,8 +653,9 @@ fn hex_val(byte: u8) -> Option<u8> {
     }
 }
 
-fn validate_org_login(org: &str) -> Result<(), AppError> {
-    if org.len() > 39
+pub(super) fn validate_org_login(org: &str) -> Result<(), AppError> {
+    if org.is_empty()
+        || org.len() > 39
         || org.starts_with('-')
         || org.ends_with('-')
         || !org.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')

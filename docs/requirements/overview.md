@@ -50,3 +50,5 @@
 - **Phase 5 / v0.3.0（Issue #10・完了）**: AI 時代の自己 PR / 自己 Approve デッドロック解消（「パターン A＋案 2＋自己 PR ガード」）。GitHub App Manifest 1 クリック作成＆ All repositories 対応、OS キーチェーン / `0600` フォールバック秘密鍵保護・短期 Installation Token 自動再発行（3 日超の長期タスク・アプリ終了後も継続）、3 大 AI CLI（Gemini / Antigravity `agy`・Swarm・Teamwork / Claude Code `claude` / OpenAI Codex CLI `codex`）向け `PreToolUse` フック統合・Tauri/GTK 初期化前ヘッドレス `gitbrief agent-auth` 分岐・`auto_rewrite` / `block_ai_push` ポリシー、アプリ内 Bot Push / Bot PR 作成（音声整形対応）、PR 作成者判定による Bot 作成 PR の Approve 解禁＆自己 PR 時 Approve 無効化＋「確認済みコメントを投稿して Merge」安全ガード
 
 モードとモデルの組み合わせは、実行に使用する公式 CLI が返すモデル候補と対応強度に合わせる。Bot のインストール確認は OS の既定ブラウザで行う。
+
+個人と Organization は、それぞれの所有する非公開 GitHub App を同じ端末から利用できる。組織名は所属一覧から選び、登録・再開・管理を同じ設定画面から行う。組織の追加や連携解除は、その組織の App と鍵を対象にする。

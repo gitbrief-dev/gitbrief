@@ -68,13 +68,15 @@ export const commands = {
 	stopAndTranscribeVoice: (recordingId: string, initialPrompt: string | null, options?: InvokeOptions) => __TAURI_INVOKE<TranscriptionResult_Serialize>("stop_and_transcribe_voice", { recordingId, initialPrompt }, options),
 	cancelVoiceRecording: (recordingId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("cancel_voice_recording", { recordingId }, options),
 	getAgentBotStatus: (options?: InvokeOptions) => __TAURI_INVOKE<AgentBotStatus_Serialize>("get_agent_bot_status", undefined, options),
+	getAccountBotStatus: (organization: string | null, repoPath: string | null, refresh: boolean, options?: InvokeOptions) => __TAURI_INVOKE<AgentBotStatus_Serialize>("get_account_bot_status", { organization, repoPath, refresh }, options),
+	listBotAccounts: (repoPath: string | null, options?: InvokeOptions) => __TAURI_INVOKE<BotAccounts_Serialize>("list_bot_accounts", { repoPath }, options),
 	/**  Open the installation flow for a GitHub App without accepting an arbitrary external URL. */
 	openAgentInstallation: (url: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("open_agent_installation", { url }, options),
 	refreshAgentBotStatus: (options?: InvokeOptions) => __TAURI_INVOKE<AgentBotStatus_Serialize>("refresh_agent_bot_status", undefined, options),
 	startGithubAppManifestSetup: (request: StartManifestSetupRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<AgentBotStatus_Serialize>("start_github_app_manifest_setup", { request }, options),
 	cancelGithubAppManifestSetup: (options?: InvokeOptions) => __TAURI_INVOKE<null>("cancel_github_app_manifest_setup", undefined, options),
-	registerGithubAppManual: (request: RegisterManualAppRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<AgentBotStatus_Serialize>("register_github_app_manual", { request }, options),
-	disconnectAgentBot: (options?: InvokeOptions) => __TAURI_INVOKE<AgentBotStatus_Serialize>("disconnect_agent_bot", undefined, options),
+	registerGithubAppManual: (organization: string | null, request: RegisterManualAppRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<AgentBotStatus_Serialize>("register_github_app_manual", { organization, request }, options),
+	disconnectAgentBot: (organization: string | null, options?: InvokeOptions) => __TAURI_INVOKE<AgentBotStatus_Serialize>("disconnect_agent_bot", { organization }, options),
 	testAgentBotToken: (request: TestAgentBotTokenRequest, options?: InvokeOptions) => __TAURI_INVOKE<TestAgentBotTokenResult_Serialize>("test_agent_bot_token", { request }, options),
 	installAgentCliHooks: (request: InstallCliHooksRequest, options?: InvokeOptions) => __TAURI_INVOKE<AgentBotStatus_Serialize>("install_agent_cli_hooks", { request }, options),
 	uninstallAgentCliHooks: (request: UninstallCliHooksRequest, options?: InvokeOptions) => __TAURI_INVOKE<AgentBotStatus_Serialize>("uninstall_agent_cli_hooks", { request }, options),
@@ -146,7 +148,26 @@ export type AiProviderKind =
 
 export type AppError = { code: "repo_not_found"; message: string } | { code: "git_error"; message: string } | { code: "invalid_revision"; message: string } | { code: "provider_unavailable"; message: string } | { code: "not_implemented"; message: string } | { code: "io_error"; message: string };
 
+export type BotAccounts = BotAccounts_Serialize | BotAccounts_Deserialize;
+
+export type BotAccounts_Deserialize = {
+	personal_login: string,
+	organizations: BotOrganization[],
+	repository_owner?: string | null,
+};
+
+export type BotAccounts_Serialize = {
+	personal_login: string,
+	organizations: BotOrganization[],
+	repository_owner: string | null,
+};
+
 export type BotInstallationScope = "unknown" | "all_repositories" | "selected_repositories";
+
+export type BotOrganization = {
+	login: string,
+	role: string,
+};
 
 export type BriefingGenerationMode = "on_demand" | "eager_all";
 

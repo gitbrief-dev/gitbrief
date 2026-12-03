@@ -427,11 +427,11 @@ export async function invokeCancelManifestSetup(): Promise<null> {
 export async function invokeRegisterManualApp(
   request: RegisterManualAppRequest,
 ): Promise<AgentBotStatus> {
-  return commands.registerGithubAppManual(request);
+  return commands.registerGithubAppManual(null, request);
 }
 
 export async function invokeDisconnectAgentBot(): Promise<AgentBotStatus> {
-  return commands.disconnectAgentBot();
+  return commands.disconnectAgentBot(null);
 }
 
 export async function invokeTestAgentBotToken(repoPath: string): Promise<TestAgentBotTokenResult> {

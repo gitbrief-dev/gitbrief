@@ -655,6 +655,7 @@ fn manifest_server_verifies_csrf_state_exchanges_code_and_supports_cancel() {
     // 2. Complete valid state -> code exchange -> secret stored
     let api_ok = Arc::new(MockGitHubAppApi::new(MockGitHubAppApiState {
         manifest_conversion: Some(Ok(GitHubAppManifestConversion {
+            owner_login: None,
             id: "654321".to_string(),
             slug: "gitbrief-bot-test".to_string(),
             html_url: "https://github.com/apps/gitbrief-bot-test".to_string(),
@@ -1143,6 +1144,8 @@ fn headless_cli_status_test_and_run_inject_env_and_never_leak_token() {
     let cache = TokenCache::new();
     let api = MockGitHubAppApi::new(MockGitHubAppApiState {
         app_info: Some(Ok(GitHubAppInfo {
+            organization_owned: false,
+            owner_login: None,
             id: "10101".to_string(),
             slug: "gitbrief-agent".to_string(),
             html_url: "https://github.com/apps/gitbrief-agent".to_string(),
@@ -1265,6 +1268,8 @@ fn manual_registration_disconnect_policy_and_validation_guards_work() {
     let cache = TokenCache::new();
     let api = MockGitHubAppApi::new(MockGitHubAppApiState {
         app_info: Some(Ok(GitHubAppInfo {
+            organization_owned: false,
+            owner_login: None,
             id: "20202".to_string(),
             slug: "manual-bot".to_string(),
             html_url: "https://github.com/apps/manual-bot".to_string(),
@@ -1474,4 +1479,132 @@ fn headless_cli_run_retries_once_on_401_and_pr_validation_rejects_invalid_inputs
     )
     .expect_err("head == base must fail");
     assert!(same_branch_err.to_string().contains("同じ"));
+}
+
+#[test]
+fn repo_owner_selects_distinct_profiles_and_tokens_and_keeps_the_personal_key() {
+    use super::accounts::AccountPaths;
+    let guard = TempDirGuard::new("owner-profiles");
+    let base = guard.paths();
+    let cache = TokenCache::new();
+    let store =
+        SystemSecretStore::with_os_backend(&base, Box::new(FailingOsSecretBackend { kind: None }));
+    let api = MockGitHubAppApi::new(MockGitHubAppApiState::default());
+    let personal = AgentBotConfig {
+        registered_owner: Some("sample-user".into()),
+        app_id: Some("10".into()),
+        viewer_login: Some("sample-user".into()),
+        ..Default::default()
+    };
+    personal.save(&base).unwrap();
+    let personal_key = generate_test_rsa_key();
+    store
+        .store_private_key("10", &personal_key.pkcs8_pem)
+        .unwrap();
+    for (login, id) in [("sample-org", "20"), ("another-org", "30")] {
+        let paths = AccountPaths::new(&base, Some(login)).unwrap();
+        AgentBotConfig {
+            registered_owner: Some(login.into()),
+            app_id: Some(id.into()),
+            ..Default::default()
+        }
+        .save(&paths)
+        .unwrap();
+    }
+    for (owner, id) in [
+        ("sample-user", "10"),
+        ("Sample-Org", "20"),
+        ("another-org", "30"),
+    ] {
+        let key = super::github_api::repo_token_cache_key(id, owner, "example");
+        cache
+            .store_token(
+                &base,
+                &key,
+                super::store::CachedInstallationToken {
+                    app_id: id.into(),
+                    installation_id: id.into(),
+                    repo_slug: format!("{owner}/example"),
+                    token: format!("fixture-{id}"),
+                    expires_at: "2099-01-01T00:00:00Z".into(),
+                    expires_at_unix: 4070908800,
+                    permissions: vec![],
+                },
+            )
+            .unwrap();
+        let ctx = AgentAuthContext {
+            paths: &base,
+            secret_store: &store,
+            cache: &cache,
+            api: &api,
+        };
+        let (issued, _) =
+            acquire_installation_token_at(&ctx, owner, "example", false, 100).unwrap();
+        assert_eq!(issued.app_id, id);
+    }
+    let org = AccountPaths::new(&base, Some("sample-org")).unwrap();
+    super::disconnect_agent_bot_with_deps(&org, &store, &cache, &api, "gitbrief").unwrap();
+    assert_eq!(
+        AgentBotConfig::load(&base).unwrap().app_id.as_deref(),
+        Some("10")
+    );
+    assert!(store
+        .load_private_key("10", Some(KeyStorageBackend::ProtectedLocalFile))
+        .unwrap()
+        .is_some());
+    assert!(cache
+        .get_valid_token_at(
+            &base,
+            &super::github_api::repo_token_cache_key("30", "another-org", "example"),
+            100
+        )
+        .is_some());
+    assert!(AccountPaths::new(&base, Some("../other")).is_err());
+    let unknown = AccountPaths::for_owner(&base, "not-registered").unwrap();
+    assert!(AgentBotConfig::load(&unknown).unwrap().app_id.is_none());
+}
+
+#[test]
+fn migrates_existing_organization_registration_by_app_owner_and_preserves_key() {
+    use super::accounts::{migrate_legacy_account, AccountPaths};
+    let guard = TempDirGuard::new("migrate-old-organization");
+    let paths = guard.paths();
+    let keypair = generate_test_rsa_key();
+    let store =
+        SystemSecretStore::with_os_backend(&paths, Box::new(FailingOsSecretBackend { kind: None }));
+    let storage = store.store_private_key("909", &keypair.pkcs8_pem).unwrap();
+    AgentBotConfig {
+        app_id: Some("909".into()),
+        viewer_login: Some("human".into()),
+        key_storage: Some(storage),
+        policy: HookExecutionPolicy::BlockAiPush,
+        ..Default::default()
+    }
+    .save(&paths)
+    .unwrap();
+    let api = MockGitHubAppApi::new(MockGitHubAppApiState {
+        app_info: Some(Ok(GitHubAppInfo {
+            owner_login: Some("First-Org".into()),
+            organization_owned: true,
+            id: "909".into(),
+            slug: "existing".into(),
+            html_url: "https://github.com/apps/existing".into(),
+        })),
+        ..Default::default()
+    });
+    for _ in 0..2 {
+        migrate_legacy_account(&paths, &store, &api).unwrap();
+    }
+    let org = AccountPaths::for_owner(&paths, "first-org").unwrap();
+    assert_eq!(
+        AgentBotConfig::load(&org).unwrap().app_id.as_deref(),
+        Some("909")
+    );
+    assert!(store
+        .load_private_key("909", Some(storage))
+        .unwrap()
+        .is_some());
+    let global = AgentBotConfig::load(&paths).unwrap();
+    assert!(global.app_id.is_none());
+    assert_eq!(global.policy, HookExecutionPolicy::BlockAiPush);
 }

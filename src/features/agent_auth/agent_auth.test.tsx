@@ -424,8 +424,8 @@ describe("AgentBotSetupModal & CreateBotPrModal SSR rendering", () => {
     expect(unconfiguredHtml).toContain('data-testid="agent-bot-non-tauri-notice"');
     expect(unconfiguredHtml).toContain(NON_TAURI_AGENT_AUTH_GUIDANCE);
     expect(unconfiguredHtml).toContain("未設定");
-    expect(unconfiguredHtml).toContain("1クリック GitHub App 作成 (Manifest)");
-    expect(unconfiguredHtml).toContain("All repositories 導入・確認");
+    expect(unconfiguredHtml).toContain("個人アカウントに導入");
+    expect(unconfiguredHtml).not.toContain("管理画面を開く");
     expect(unconfiguredHtml).toContain("手動 App ID / PEM 登録");
     expect(unconfiguredHtml).toContain("3環境まとめて導入 / 更新");
     // All 3 AI CLIs and their config file paths

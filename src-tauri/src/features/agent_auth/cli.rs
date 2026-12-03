@@ -13,7 +13,7 @@ use crate::contracts::{AgentCliClient, AppError};
 use super::github_api::{
     acquire_installation_token, AgentAuthContext, GitHubAppApi, ReqwestGitHubAppApi,
 };
-use super::integrations::{evaluate_hook_stdin, parse_client_flag, split_shell_segments};
+use super::integrations::{parse_client_flag, split_shell_segments};
 use super::store::{
     global_token_cache, redact_secrets, AgentAuthPaths, AgentBotConfig, DefaultAgentAuthPaths,
     SecretStore, SystemSecretStore, TokenCache,
@@ -238,24 +238,50 @@ fn cmd_hook(
         }
     };
 
-    let config = AgentBotConfig::load(paths).unwrap_or_default();
-    let bot_key_available = config
+    let parsed = serde_json::from_str::<serde_json::Value>(&stdin_data).unwrap_or_default();
+    let client =
+        explicit_client.unwrap_or_else(|| super::integrations::detect_client_from_payload(&parsed));
+    let Some(command) = super::integrations::extract_command_from_payload(&parsed, client) else {
+        let _ = writeln!(stdout, "{{}}");
+        return 0;
+    };
+    if super::integrations::classify_shell_command(&command)
+        == super::integrations::CommandInterception::Ignore
+    {
+        let _ = writeln!(stdout, "{{}}");
+        return 0;
+    }
+    let cwd = parsed
+        .pointer("/tool_input/workdir")
+        .or_else(|| parsed.pointer("/toolCall/args/Cwd"))
+        .or_else(|| parsed.get("cwd"))
+        .and_then(|s| s.as_str())
+        .map(Path::new);
+    let global = AgentBotConfig::load(paths).unwrap_or_default();
+    let mut config = match resolve_run_owner_repo(cwd, &RunCommandSpec::Shell(command.clone())) {
+        Ok((owner, _)) => super::accounts::AccountPaths::for_owner(paths, &owner)
+            .and_then(|account| AgentBotConfig::load(&account))
+            .unwrap_or_default(),
+        Err(_) => global.clone(),
+    };
+    config.policy = global.policy;
+    let key_available = config
         .app_id
         .as_deref()
-        .and_then(|app_id| {
+        .and_then(|id| {
             secret_store
-                .load_private_key(app_id, config.key_storage)
+                .load_private_key(id, config.key_storage)
                 .ok()
                 .flatten()
         })
         .is_some();
-
-    let output = evaluate_hook_stdin(
-        &stdin_data,
-        explicit_client,
+    let output = super::integrations::evaluate_hook_command(
+        client,
+        &command,
         exe_path,
+        cwd,
         &config,
-        bot_key_available,
+        key_available,
     );
     let serialized = serde_json::to_string(&output).unwrap_or_else(|_| "{}".to_string());
     let _ = writeln!(stdout, "{serialized}");
@@ -507,15 +533,15 @@ fn resolve_run_owner_repo(
     explicit_cwd: Option<&Path>,
     cmd_spec: &RunCommandSpec,
 ) -> Result<(String, String), AppError> {
+    if let Some(pair) = extract_repo_slug_from_gh_args(cmd_spec) {
+        return Ok(pair);
+    }
     let mut candidate_dirs: Vec<PathBuf> = Vec::new();
     let base_dir = explicit_cwd
         .map(Path::to_path_buf)
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
 
-    if let Some(dir) = explicit_cwd {
-        candidate_dirs.push(dir.to_path_buf());
-    }
     for hint_dir in extract_dir_hints_from_command(cmd_spec) {
         if hint_dir.is_absolute() {
             candidate_dirs.push(hint_dir);
@@ -531,10 +557,6 @@ fn resolve_run_owner_repo(
             Ok((_root, _remote, owner, repo)) => return Ok((owner, repo)),
             Err(err) => last_err = Some(err),
         }
-    }
-
-    if let Some((owner, repo)) = extract_repo_slug_from_gh_args(cmd_spec) {
-        return Ok((owner, repo));
     }
 
     Err(last_err.unwrap_or_else(|| {

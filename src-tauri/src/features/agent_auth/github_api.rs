@@ -21,6 +21,7 @@ const GH_VIEWER_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 pub(crate) struct GitHubAppManifestConversion {
+    pub owner_login: Option<String>,
     pub id: String,
     pub slug: String,
     pub html_url: String,
@@ -40,6 +41,8 @@ impl fmt::Debug for GitHubAppManifestConversion {
 
 #[derive(Debug, Clone)]
 pub(crate) struct GitHubAppInfo {
+    pub organization_owned: bool,
+    pub owner_login: Option<String>,
     pub id: String,
     pub slug: String,
     pub html_url: String,
@@ -245,6 +248,7 @@ impl GitHubAppApi for ReqwestGitHubAppApi {
             .unwrap_or_else(|| format!("https://github.com/apps/{slug}"));
         let pem = normalize_required_field(Some(raw.pem), "pem")?;
         Ok(GitHubAppManifestConversion {
+            owner_login: raw.owner.and_then(|o| o.login),
             id,
             slug,
             html_url,
@@ -262,7 +266,14 @@ impl GitHubAppApi for ReqwestGitHubAppApi {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("https://github.com/apps/{slug}"));
-        Ok(GitHubAppInfo { id, slug, html_url })
+        Ok(GitHubAppInfo {
+            id,
+            slug,
+            html_url,
+            organization_owned: raw.owner.as_ref().and_then(|a| a.account_type.as_deref())
+                == Some("Organization"),
+            owner_login: raw.owner.and_then(|a| a.login),
+        })
     }
 
     fn list_installations(&self, jwt: &str) -> Result<Vec<AgentBotInstallation>, GitHubApiError> {
@@ -433,6 +444,7 @@ pub(crate) fn fetch_viewer_login_via_gh() -> Option<String> {
 
 #[derive(Deserialize)]
 struct RawManifestConversion {
+    owner: Option<RawInstallationAccount>,
     id: serde_json::Value,
     slug: Option<String>,
     html_url: Option<String>,
@@ -441,6 +453,7 @@ struct RawManifestConversion {
 
 #[derive(Deserialize)]
 struct RawAppInfo {
+    owner: Option<RawInstallationAccount>,
     id: serde_json::Value,
     slug: Option<String>,
     html_url: Option<String>,
@@ -639,7 +652,8 @@ pub(crate) fn acquire_installation_token_at(
     force_refresh: bool,
     now_secs: u64,
 ) -> Result<(CachedInstallationToken, String), AppError> {
-    let config = AgentBotConfig::load(ctx.paths)?;
+    let profile = super::accounts::AccountPaths::for_owner(ctx.paths, owner)?;
+    let config = AgentBotConfig::load(&profile)?;
     let app_id = config.app_id.as_deref().ok_or_else(|| {
         AppError::GitError(
             "Agent Bot が未設定です。先に GitHub App を登録してください。".to_string(),
@@ -679,6 +693,10 @@ pub(crate) fn acquire_installation_token_at(
         .get_repo_installation(&jwt, owner, repo)
         .map_err(|err| match err {
             GitHubApiError::NotFound(_) => {
+                if let Some(installation) = config.installations.iter().find(|i| i.account_login.eq_ignore_ascii_case(owner)) {
+                    let prefix=if installation.account_type.eq_ignore_ascii_case("Organization") {format!("https://github.com/organizations/{owner}/settings/installations")} else {"https://github.com/settings/installations".into()};
+                    return AppError::GitError(format!("リポジトリ {owner}/{repo} をこの App で利用できません。導入先の管理画面で対象リポジトリを確認してください。{prefix}/{}",installation.installation_id));
+                }
                 let install_hint = config
                     .install_app_url
                     .as_deref()

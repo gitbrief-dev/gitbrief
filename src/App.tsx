@@ -246,17 +246,20 @@ export function App() {
     void refreshProviders();
   }, [refreshProviders]);
 
+  const botRepoPath = repo?.path ?? null;
   const refreshAgentBotStatus = useCallback(async () => {
     if (!isTauriRuntime()) return;
+    const path = botRepoPath;
     try {
-      const nextStatus = await commands.getAgentBotStatus();
-      setAgentBotStatus(nextStatus);
+      const next = await commands.getAccountBotStatus(null, path, false);
+      if (repoPathRef.current === path) setAgentBotStatus(next);
     } catch {
-      // Non-fatal on initial startup before Agent Bot is configured.
+      if (repoPathRef.current === path) setAgentBotStatus(null);
     }
-  }, []);
+  }, [botRepoPath]);
 
   useEffect(() => {
+    setAgentBotStatus(null);
     void refreshAgentBotStatus();
   }, [refreshAgentBotStatus]);
 
@@ -2238,11 +2241,12 @@ export function App() {
       />
 
       <AgentBotSetupModal
+        key={botRepoPath ?? "welcome"}
         isOpen={agentBotModalOpen}
         onClose={() => setAgentBotModalOpen(false)}
         repoPath={repo?.path ?? null}
         status={agentBotStatus}
-        onStatusChange={setAgentBotStatus}
+        onStatusChange={refreshAgentBotStatus}
       />
 
       <CreateBotPrModal
