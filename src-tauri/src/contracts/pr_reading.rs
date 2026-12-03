@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
@@ -9,6 +11,8 @@ pub struct ReviewDocument {
     pub title: String,
     pub body: String,
     pub url: String,
+    #[serde(default)]
+    pub resolved_images: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
