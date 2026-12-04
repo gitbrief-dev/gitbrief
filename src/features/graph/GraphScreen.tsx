@@ -89,6 +89,17 @@ export type { TreeOrientation } from "./types";
 const DEFAULT_SNAPSHOT_LIMIT = 500;
 const MAX_COMMIT_DETAIL_CACHE = 1;
 const MAX_RANGE_DETAIL_CACHE = 1;
+export const SYNC_STATUS_AUTO_DISMISS_MS = 8000;
+
+export function shouldAutoDismissSyncStatus(params: {
+  syncStatusMessage: string | null;
+  syncErrorMessage: string | null;
+  syncDetailsExpanded: boolean;
+}): boolean {
+  return (
+    Boolean(params.syncStatusMessage) && !params.syncErrorMessage && !params.syncDetailsExpanded
+  );
+}
 
 /**
  * Inserts/promotes `key` in a plain object cache while evicting oldest entries beyond `maxEntries`
@@ -510,6 +521,7 @@ export function GraphScreen({
   const [mutationBusy, setMutationBusy] = useState<boolean>(false);
   const [syncStatusMessage, setSyncStatusMessage] = useState<string | null>(null);
   const [syncErrorMessage, setSyncErrorMessage] = useState<string | null>(null);
+  const [syncDetailsExpanded, setSyncDetailsExpanded] = useState<boolean>(false);
 
   // Reset limit, search, and caches when repo changes
   const activeRepoPath = activeRepo?.path ?? null;
@@ -536,6 +548,7 @@ export function GraphScreen({
     setRangeError(null);
     setSyncStatusMessage(null);
     setSyncErrorMessage(null);
+    setSyncDetailsExpanded(false);
     setInternalWtStatus(null);
     setInternalPrIssues([]);
     setInternalPrIssuesError(null);
@@ -545,6 +558,24 @@ export function GraphScreen({
     setCleanupInitialTab("branches");
     lastSelectionNotifyKeyRef.current = null;
   }, [activeRepoPath, initialSelectedCommitOid, initialRangeSelection]);
+
+  // Auto-dismiss green sync status notices unless an error is active or details are expanded.
+  useEffect(() => {
+    if (
+      typeof window === "undefined" ||
+      !shouldAutoDismissSyncStatus({
+        syncStatusMessage,
+        syncErrorMessage,
+        syncDetailsExpanded,
+      })
+    ) {
+      return;
+    }
+    const timerId = window.setTimeout(() => {
+      setSyncStatusMessage(null);
+    }, SYNC_STATUS_AUTO_DISMISS_MS);
+    return () => window.clearTimeout(timerId);
+  }, [syncStatusMessage, syncErrorMessage, syncDetailsExpanded]);
 
   // Clear horizontal single-commit selection when switching vertical -> horizontal (unless range is active)
   useEffect(() => {
@@ -1711,7 +1742,9 @@ export function GraphScreen({
           onDismissSyncMessage={() => {
             setSyncStatusMessage(null);
             setSyncErrorMessage(null);
+            setSyncDetailsExpanded(false);
           }}
+          onSyncDetailsExpandedChange={setSyncDetailsExpanded}
           onGitFetch={() => void handleGitSync("fetch")}
           onGitPull={() => void handleGitSync("pull")}
           onGitPush={() => void handleGitSync("push")}

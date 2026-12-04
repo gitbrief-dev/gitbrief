@@ -1353,3 +1353,240 @@ fn auto_fetch_updates_remote_refs_only_and_respects_exclusions_and_busy_sync() {
         result.refs_fingerprint
     );
 }
+
+#[test]
+fn format_sync_summary_condenses_massive_pull_fetch_and_push_outputs() {
+    use crate::features::repo_graph::branch_sync::{format_sync_summary, SyncActionKind};
+    use crate::features::repo_graph::git_cmd::GitCmdOutput;
+
+    // Massive pull diffstat with 200 file lines and trailing create/delete mode lines
+    let mut massive_pull_stdout = String::from("Updating a1b2c3d..e4f5a6b\nFast-forward\n");
+    for i in 0..200 {
+        massive_pull_stdout.push_str(&format!(
+            " src/module_{i:03}/file_{i:03}.rs | 12 ++++++----\n"
+        ));
+    }
+    massive_pull_stdout.push_str(" 42 files changed, 1280 insertions(+), 340 deletions(-)\n");
+    for i in 0..20 {
+        massive_pull_stdout.push_str(&format!(" create mode 100644 src/new_{i:03}.rs\n"));
+    }
+    let summary = format_sync_summary(
+        SyncActionKind::Pull,
+        "Pull 完了: 最新を取得しました",
+        &GitCmdOutput {
+            stdout: massive_pull_stdout,
+            stderr: "From https://alice:secret@github.com/org/repo\n".into(),
+        },
+    );
+    assert_eq!(summary, "Pull 完了: 42件のファイルを更新 (+1280 -340)");
+    assert!(!summary.contains('\n'));
+    assert!(!summary.contains("secret"));
+
+    // Pull with insertions only, deletions only, and mode-only (0/0)
+    assert_eq!(
+        format_sync_summary(
+            SyncActionKind::Pull,
+            "Pull 完了",
+            &GitCmdOutput {
+                stdout: " a.txt | 7 +++++++\n 1 file changed, 7 insertions(+)\n".into(),
+                stderr: String::new(),
+            },
+        ),
+        "Pull 完了: 1件のファイルを更新 (+7 -0)"
+    );
+    assert_eq!(
+        format_sync_summary(
+            SyncActionKind::Pull,
+            "Pull 完了",
+            &GitCmdOutput {
+                stdout: " a.txt | 19 -------------------\n 3 files changed, 19 deletions(-)\n"
+                    .into(),
+                stderr: String::new(),
+            },
+        ),
+        "Pull 完了: 3件のファイルを更新 (+0 -19)"
+    );
+    assert_eq!(
+        format_sync_summary(
+            SyncActionKind::Pull,
+            "Pull 完了",
+            &GitCmdOutput {
+                stdout: " 2 files changed, 0 insertions(+), 0 deletions(-)\n".into(),
+                stderr: String::new(),
+            },
+        ),
+        "Pull 完了: 2件のファイルを更新"
+    );
+
+    // Pull already up to date
+    assert_eq!(
+        format_sync_summary(
+            SyncActionKind::Pull,
+            "Pull 完了",
+            &GitCmdOutput {
+                stdout: "Already up to date.\n".into(),
+                stderr: "From https://token:s3cr3t@github.com/org/repo\n".into(),
+            },
+        ),
+        "Pull 完了: すでに最新です (Already up to date)"
+    );
+
+    // Pull fast-forward without diffstat (--no-stat)
+    assert_eq!(
+        format_sync_summary(
+            SyncActionKind::Pull,
+            "Pull 完了",
+            &GitCmdOutput {
+                stdout: "Updating 1111111..2222222\nFast-forward\n".into(),
+                stderr: String::new(),
+            },
+        ),
+        "Pull 完了: 最新へ更新しました (1111111..2222222)"
+    );
+
+    // Massive fetch stderr with 80 updated/new refs and 5 pruned refs
+    let mut massive_fetch_stderr = String::from("From https://alice:s3cr3t@github.com/org/repo\n");
+    for i in 0..80 {
+        massive_fetch_stderr.push_str(&format!(
+            " * [new branch]      feat/branch-{i:03} -> origin/feat/branch-{i:03}\n"
+        ));
+    }
+    for i in 0..5 {
+        massive_fetch_stderr.push_str(&format!(
+            " - [deleted]         (none)     -> origin/old-{i:03}\n"
+        ));
+    }
+    assert_eq!(
+        format_sync_summary(
+            SyncActionKind::Fetch,
+            "Fetch 完了: リモートは最新です",
+            &GitCmdOutput {
+                stdout: String::new(),
+                stderr: massive_fetch_stderr,
+            },
+        ),
+        "Fetch 完了: 80件の参照を更新・5件を削除しました"
+    );
+    assert_eq!(
+        format_sync_summary(
+            SyncActionKind::Fetch,
+            "Fetch 完了: リモートは最新です",
+            &GitCmdOutput {
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+        ),
+        "Fetch 完了: リモートは最新です"
+    );
+
+    // Push up-to-date and GitHub PR banner with single ref update
+    assert_eq!(
+        format_sync_summary(
+            SyncActionKind::Push,
+            "Push 完了",
+            &GitCmdOutput {
+                stdout: String::new(),
+                stderr: "Everything up-to-date\n".into(),
+            },
+        ),
+        "Push 完了: すでに最新です (Everything up-to-date)"
+    );
+    assert_eq!(
+        format_sync_summary(
+            SyncActionKind::Push,
+            "Push 完了",
+            &GitCmdOutput {
+                stdout: String::new(),
+                stderr: concat!(
+                    "remote: \n",
+                    "remote: Create a pull request for 'feat/pull-fix' on GitHub:\n",
+                    "remote:   https://github.com/org/repo/pull/new/feat/pull-fix\n",
+                    "To https://github.com/org/repo.git\n",
+                    " * [new branch]      HEAD -> feat/pull-fix\n",
+                )
+                .into(),
+            },
+        ),
+        "Push 完了: feat/pull-fix をリモートへ反映しました"
+    );
+
+    // Unexpected long output with credentials gets redacted, collapsed to 1 line, and bounded
+    let long_weird = format!(
+        "Notice from https://alice:s3cr3t@example.com/org/repo.git {}\nsecond line\nthird line",
+        "x".repeat(200)
+    );
+    let bounded = format_sync_summary(
+        SyncActionKind::Pull,
+        "Pull 完了",
+        &GitCmdOutput {
+            stdout: long_weird,
+            stderr: String::new(),
+        },
+    );
+    assert!(!bounded.contains('\n'));
+    assert!(!bounded.contains("s3cr3t"));
+    assert!(bounded.contains("https://***@example.com/org/repo.git"));
+    assert!(bounded.ends_with('…'));
+    assert!(bounded.chars().count() <= 140);
+}
+
+#[test]
+fn git_pull_with_many_changed_files_returns_concise_single_line_summary() {
+    let ws = TempDirGuard::new("pull-massive-summary");
+    let bare_path = ws.path.join("origin.git");
+    init_bare_remote(&bare_path);
+
+    let repo_a_path = ws.path.join("repo-a");
+    init_unborn_repo(&repo_a_path);
+    let repo_a = repo_a_path.to_string_lossy().into_owned();
+    assert!(git_command()
+        .args(["remote", "add", "origin", &bare_path.to_string_lossy()])
+        .current_dir(&repo_a_path)
+        .status()
+        .unwrap()
+        .success());
+
+    fs::write(repo_a_path.join("README.md"), "# Seed\n").unwrap();
+    stage_all_sync(repo_a.clone()).unwrap();
+    create_commit_sync(repo_a.clone(), "chore: init".into(), false).unwrap();
+    git_push_sync(repo_a.clone()).unwrap();
+
+    let clones_dir = ws.path.join("clones");
+    fs::create_dir_all(&clones_dir).unwrap();
+    let clone_b = clone_repository_sync(CloneRequest {
+        url: bare_path.to_string_lossy().into_owned(),
+        destination_dir: clones_dir.to_string_lossy().into_owned(),
+        folder_name: Some("repo-b".into()),
+    })
+    .unwrap();
+    let repo_b = clone_b.path;
+
+    // Push 40 newly added files from repo A
+    for idx in 0..40 {
+        fs::write(
+            repo_a_path.join(format!("bulk_file_{idx:02}.txt")),
+            format!("line for file {idx}\n"),
+        )
+        .unwrap();
+    }
+    stage_all_sync(repo_a.clone()).unwrap();
+    create_commit_sync(repo_a.clone(), "feat: add 40 bulk files".into(), false).unwrap();
+    git_push_sync(repo_a).unwrap();
+
+    // Pull into repo B: summary must be concise single-line without raw file listing
+    let pull_res = git_pull_sync(repo_b.clone()).unwrap();
+    assert_eq!(pull_res.action, "pull");
+    assert_eq!(pull_res.ahead, 0);
+    assert_eq!(pull_res.behind, 0);
+    assert!(!pull_res.summary.contains('\n'));
+    assert_eq!(pull_res.summary, "Pull 完了: 40件のファイルを更新 (+40 -0)");
+    assert!(!pull_res.summary.contains("bulk_file_00.txt"));
+    assert!(!pull_res.summary.contains("bulk_file_39.txt"));
+
+    // Subsequent pull when already up to date
+    let up_to_date = git_pull_sync(repo_b).unwrap();
+    assert_eq!(
+        up_to_date.summary,
+        "Pull 完了: すでに最新です (Already up to date)"
+    );
+}

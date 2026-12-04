@@ -311,7 +311,11 @@ pub(crate) fn git_fetch_impl(repo_path: &str) -> Result<GitSyncResult, AppError>
 
     Ok(GitSyncResult {
         action: "fetch".to_string(),
-        summary: format_sync_summary("Fetched remotes (--prune --tags)", &out),
+        summary: format_sync_summary(
+            SyncActionKind::Fetch,
+            "Fetch 完了: リモートは最新です",
+            &out,
+        ),
         ahead,
         behind,
     })
@@ -352,7 +356,7 @@ pub(crate) fn git_pull_impl(repo_path: &str) -> Result<GitSyncResult, AppError> 
 
     Ok(GitSyncResult {
         action: "pull".to_string(),
-        summary: format_sync_summary("Pulled latest changes (fast-forward only)", &out),
+        summary: format_sync_summary(SyncActionKind::Pull, "Pull 完了: 最新を取得しました", &out),
         ahead,
         behind,
     })
@@ -414,7 +418,11 @@ pub(crate) fn git_push_impl(repo_path: &str) -> Result<GitSyncResult, AppError> 
 
     Ok(GitSyncResult {
         action: "push".to_string(),
-        summary: format_sync_summary("Pushed branch to remote", &out),
+        summary: format_sync_summary(
+            SyncActionKind::Push,
+            "Push 完了: リモートへ反映しました",
+            &out,
+        ),
         ahead,
         behind,
     })
@@ -461,13 +469,213 @@ fn validate_tag_name(raw: &str) -> Result<&str, AppError> {
     Ok(trimmed)
 }
 
-fn format_sync_summary(default_msg: &str, out: &GitCmdOutput) -> String {
-    let combined = if !out.stdout.trim().is_empty() {
-        out.stdout.trim()
-    } else if !out.stderr.trim().is_empty() {
-        out.stderr.trim()
-    } else {
-        default_msg
+const MAX_SYNC_SUMMARY_CHARS: usize = 140;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SyncActionKind {
+    Fetch,
+    Pull,
+    Push,
+}
+
+pub(crate) fn format_sync_summary(
+    action: SyncActionKind,
+    default_msg: &str,
+    out: &GitCmdOutput,
+) -> String {
+    let raw = match action {
+        SyncActionKind::Pull => summarize_pull_output(default_msg, out),
+        SyncActionKind::Fetch => summarize_fetch_output(default_msg, out),
+        SyncActionKind::Push => summarize_push_output(default_msg, out),
     };
-    redact_url_credentials(combined)
+    sanitize_single_line(&raw, default_msg, MAX_SYNC_SUMMARY_CHARS)
+}
+
+fn summarize_pull_output(default_msg: &str, out: &GitCmdOutput) -> String {
+    let combined_lines = || out.stdout.lines().chain(out.stderr.lines());
+
+    if combined_lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed.eq_ignore_ascii_case("already up to date.")
+            || trimmed.eq_ignore_ascii_case("already up-to-date.")
+    }) {
+        return "Pull 完了: すでに最新です (Already up to date)".to_string();
+    }
+
+    if let Some((files, insertions, deletions)) = out
+        .stdout
+        .lines()
+        .rev()
+        .find_map(parse_diffstat_summary_line)
+    {
+        if insertions > 0 || deletions > 0 {
+            return format!("Pull 完了: {files}件のファイルを更新 (+{insertions} -{deletions})");
+        }
+        return format!("Pull 完了: {files}件のファイルを更新");
+    }
+
+    if let Some(range) = out
+        .stdout
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("Updating ").map(str::trim))
+        .filter(|range| !range.is_empty())
+    {
+        return format!("Pull 完了: 最新へ更新しました ({range})");
+    }
+
+    if out
+        .stdout
+        .lines()
+        .any(|line| line.trim().eq_ignore_ascii_case("fast-forward"))
+    {
+        return "Pull 完了: 最新へ更新しました (Fast-forward)".to_string();
+    }
+
+    summarize_generic_first_line(default_msg, out)
+}
+
+fn summarize_fetch_output(default_msg: &str, out: &GitCmdOutput) -> String {
+    if out.stdout.trim().is_empty() && out.stderr.trim().is_empty() {
+        return default_msg.to_string();
+    }
+
+    let mut updated_refs: u32 = 0;
+    let mut pruned_refs: u32 = 0;
+    for line in out.stderr.lines().chain(out.stdout.lines()) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || is_git_transport_noise_line(trimmed) {
+            continue;
+        }
+        if trimmed.contains(" -> ") {
+            if trimmed.starts_with("- [deleted]") {
+                pruned_refs = pruned_refs.saturating_add(1);
+            } else {
+                updated_refs = updated_refs.saturating_add(1);
+            }
+        }
+    }
+
+    match (updated_refs, pruned_refs) {
+        (u, p) if u > 0 && p > 0 => {
+            format!("Fetch 完了: {u}件の参照を更新・{p}件を削除しました")
+        }
+        (u, 0) if u > 0 => format!("Fetch 完了: {u}件の参照を更新しました"),
+        (0, p) if p > 0 => format!("Fetch 完了: {p}件の不要なリモート参照を削除しました"),
+        _ => "Fetch 完了: リモート情報を更新しました".to_string(),
+    }
+}
+
+fn summarize_push_output(default_msg: &str, out: &GitCmdOutput) -> String {
+    if out.stderr.lines().chain(out.stdout.lines()).any(|line| {
+        let trimmed = line.trim();
+        trimmed.eq_ignore_ascii_case("everything up-to-date")
+            || trimmed.eq_ignore_ascii_case("everything up to date")
+    }) {
+        return "Push 完了: すでに最新です (Everything up-to-date)".to_string();
+    }
+
+    let mut pushed_refs: u32 = 0;
+    let mut single_target: Option<&str> = None;
+    for line in out.stderr.lines().chain(out.stdout.lines()) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || is_git_transport_noise_line(trimmed) {
+            continue;
+        }
+        if let Some((_, rhs)) = trimmed.split_once(" -> ") {
+            pushed_refs = pushed_refs.saturating_add(1);
+            if pushed_refs == 1 {
+                single_target = rhs.split_whitespace().next();
+            } else {
+                single_target = None;
+            }
+        }
+    }
+
+    if pushed_refs == 1 {
+        if let Some(target) = single_target {
+            return format!("Push 完了: {target} をリモートへ反映しました");
+        }
+    }
+    if pushed_refs > 0 {
+        return format!("Push 完了: {pushed_refs}件の参照をリモートへ反映しました");
+    }
+
+    summarize_generic_first_line(default_msg, out)
+}
+
+fn parse_diffstat_summary_line(line: &str) -> Option<(u32, u32, u32)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let mut parts = trimmed.split(',');
+    let first = parts.next()?.trim();
+    let files_str = first
+        .strip_suffix(" files changed")
+        .or_else(|| first.strip_suffix(" file changed"))?;
+    let files = files_str.trim().parse::<u32>().ok()?;
+
+    let mut insertions: u32 = 0;
+    let mut deletions: u32 = 0;
+    for part in parts {
+        let segment = part.trim();
+        if let Some(ins_str) = segment
+            .strip_suffix(" insertions(+)")
+            .or_else(|| segment.strip_suffix(" insertion(+)"))
+        {
+            insertions = ins_str.trim().parse::<u32>().ok()?;
+        } else {
+            let del_str = segment
+                .strip_suffix(" deletions(-)")
+                .or_else(|| segment.strip_suffix(" deletion(-)"))?;
+            deletions = del_str.trim().parse::<u32>().ok()?;
+        }
+    }
+
+    Some((files, insertions, deletions))
+}
+
+fn is_git_transport_noise_line(trimmed: &str) -> bool {
+    trimmed.starts_with("From ")
+        || trimmed.starts_with("To ")
+        || trimmed.starts_with("remote:")
+        || trimmed.starts_with("Enumerating objects:")
+        || trimmed.starts_with("Counting objects:")
+        || trimmed.starts_with("Compressing objects:")
+        || trimmed.starts_with("Writing objects:")
+        || trimmed.starts_with("Receiving objects:")
+        || trimmed.starts_with("Resolving deltas:")
+        || trimmed.starts_with("Unpacking objects:")
+        || trimmed.starts_with("Total ")
+        || trimmed.starts_with("POST git-")
+        || trimmed.starts_with("Auto packing ")
+}
+
+fn summarize_generic_first_line(default_msg: &str, out: &GitCmdOutput) -> String {
+    let first_meaningful = out
+        .stdout
+        .lines()
+        .chain(out.stderr.lines())
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !is_git_transport_noise_line(line));
+    first_meaningful.unwrap_or(default_msg).to_string()
+}
+
+fn sanitize_single_line(raw: &str, fallback: &str, max_chars: usize) -> String {
+    let redacted = redact_url_credentials(raw);
+    let collapsed = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    let source = if collapsed.is_empty() {
+        fallback.to_string()
+    } else {
+        collapsed
+    };
+
+    if source.chars().count() <= max_chars {
+        return source;
+    }
+
+    let limit = max_chars.saturating_sub(1);
+    let truncated: String = source.chars().take(limit).collect();
+    format!("{truncated}…")
 }
