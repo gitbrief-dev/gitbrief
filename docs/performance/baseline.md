@@ -243,6 +243,7 @@ just perf-bench
 ### 計測環境と指標定義
 - **環境**: Linux (`x86_64`), `libwebkit2gtk-4.1 2.52.6`, 大規模実リポジトリ（`/path/to/large-repo`: 約 33,000+ コミット / 790+ Refs）
 - **対象プロセス合算**: `gitbrief` + `WebKitNetworkProcess` + `WebKitWebProcess` の 3 プロセス合計（`/proc/<pid>/smaps_rollup` 採取）
+- **配布版と並べて計測する場合**: 配布版を起動したままリリースビルドを起動すると、多重起動の防止により新しい画面を開かずに終了する。計測対象のビルドは `GITBRIEF_ALLOW_MULTIPLE_INSTANCES=1` を付けて起動し、採取する `<pid>` が計測対象のものであることを確かめる
 - **主指標（`PrivDirty` / `RssAnon`）**: アプリ・JS ヒープ・DOM・Rust ヒープが実際に占有するプライベート匿名メモリ。共有読み取り専用ライブラリ等（`File-backed PSS + Shm`）とは分離して評価する。
 - **メモリ目標値（SLO）**:
   - 通常常駐（Welcome / Graph / コミット切替 / 単一ファイル Diff）の 3 プロセス合計 `PrivDirty`: **< 100 MB**（一時的に開いている巨大差分本文を除く）
