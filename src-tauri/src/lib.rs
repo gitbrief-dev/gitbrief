@@ -1,6 +1,7 @@
 pub mod contracts;
 pub mod features;
 pub(crate) mod git_env;
+pub mod invocation;
 pub mod memory;
 pub mod observability;
 

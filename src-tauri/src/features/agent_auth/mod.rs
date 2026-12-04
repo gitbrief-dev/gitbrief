@@ -26,7 +26,8 @@ use crate::contracts::{
 };
 use crate::features::repo_graph::discover_repository;
 
-use self::cli::{is_cli_auth_401, ASKPASS_TOKEN_ENV};
+use self::cli::is_cli_auth_401;
+pub(crate) use self::cli::ASKPASS_TOKEN_ENV;
 pub use self::cli::{run_headless_askpass, run_headless_cli};
 use self::github_api::{
     acquire_installation_token, execute_with_installation_token_retry, AgentAuthContext,
