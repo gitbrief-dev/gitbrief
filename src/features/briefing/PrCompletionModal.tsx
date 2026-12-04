@@ -342,7 +342,10 @@ export function PrCompletionModal({
 
       <div className="relative z-10 flex h-full w-full max-w-[1720px] flex-col overflow-hidden rounded-xl border border-[var(--gb-border)] bg-[var(--gb-surface)] text-xs text-[var(--gb-fg)] shadow-2xl">
         {/* Header */}
-        <div className="flex shrink-0 flex-wrap items-start justify-between gap-2 border-b border-[var(--gb-border)] bg-[var(--gb-elevated)] px-3 py-2.5 sm:flex-nowrap sm:items-center sm:px-4 sm:py-3">
+        <div
+          data-testid="reading-modal-header"
+          className="flex shrink-0 flex-col gap-2 border-b border-[var(--gb-border)] bg-[var(--gb-elevated)] px-3 py-2.5 sm:flex-row sm:items-center sm:justify-between sm:px-4 sm:py-3"
+        >
           <div className="flex min-w-0 flex-1 items-start gap-2 sm:items-center">
             {isIssueMode ? (
               <CircleDot className="mt-0.5 h-4 w-4 shrink-0 text-[var(--gb-success)] sm:mt-0" />
@@ -383,7 +386,7 @@ export function PrCompletionModal({
                 {branchSummary && (
                   <span className="inline-flex min-w-0 max-w-full items-center gap-1 font-mono">
                     <GitBranch className="h-3 w-3 shrink-0" />
-                    <span className="break-all">{branchSummary}</span>
+                    <span className="truncate">{branchSummary}</span>
                   </span>
                 )}
                 {isSafeExternalUrl(prItem?.url) && (

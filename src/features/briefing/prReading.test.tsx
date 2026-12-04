@@ -636,6 +636,9 @@ describe("Issue #50 2ペイン詳細ビュー UI コンポーネント", () => {
       }),
     );
     expect(prModalHtml).toContain('data-testid="pr-completion-modal"');
+    expect(prModalHtml).toContain('data-testid="reading-modal-header"');
+    expect(prModalHtml).toContain("flex-col gap-2");
+    expect(prModalHtml).toContain("sm:flex-row");
     expect(prModalHtml).toContain("PR #51: Issue/PR 2ペイン詳細ビューを追加する");
     expect(prModalHtml).toContain("issue-50-detail-view → main");
     expect(prModalHtml).toContain('data-testid="reading-modal-pr-diff-btn"');
