@@ -275,3 +275,44 @@ just perf-bench
 - **合成 `perf_bench`**: `open_repository` **0.77 ms** (`<= 5 ms`) / `get_graph_snapshot(1000)` **52.95 ms** (`<= 250 ms`) / `get_commit_detail(head)` **7.08 ms** (`<= 15 ms`) / `get_module_diff(single/large)` **0.38 / 9.73 ms** (`<= 5 / <= 25 ms`) / 最大 RSS **72.7 MB**（v0.4.0 84.0 MB 比 **-13.5%**） — 全項目 PASS。
 - **大規模リポジトリ純 Rust `perf_bench`**: `VmHWM` **48.9 MB**（v0.4.0 58.4 MB 比 **-16.3%**）、処理完了・Drop 後 `PrivDirty` **14.6 MB**（v0.4.0 25.7 MB 比 **-43.2%**）、スレッド数 **6〜8**（v0.4.0 21）。
 - **リリースバイナリ最適化（`lto = "thin"`, `codegen-units = 1`）**: 実行バイナリサイズ **38 MB → 29 MB（-24%）**、`gitbrief` バイナリ `File PSS` **17.3 MB → 10.2–12.9 MB**。なお、Pyroscope プロファイリングのシンボル解決を維持するため `[profile.release]` への無条件 `strip = "symbols"` は設定しない（`.symtab`/`.strtab` は非 `PT_LOAD` のため実行時 `File PSS` には寄与しない）。
+
+---
+
+## 10. v0.7.0 (`issue-50`) Issue/PR 2ペイン詳細ビュー・遅延読み込み実測ベースライン
+
+- **対象コミット**: `36afe6bc`（`issue-50-20261204-issue-pr-2pane-view`, `v0.7.0` 統合版）
+- **計測条件**: `--release --features profiling`, LGTMP（Grafana `v13.3.0` / Tempo `3200` / Pyroscope `4040` / Loki / Prometheus）有効、合成 `perf_bench` Warmup 1 + 3 回中央値、Frontend Vite SSR Warmup 3 + 5 回中央値。
+
+### Backend `perf_bench`（`--release --features profiling`, LGTMP 有効, Warmup 1 + 3 回中央値）
+
+| 指標 | 実測中央値 (Runs 2/3/4) | v0.3.0 ベースライン | 変化率 | SLO | 判定 |
+| :--- | ---: | ---: | ---: | ---: | :---: |
+| `open_repository` | **0.76 ms** (0.71 / 1.01 / 0.76) | 0.92 ms | -17.4% | `<= 5 ms` | **PASS** |
+| `get_graph_snapshot(1000)` | **52.60 ms** (52.50 / 52.63 / 52.60) | 52.70 ms | -0.2% | `<= 250 ms` | **PASS** |
+| `get_commit_detail(head)` | **3.50 ms** (3.60 / 3.50 / 3.44) | 3.91 ms | -10.5% | `<= 15 ms` | **PASS** |
+| `get_module_diff(single:src/core)` | **0.38 ms** (0.39 / 0.37 / 0.38) | 0.44 ms | -13.6% | `<= 5 ms` | **PASS** |
+| `get_module_diff(large:src/diff)` | **3.91 ms** (3.86 / 3.91 / 4.14) | 4.34 ms | -9.9% | `<= 25 ms` | **PASS** |
+| 最大 RSS (`perf_bench`) | **62.4 MB** (59.5 MiB) | 72.7 MB (Linux) | -14.2% | 回帰なし | **PASS** |
+
+### Frontend Vite SSR レイテンシ（Warmup 3 + 5 回中央値, SLO `<= 50 ms`）
+
+| コンポーネント / シナリオ | 実測中央値 | 出力サイズ | SLO | 判定 |
+| :--- | ---: | ---: | ---: | :---: |
+| `PrCompletionModal` (Issue モード) | **0.97 ms** | 4,128 B | `<= 50 ms` | **PASS** |
+| `PrCompletionModal` (PR モード / `bot_authored`) | **4.66 ms** | 16,356 B | `<= 50 ms` | **PASS** |
+| `PrCompletionModal` (PR モード / `self_authored`) | **3.83 ms** | 16,356 B | `<= 50 ms` | **PASS** |
+| `IssueReadingWorkspace` (既定: Issue + 折りたたみ PR 5件) | **3.54 ms** | 11,410 B | `<= 50 ms` | **PASS** |
+| `IssueReadingWorkspace` (関連 PR 1件展開・本文あり) | **4.75 ms** | 13,516 B | `<= 50 ms` | **PASS** |
+| `IssueReadingWorkspace` (ディスカッション: 8コメント + 2議論) | **7.10 ms** | 22,616 B | `<= 50 ms` | **PASS** |
+| `IssueReadingWorkspace` (Discussions 無効リポ安全表示・5コメント) | **3.06 ms** | 11,496 B | `<= 50 ms` | **PASS** |
+| `PrReadingWorkspace` (既定: PR + 折りたたみコミット 15件) | **1.27 ms** | 20,586 B | `<= 50 ms` | **PASS** |
+| `PrReadingWorkspace` (関連 Issue タブ・本文あり) | **1.38 ms** | 9,142 B | `<= 50 ms` | **PASS** |
+| `PrCommitListPane` (15コミット・3件展開) | **0.63 ms** | 17,200 B | `<= 50 ms` | **PASS** |
+| `IssueDiscussionsPane` (8コメント + 2議論・ネスト返信あり) | **3.38 ms** | 18,060 B | `<= 50 ms` | **PASS** |
+
+### Grafana / Tempo / Pyroscope 到達 & 新規コマンド OTel スパン監査
+
+- **Grafana (`http://127.0.0.1:3000`)**: `/api/health` OK（`v13.3.0`）、4 データソース（`tempo` / `pyroscope` / `loki` / `prometheus`）すべて `OK`。
+- **Tempo (`3200` & Grafana proxy `uid=tempo`)**: Issue #50 計測窓で **24/24 traces** 全到達、1 トレース最大 **8 spans**（`get_graph_snapshot_sync` 8 / `get_commit_detail_sync` 5 / `get_module_diff_sync` 5 / `open_repository_sync` 3、WARN 閾値 `>100` に対し大幅余裕）。
+- **Pyroscope (`4040` & Grafana `/api/ds/query` `uid=pyroscope`)**: `service_name="gitbrief-perf-bench"` 4 回合算 **14,810.0 ms**（624 nodes）、アプリ本体は `get_graph_snapshot_sync` **200.0 ms**（ベースライン 200 ms と一致）で異常スパイクなし。
+- **新規 Issue/PR 読み取りコマンド OTel 監査**: `load_pr_reading_documents` / `load_linked_review_issue` / `load_issue_reading_overview` / `load_linked_review_pr` / `load_issue_discussions` / `resolve_commit_diff_target` すべて `#[tracing::instrument(skip_all, fields(...))]` で件数・番号・真偽値のみ記録（本文・URL・認証情報の漏洩ゼロ、ループ内マイクロ span なしの O(1) 有界スパン）。
