@@ -1,7 +1,7 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { App, isTauriRuntime, resolveTopbarGhContext } from "./App";
+import { App, isTauriRuntime, resolveSidebarPrIssueModalItem, resolveTopbarGhContext } from "./App";
 import {
   cancelPendingIdleMemoryRelease,
   scheduleIdleMemoryRelease,
@@ -438,6 +438,76 @@ describe("GitBrief v0.2.0 contracts, runtime & inline window policy", () => {
       primaryPrItem: null,
       primaryGhNumber: undefined,
       activeSourceLabel: "abcdef1",
+    });
+  });
+
+  it("resolves clicked sidebar Issue and PR rows into unified 2-pane modal items preserving loaded GitHub metadata", () => {
+    const loadedItems = [
+      {
+        number: 50,
+        kind: "issue" as const,
+        title: "2ペイン詳細ビュー",
+        head_ref: null,
+        base_ref: null,
+        url: "https://github.com/gitbrief-dev/gitbrief/issues/50",
+        state: "OPEN",
+        author_login: "kkm-horikawa",
+        is_bot_author: false,
+      },
+      {
+        number: 51,
+        kind: "pull_request" as const,
+        title: "2ペイン実装PR",
+        head_ref: "issue-50-detail-view",
+        base_ref: "main",
+        url: "https://github.com/gitbrief-dev/gitbrief/pull/51",
+        state: "OPEN",
+        author_login: "gitbrief-agent[bot]",
+        is_bot_author: true,
+      },
+    ];
+
+    expect(
+      resolveSidebarPrIssueModalItem(
+        { number: 50, kind: "issue", title: "2ペイン詳細ビュー" },
+        loadedItems,
+      ),
+    ).toEqual(loadedItems[0]);
+
+    expect(
+      resolveSidebarPrIssueModalItem(
+        {
+          number: 51,
+          kind: "pull_request",
+          title: "2ペイン実装PR",
+          branch: "issue-50-detail-view",
+        },
+        loadedItems,
+      ),
+    ).toEqual(loadedItems[1]);
+
+    // Fallback when item is not yet in loaded ghItems
+    expect(
+      resolveSidebarPrIssueModalItem(
+        {
+          number: 99,
+          kind: "issue",
+          title: "未キャッシュの課題",
+          url: "https://github.com/gitbrief-dev/gitbrief/issues/99",
+          state: "OPEN",
+        },
+        loadedItems,
+      ),
+    ).toEqual({
+      number: 99,
+      kind: "issue",
+      title: "未キャッシュの課題",
+      head_ref: null,
+      base_ref: null,
+      url: "https://github.com/gitbrief-dev/gitbrief/issues/99",
+      state: "OPEN",
+      author_login: null,
+      is_bot_author: false,
     });
   });
 });

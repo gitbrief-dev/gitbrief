@@ -31,12 +31,13 @@ gitbrief/
         cleanup.rs               # RepoCleanupScanResult, 保護理由・ブランチ/リモート/Stash 総合掃除契約型
         diff.rs                  # DiffRequest, FullFileDiff, ModuleDiffStream 等
         ai.rs                    # AiProviderKind, EffortLevel, Briefing/SendFix/Voice 等
+        pr_reading.rs            # Issue/PR 2ペイン詳細ビュー契約型（PRコミット一覧・Issue概要・遅延PR本文・遅延ディスカッション）
         agent_auth.rs            # GitHub App Bot 認証・フック設定・Bot Push/PR 契約型
       features/
         repo_graph/              # Git 読み込み・DAG・同期・Stash・Worktree・総合掃除＆保護ガード (cleanup.rs)
         diff_engine/             # 全行/単語 Diff・モジュール連続ストリーム・ミニマップ
         ai_providers/            # AiProvider トレイト + agy / claude / codex アダプター（軽量低エフォートモデル解決含む）
-        briefing/                # gh Issue/PR 取得・インラインPRコメント/Suggestion投稿・PR/Commit/範囲別ガイド・音声整形
+        briefing/                # gh Issue/PR 取得・Issue/PR 2ペイン詳細（遅延PR本文/ディスカッション/コミットDiff解決）・インラインPRコメント/Suggestion投稿・PR/Commit/範囲別ガイド・音声整形
         voice/                   # VoiceAdapter トレイト + whisper-rs + cpal ネイティブ録音 + オンデマンドDL・無音/タイムアウト防御
         agent_auth/              # 個人/組織 GitHub App 鍵管理・短期トークン発行・CLI PreToolUse フック
   packaging/
@@ -48,7 +49,7 @@ gitbrief/
     features/
       graph/                     # Welcome/Clone ハブ + Graph 画面 (縦/横ツリー・範囲選択・優先順/検索/6件切りサイドバー・総合掃除モーダル)
       diff/                      # Diff 画面 (WorkingTree 右サイドバー + 範囲選択/色階層 + Split/Unified + 折り返し + ミニマップ)
-      briefing/                  # AI セレクタ + Brief Me (PR/Commit/ファイル粒度 & シナリオ別) + インライン AI/GH カード + PR 完了モーダル
+      briefing/                  # AI セレクタ + Brief Me (PR/Commit/ファイル粒度 & シナリオ別) + インライン AI/GH カード + Issue/PR 2ペイン詳細・PR完了モーダル
       voice/                     # 下端フローティング音声波形バー + 共通音声整形ボタン (VoiceDictateButton)
 ```
 

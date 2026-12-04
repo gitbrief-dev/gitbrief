@@ -23,7 +23,7 @@
   border-radius: 0.6rem;
   overflow: hidden;
 }
-.gb-review-pane header {
+.gb-review-pane > header {
   flex: none;
   padding: 0.65rem 0.85rem;
   border-bottom: 1px solid var(--gb-border);
@@ -33,15 +33,15 @@
   display: flex;
   align-items: center;
   gap: 0.4rem;
-  color: var(--gb-teal);
+  color: var(--gb-success);
   font-weight: 650;
 }
 .pr .gb-review-meta {
-  color: #bba8fa;
+  color: var(--gb-teal);
 }
 .gb-review-meta svg,
-.gb-review-summary button svg,
-.gb-review-footer svg {
+.gb-review-footer svg,
+.gb-review-summary button svg {
   height: 1em;
   width: 1em;
 }
@@ -54,6 +54,7 @@
   font-size: 1rem;
   font-weight: 650;
   line-height: 1.5;
+  overflow-wrap: anywhere;
 }
 .gb-review-pane select {
   max-width: 100%;
@@ -71,6 +72,452 @@
   background: var(--gb-surface);
   color: var(--gb-fg);
 }
+
+/* Right pane segmented tab bar */
+.gb-right-pane > header.gb-right-pane-header {
+  padding: 0.5rem 0.7rem;
+}
+.gb-right-pane-tabs {
+  display: flex;
+  gap: 0.35rem;
+  padding: 0.2rem;
+  border-radius: 0.5rem;
+  border: 1px solid var(--gb-border);
+  background: var(--gb-bg);
+}
+.gb-right-pane-tabs > button {
+  flex: 1 1 0;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35rem;
+  padding: 0.4rem 0.65rem;
+  border-radius: 0.38rem;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--gb-muted);
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.gb-right-pane-body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  flex-direction: column;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 0.7rem;
+}
+
+/* Nested Related Issue tab inside PR right pane */
+.gb-linked-issue-tab {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+.gb-linked-issue-tab .gb-review-pane {
+  flex: 1;
+  min-height: 12rem;
+}
+
+/* Accordion lists (PR Commits & Issue Linked PRs) */
+.gb-accordion-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  min-width: 0;
+}
+.gb-accordion-item {
+  border: 1px solid var(--gb-border);
+  border-radius: 0.55rem;
+  background: var(--gb-surface);
+  overflow: hidden;
+  transition: border-color 120ms ease;
+}
+.gb-accordion-item:hover {
+  border-color: color-mix(in srgb, var(--gb-teal) 45%, var(--gb-border));
+}
+.gb-accordion-item.is-expanded {
+  border-color: color-mix(in srgb, var(--gb-teal) 60%, var(--gb-border));
+}
+.gb-accordion-trigger {
+  width: 100%;
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+  padding: 0.6rem 0.7rem;
+  text-align: left;
+  color: var(--gb-fg);
+  background: transparent;
+}
+.gb-accordion-trigger:hover {
+  background: color-mix(in srgb, var(--gb-elevated) 65%, transparent);
+}
+.gb-accordion-chevron {
+  margin-top: 0.12rem;
+  flex: none;
+  color: var(--gb-muted);
+}
+.gb-accordion-main {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  gap: 0.2rem;
+}
+.gb-accordion-title {
+  font-size: 0.82rem;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--gb-fg);
+  overflow-wrap: anywhere;
+}
+.gb-accordion-sub {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.72rem;
+  color: var(--gb-muted);
+  min-width: 0;
+}
+.gb-commit-oid,
+.gb-pr-number-pill {
+  flex: none;
+  margin-top: 0.05rem;
+  padding: 0.1rem 0.4rem;
+  border-radius: 0.3rem;
+  border: 1px solid var(--gb-border);
+  background: var(--gb-bg);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.72rem;
+  color: var(--gb-teal);
+}
+.gb-diff-stats {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  margin-left: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.72rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.gb-stat-add {
+  color: var(--gb-success);
+}
+.gb-stat-del {
+  color: var(--gb-error);
+}
+.gb-accordion-body {
+  border-top: 1px solid var(--gb-border);
+  background: var(--gb-bg);
+  padding: 0.7rem 0.8rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+.gb-commit-message-box {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding: 0.6rem 0.7rem;
+  border-radius: 0.45rem;
+  border: 1px solid var(--gb-border);
+  background: var(--gb-surface);
+}
+.gb-commit-subject-full {
+  margin: 0;
+  font-size: 0.84rem;
+  font-weight: 650;
+  color: var(--gb-fg);
+  overflow-wrap: anywhere;
+}
+.gb-commit-body-text {
+  margin: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.77rem;
+  line-height: 1.6;
+  color: var(--gb-fg);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.gb-commit-no-body {
+  margin: 0;
+  font-size: 0.76rem;
+  color: var(--gb-muted);
+}
+.gb-accordion-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+.gb-teal-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  padding: 0.45rem 0.8rem;
+  border-radius: 0.45rem;
+  border: 1px solid color-mix(in srgb, var(--gb-teal) 65%, transparent);
+  background: color-mix(in srgb, var(--gb-teal) 18%, transparent);
+  color: #ccfbf1;
+  font-size: 0.78rem;
+  font-weight: 650;
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease;
+}
+.gb-teal-action-btn:disabled {
+  opacity: 0.5;
+}
+.gb-teal-action-btn:hover:enabled {
+  background: color-mix(in srgb, var(--gb-teal) 28%, transparent);
+  border-color: var(--gb-teal);
+}
+.gb-primary-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35rem;
+  padding: 0.42rem 0.75rem;
+  border-radius: 0.45rem;
+  background: var(--gb-primary);
+  color: #ffffff;
+  font-size: 0.77rem;
+  font-weight: 600;
+  transition: opacity 120ms ease;
+}
+.gb-primary-action-btn:hover:enabled {
+  opacity: 0.92;
+}
+.gb-secondary-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35rem;
+  padding: 0.42rem 0.72rem;
+  border-radius: 0.45rem;
+  border: 1px solid var(--gb-border);
+  background: var(--gb-elevated);
+  color: var(--gb-fg);
+  font-size: 0.77rem;
+  font-weight: 550;
+}
+.gb-secondary-action-btn:hover:enabled {
+  border-color: var(--gb-teal);
+}
+.gb-inline-ext-link {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  font-size: 0.74rem;
+  color: #8abaff;
+}
+.gb-inline-ext-link:hover {
+  text-decoration: underline;
+}
+
+/* State badges */
+.gb-state-badge {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  padding: 0.1rem 0.45rem;
+  border-radius: 9999px;
+  font-size: 0.68rem;
+  font-weight: 650;
+  border: 1px solid transparent;
+  line-height: 1.3;
+}
+.gb-state-badge.is-open {
+  color: #86efac;
+  border-color: color-mix(in srgb, var(--gb-success) 45%, transparent);
+  background: color-mix(in srgb, var(--gb-success) 14%, transparent);
+}
+.gb-state-badge.is-merged {
+  color: #e9d5ff;
+  border-color: color-mix(in srgb, var(--gb-purple) 45%, transparent);
+  background: color-mix(in srgb, var(--gb-purple) 18%, transparent);
+}
+.gb-state-badge.is-closed {
+  color: #fca5a5;
+  border-color: color-mix(in srgb, var(--gb-error) 45%, transparent);
+  background: color-mix(in srgb, var(--gb-error) 14%, transparent);
+}
+.gb-state-badge.is-draft {
+  color: var(--gb-muted);
+  border-color: var(--gb-border);
+  background: var(--gb-elevated);
+}
+
+/* Embedded PR body & Discussions */
+.gb-embedded-pr-markdown {
+  padding: 0.4rem 0.65rem 0.6rem;
+  border: 1px solid var(--gb-border);
+  border-radius: 0.45rem;
+  background: var(--gb-surface);
+  max-height: 22rem;
+}
+.gb-discussions-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
+}
+.gb-discussion-group {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+.gb-discussion-group-title {
+  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: 0.78rem;
+  font-weight: 650;
+  color: var(--gb-fg);
+}
+.gb-discussion-items {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+.gb-discussion-card {
+  border: 1px solid var(--gb-border);
+  border-radius: 0.55rem;
+  background: var(--gb-surface);
+  overflow: hidden;
+}
+.gb-discussion-card.is-discussion {
+  border-color: color-mix(in srgb, var(--gb-purple) 40%, var(--gb-border));
+}
+.gb-discussion-card-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.45rem 0.7rem;
+  border-bottom: 1px solid var(--gb-border);
+  background: var(--gb-elevated);
+  font-size: 0.73rem;
+}
+.gb-discussion-author {
+  font-weight: 600;
+  color: var(--gb-fg);
+}
+.gb-discussion-time {
+  color: var(--gb-muted);
+}
+.gb-discussion-number {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-weight: 650;
+  color: #d8b4fe;
+}
+.gb-discussion-category {
+  padding: 0.05rem 0.4rem;
+  border-radius: 9999px;
+  border: 1px solid var(--gb-border);
+  background: var(--gb-bg);
+  color: var(--gb-muted);
+  font-size: 0.68rem;
+}
+.gb-discussion-answered {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.2rem;
+  padding: 0.05rem 0.4rem;
+  border-radius: 9999px;
+  color: #86efac;
+  background: color-mix(in srgb, var(--gb-success) 15%, transparent);
+  font-size: 0.68rem;
+  font-weight: 600;
+}
+.gb-discussion-ext-link {
+  margin-left: auto;
+  color: var(--gb-muted);
+}
+.gb-discussion-ext-link:hover {
+  color: var(--gb-fg);
+}
+.gb-discussion-title {
+  margin: 0;
+  padding: 0.5rem 0.75rem 0.1rem;
+  font-size: 0.88rem;
+  font-weight: 650;
+  color: var(--gb-fg);
+  overflow-wrap: anywhere;
+}
+.gb-discussion-markdown {
+  flex: none;
+  padding: 0.2rem 0.75rem 0.65rem;
+  font-size: 0.83rem;
+}
+.gb-discussion-comments {
+  border-top: 1px solid var(--gb-border);
+  background: var(--gb-bg);
+  padding: 0.5rem 0.65rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+.gb-discussion-comment {
+  border: 1px solid var(--gb-border);
+  border-radius: 0.45rem;
+  background: var(--gb-surface);
+  overflow: hidden;
+}
+.gb-discussion-replies {
+  border-top: 1px solid var(--gb-border);
+  padding: 0.4rem 0.6rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  background: color-mix(in srgb, var(--gb-bg) 70%, transparent);
+}
+.gb-discussion-reply {
+  border-left: 2px solid var(--gb-border);
+  padding-left: 0.55rem;
+}
+
+/* Pane loading / empty / error helpers */
+.gb-pane-loading,
+.gb-pane-empty,
+.gb-pane-error {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  padding: 1.1rem 0.85rem;
+  border-radius: 0.5rem;
+  border: 1px dashed var(--gb-border);
+  background: color-mix(in srgb, var(--gb-surface) 60%, transparent);
+  color: var(--gb-muted);
+  font-size: 0.8rem;
+  text-align: center;
+}
+.gb-pane-error {
+  border-style: solid;
+  border-color: color-mix(in srgb, var(--gb-error) 45%, transparent);
+  color: #fecaca;
+}
+.gb-pane-error button {
+  color: var(--gb-teal);
+  font-weight: 600;
+}
+
+/* Markdown content */
 .gb-review-markdown {
   flex: 1;
   min-height: 0;
@@ -153,7 +600,7 @@
 }
 .gb-review-summary {
   flex: none;
-  max-height: 38%;
+  max-height: 44%;
   display: flex;
   flex-direction: column;
 }
@@ -175,9 +622,6 @@
   padding: 0.35em 0.7em;
   border-radius: 0.4rem;
   font-weight: 600;
-}
-.gb-review-summary button:disabled {
-  opacity: 0.5;
 }
 .gb-review-summary-scroll {
   overflow: auto;
@@ -204,11 +648,28 @@
   font-size: 0.73rem;
   color: var(--gb-muted);
 }
+.gb-review-loading button {
+  color: var(--gb-teal);
+  margin-left: 0.7em;
+}
+.gb-review-footer button {
+  display: inline-flex;
+  gap: 0.35rem;
+  align-items: center;
+  white-space: nowrap;
+  padding: 0.45em 0.8em;
+  border: 1px solid var(--gb-border);
+  border-radius: 0.4rem;
+}
 .gb-review-summary dt button {
   display: flex;
   align-items: center;
   gap: 0.25rem;
   color: var(--gb-teal);
+}
+.gb-review-pane header p button {
+  color: var(--gb-teal);
+  margin-left: 0.7em;
 }
 .gb-review-summary dd {
   margin-top: 0.15rem;
@@ -221,11 +682,6 @@
 }
 .gb-review-error {
   color: var(--gb-error);
-}
-.gb-review-loading button,
-.gb-review-pane header p button {
-  color: var(--gb-teal);
-  margin-left: 0.7em;
 }
 .gb-reading-tabs {
   display: none;
@@ -241,14 +697,8 @@
   border-top: 1px solid var(--gb-border);
   background: var(--gb-elevated);
 }
-.gb-review-footer button {
-  display: inline-flex;
-  gap: 0.35rem;
-  align-items: center;
-  white-space: nowrap;
-  padding: 0.45em 0.8em;
-  border: 1px solid var(--gb-border);
-  border-radius: 0.4rem;
+.gb-review-summary button:disabled {
+  opacity: 0.5;
 }
 .gb-review-footer button:disabled {
   opacity: 0.45;
@@ -260,9 +710,6 @@
 .gb-review-footer .gb-merge {
   margin-left: 0.65rem;
 }
-.gb-review-footer button:hover:enabled {
-  border-color: var(--gb-teal);
-}
 @media (max-width: 700px) {
   .gb-review-workspace {
     padding: 0.45rem;
@@ -271,16 +718,32 @@
   .gb-reading-tabs {
     display: flex;
     gap: 0.3rem;
+    min-width: 0;
   }
   .gb-reading-tabs button {
-    flex: 1;
+    flex: 1 1 0;
+    min-width: 0;
     border: 1px solid var(--gb-border);
-    border-radius: 0.3rem;
-    padding: 0.2rem;
+    border-radius: 0.35rem;
+    background: var(--gb-surface);
+    color: var(--gb-muted);
+    padding: 0.35rem 0.25rem;
+    font-size: 0.74rem;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .gb-reading-tabs button[aria-pressed="true"] {
     color: var(--gb-teal);
     border-color: var(--gb-teal);
+    background: color-mix(in srgb, var(--gb-teal) 12%, var(--gb-surface));
+  }
+  .gb-right-pane > header.gb-right-pane-header {
+    display: none;
+  }
+  .gb-right-pane-body {
+    padding: 0.5rem;
   }
   .gb-review-pane:not(.is-active) {
     display: none;
@@ -303,6 +766,7 @@
 
 .gb-review-shortcuts {
   display: flex;
+  flex-wrap: wrap;
   gap: 0.9rem;
   align-items: center;
   font-size: 0.75rem;
@@ -314,4 +778,18 @@
 .gb-review-shortcuts :is(a, button):hover {
   color: var(--gb-teal);
   text-decoration: underline;
+}
+.gb-review-meta a:hover {
+  color: var(--gb-fg);
+}
+.gb-right-pane-tabs > button:hover {
+  color: var(--gb-fg);
+}
+.gb-right-pane-tabs > button[aria-selected="true"] {
+  background: var(--gb-elevated);
+  color: var(--gb-fg);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--gb-teal) 55%, transparent);
+}
+.gb-review-footer button:hover:enabled {
+  border-color: var(--gb-teal);
 }
