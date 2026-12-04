@@ -47,10 +47,15 @@ export const commands = {
 	listPrIssues: (repoPath: string, options?: InvokeOptions) => __TAURI_INVOKE<GhContextItem_Serialize[]>("list_pr_issues", { repoPath }, options),
 	loadPrReadingDocuments: (repoPath: string, prNumber: number, options?: InvokeOptions) => __TAURI_INVOKE<PrReadingDocuments_Serialize>("load_pr_reading_documents", { repoPath, prNumber }, options),
 	loadLinkedReviewIssue: (repoPath: string, url: string, options?: InvokeOptions) => __TAURI_INVOKE<ReviewDocument_Serialize>("load_linked_review_issue", { repoPath, url }, options),
+	loadIssueReadingOverview: (repoPath: string, issueNumber: number, options?: InvokeOptions) => __TAURI_INVOKE<IssueReadingOverview_Serialize>("load_issue_reading_overview", { repoPath, issueNumber }, options),
+	loadLinkedReviewPr: (repoPath: string, prNumber: number, options?: InvokeOptions) => __TAURI_INVOKE<ReviewDocument_Serialize>("load_linked_review_pr", { repoPath, prNumber }, options),
+	loadIssueDiscussions: (repoPath: string, issueNumber: number, options?: InvokeOptions) => __TAURI_INVOKE<IssueDiscussionsPayload_Serialize>("load_issue_discussions", { repoPath, issueNumber }, options),
 	summarizeReviewDocuments: (request: SummarizeReviewRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<PrReadingSummary_Serialize>("summarize_review_documents", { request }, options),
 	openReviewUrl: (url: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("open_review_url", { url }, options),
 	/**  Phase 3: resolve a PR number to a concrete `DiffTarget` via local refs or `gh` CLI. */
 	resolvePrDiffTarget: (repoPath: string, prNumber: number, options?: InvokeOptions) => __TAURI_INVOKE<DiffTarget>("resolve_pr_diff_target", { repoPath, prNumber }, options),
+	/**  Resolve a commit OID to `DiffTarget::Commit`, fetching the PR ref or commit from remote if missing locally. */
+	resolveCommitDiffTarget: (repoPath: string, commitOid: string, prNumber: number | null, options?: InvokeOptions) => __TAURI_INVOKE<DiffTarget>("resolve_commit_diff_target", { repoPath, commitOid, prNumber }, options),
 	/**  Phase 2 (Worker F): gather Issue/PR context and generate a structured reviewer briefing. */
 	generateBriefing: (request: BriefingRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<ReviewBriefing_Serialize>("generate_briefing", { request }, options),
 	generatePrOverview: (request: PrOverviewRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<PrOverviewBriefing_Serialize>("generate_pr_overview", { request }, options),
@@ -645,6 +650,26 @@ export type DiffRowKind = "context" | "modify" | "insert" | "delete";
 
 export type DiffTarget = { kind: "commit"; oid: string } | { kind: "range"; base_oid: string; head_oid: string } | { kind: "working_tree" };
 
+export type DiscussionCommentItem = {
+	id: string,
+	author: string,
+	body: string,
+	created_at: string,
+	url: string,
+	is_answer: boolean,
+	resolved_images: { [key in string]: string },
+	replies: DiscussionReplyItem[],
+};
+
+export type DiscussionReplyItem = {
+	id: string,
+	author: string,
+	body: string,
+	created_at: string,
+	url: string,
+	resolved_images: { [key in string]: string },
+};
+
 /**  Request to drop selected stashes safely in strictly descending index order. */
 export type DropStashesRequest = DropStashesRequest_Serialize | DropStashesRequest_Deserialize;
 
@@ -845,7 +870,96 @@ export type InstalledBotCandidate = {
 	app_slug: string,
 };
 
+export type IssueCommentItem = {
+	id: string,
+	author: string,
+	body: string,
+	created_at: string,
+	url: string,
+	resolved_images: { [key in string]: string },
+};
+
+export type IssueDiscussionsPayload = IssueDiscussionsPayload_Serialize | IssueDiscussionsPayload_Deserialize;
+
+export type IssueDiscussionsPayload_Deserialize = {
+	discussions_enabled: boolean,
+	comments: IssueCommentItem[],
+	discussions: LinkedDiscussionItem_Deserialize[],
+};
+
+export type IssueDiscussionsPayload_Serialize = {
+	discussions_enabled: boolean,
+	comments: IssueCommentItem[],
+	discussions: LinkedDiscussionItem_Serialize[],
+};
+
+export type IssueReadingOverview = IssueReadingOverview_Serialize | IssueReadingOverview_Deserialize;
+
+export type IssueReadingOverview_Deserialize = {
+	issue: ReviewDocument_Deserialize,
+	state: string,
+	has_discussions_enabled: boolean,
+	linked_prs: LinkedIssuePr_Deserialize[],
+};
+
+export type IssueReadingOverview_Serialize = {
+	issue: ReviewDocument_Serialize,
+	state: string,
+	has_discussions_enabled: boolean,
+	linked_prs: LinkedIssuePr_Serialize[],
+};
+
 export type KeyStorageBackend = "mac_os_keychain" | "linux_secret_service" | "protected_local_file";
+
+export type LinkedDiscussionItem = LinkedDiscussionItem_Serialize | LinkedDiscussionItem_Deserialize;
+
+export type LinkedDiscussionItem_Deserialize = {
+	number: number,
+	title: string,
+	body: string,
+	url: string,
+	author: string,
+	created_at: string,
+	category?: string | null,
+	is_answered: boolean,
+	resolved_images: { [key in string]: string },
+	comments: DiscussionCommentItem[],
+};
+
+export type LinkedDiscussionItem_Serialize = {
+	number: number,
+	title: string,
+	body: string,
+	url: string,
+	author: string,
+	created_at: string,
+	category: string | null,
+	is_answered: boolean,
+	resolved_images: { [key in string]: string },
+	comments: DiscussionCommentItem[],
+};
+
+export type LinkedIssuePr = LinkedIssuePr_Serialize | LinkedIssuePr_Deserialize;
+
+export type LinkedIssuePr_Deserialize = {
+	number: number,
+	title: string,
+	state: string,
+	url: string,
+	head_ref?: string | null,
+	base_ref?: string | null,
+	author_login?: string | null,
+};
+
+export type LinkedIssuePr_Serialize = {
+	number: number,
+	title: string,
+	state: string,
+	url: string,
+	head_ref: string | null,
+	base_ref: string | null,
+	author_login: string | null,
+};
 
 export type LinkedReviewIssue = {
 	number: number,
@@ -964,6 +1078,18 @@ export type PrActionResult_Serialize = {
 	url: string | null,
 };
 
+export type PrCommitItem = {
+	oid: string,
+	short_oid: string,
+	subject: string,
+	body: string,
+	author: string,
+	committed_at: string,
+	additions: number,
+	deletions: number,
+	changed_files: number,
+};
+
 export type PrOverviewBriefing = PrOverviewBriefing_Serialize | PrOverviewBriefing_Deserialize;
 
 export type PrOverviewBriefing_Deserialize = {
@@ -1039,11 +1165,13 @@ export type PrReadingDocuments = PrReadingDocuments_Serialize | PrReadingDocumen
 export type PrReadingDocuments_Deserialize = {
 	pr: ReviewDocument_Deserialize,
 	issues: LinkedReviewIssue[],
+	commits: PrCommitItem[],
 };
 
 export type PrReadingDocuments_Serialize = {
 	pr: ReviewDocument_Serialize,
 	issues: LinkedReviewIssue[],
+	commits: PrCommitItem[],
 };
 
 export type PrReadingSummary = PrReadingSummary_Serialize | PrReadingSummary_Deserialize;

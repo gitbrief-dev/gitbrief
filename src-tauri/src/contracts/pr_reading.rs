@@ -22,10 +22,96 @@ pub struct LinkedReviewIssue {
     pub url: String,
 }
 
+#[derive(Debug, Clone, Serialize, Type)]
+pub struct PrCommitItem {
+    pub oid: String,
+    pub short_oid: String,
+    pub subject: String,
+    pub body: String,
+    pub author: String,
+    pub committed_at: String,
+    pub additions: u32,
+    pub deletions: u32,
+    pub changed_files: u32,
+}
+
 #[derive(Debug, Serialize, Type)]
 pub struct PrReadingDocuments {
     pub pr: ReviewDocument,
     pub issues: Vec<LinkedReviewIssue>,
+    pub commits: Vec<PrCommitItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Type)]
+pub struct LinkedIssuePr {
+    pub number: u32,
+    pub title: String,
+    pub state: String,
+    pub url: String,
+    pub head_ref: Option<String>,
+    pub base_ref: Option<String>,
+    pub author_login: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Type)]
+pub struct IssueReadingOverview {
+    pub issue: ReviewDocument,
+    pub state: String,
+    pub has_discussions_enabled: bool,
+    pub linked_prs: Vec<LinkedIssuePr>,
+}
+
+#[derive(Debug, Clone, Serialize, Type)]
+pub struct IssueCommentItem {
+    pub id: String,
+    pub author: String,
+    pub body: String,
+    pub created_at: String,
+    pub url: String,
+    pub resolved_images: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Type)]
+pub struct DiscussionReplyItem {
+    pub id: String,
+    pub author: String,
+    pub body: String,
+    pub created_at: String,
+    pub url: String,
+    pub resolved_images: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Type)]
+pub struct DiscussionCommentItem {
+    pub id: String,
+    pub author: String,
+    pub body: String,
+    pub created_at: String,
+    pub url: String,
+    pub is_answer: bool,
+    pub resolved_images: BTreeMap<String, String>,
+    pub replies: Vec<DiscussionReplyItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Type)]
+pub struct LinkedDiscussionItem {
+    pub number: u32,
+    pub title: String,
+    pub body: String,
+    pub url: String,
+    pub author: String,
+    pub created_at: String,
+    pub category: Option<String>,
+    pub is_answered: bool,
+    pub resolved_images: BTreeMap<String, String>,
+    pub comments: Vec<DiscussionCommentItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Type)]
+pub struct IssueDiscussionsPayload {
+    pub discussions_enabled: bool,
+    pub comments: Vec<IssueCommentItem>,
+    pub discussions: Vec<LinkedDiscussionItem>,
 }
 
 #[derive(Debug, Deserialize, Type)]
