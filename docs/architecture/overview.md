@@ -24,6 +24,7 @@ gitbrief/
     src/
       main.rs                    # プロセスの入口。引数の解釈結果に従い、画面を開くのは引数なしのときだけ
       invocation.rs              # 起動引数の解釈（引数なし=画面 / agent-auth / GIT_ASKPASS 応答 / --help・--version / 不明な引数はエラー終了）
+      single_instance.rs         # 多重起動の防止（配布ビルドのみ。2 つ目の起動は窓を作る前に終了し、起動済みの画面を手前に出す。開発ビルドと GITBRIEF_ALLOW_MULTIPLE_INSTANCES=1 は対象外。起動済みの側が停止中・終了途中で引き継ぎに応じないと、2 つ目は待ち続けるかエラー終了する）
       memory.rs                  # 省メモリ制御（WebKitGTK・glibc mallopt/malloc_trim・libgit2上限・軽量Tokio・release_idle_memory）
       observability.rs           # ローカルJSONログ（既定・完全オフライン、256行バッファ）+ 任意 OTLP/Pyroscope
       bin/perf_bench.rs          # 1,000コミット・1万行超ファイル合成ベンチマーク
