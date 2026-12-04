@@ -4,6 +4,8 @@ import {
   ArrowUpFromLine,
   Bot,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Crosshair,
   FileDiff,
   GitBranchPlus,
@@ -16,10 +18,39 @@ import {
   Undo2,
   X,
 } from "lucide-react";
-import { type FormEvent, useEffect, useState } from "react";
+import { type FormEvent, useEffect, useRef, useState } from "react";
 
 export type InlineGraphFormKind = "branch" | "tag" | null;
 export type GraphSyncBusyAction = "fetch" | "pull" | "push" | "push_bot" | null;
+
+export const SYNC_BANNER_HEADLINE_MAX_CHARS = 140;
+
+export interface FormattedSyncBannerMessage {
+  headline: string;
+  fullText: string;
+  hasDetails: boolean;
+  extraLineCount: number;
+}
+
+export function formatSyncBannerMessage(raw: string): FormattedSyncBannerMessage {
+  const normalized = raw.replace(/\r\n?/g, "\n").trim();
+  const nonEmptyLines = normalized
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  const firstLine = nonEmptyLines[0] ?? "";
+  const extraLineCount = Math.max(0, nonEmptyLines.length - 1);
+  const isOverLength = firstLine.length > SYNC_BANNER_HEADLINE_MAX_CHARS;
+  const headline = isOverLength
+    ? `${firstLine.slice(0, SYNC_BANNER_HEADLINE_MAX_CHARS - 1).trimEnd()}…`
+    : firstLine;
+  return {
+    headline,
+    fullText: normalized,
+    hasDetails: extraLineCount > 0 || isOverLength,
+    extraLineCount,
+  };
+}
 
 export interface GraphToolbarProps {
   headBranch: string | null;
@@ -48,6 +79,8 @@ export interface GraphToolbarProps {
   syncStatusMessage: string | null;
   syncErrorMessage: string | null;
   onDismissSyncMessage: () => void;
+  onSyncDetailsExpandedChange?: (expanded: boolean) => void;
+  initialSyncDetailsExpanded?: boolean;
   onGitFetch: () => void;
   onGitPull: () => void;
   onGitPush: () => void;
@@ -176,6 +209,8 @@ export function GraphToolbar({
   syncStatusMessage,
   syncErrorMessage,
   onDismissSyncMessage,
+  onSyncDetailsExpandedChange,
+  initialSyncDetailsExpanded = false,
   onGitFetch,
   onGitPull,
   onGitPush,
@@ -198,6 +233,28 @@ export function GraphToolbar({
   const [tagName, setTagName] = useState("");
   const [tagTargetOid, setTagTargetOid] = useState("");
   const [tagMessage, setTagMessage] = useState("");
+
+  const activeSyncMessage = syncErrorMessage ?? syncStatusMessage;
+  const [syncDetailsExpanded, setSyncDetailsExpanded] = useState<boolean>(
+    initialSyncDetailsExpanded,
+  );
+  const prevSyncMessageRef = useRef<string | null>(activeSyncMessage);
+
+  useEffect(() => {
+    if (prevSyncMessageRef.current !== activeSyncMessage) {
+      prevSyncMessageRef.current = activeSyncMessage;
+      setSyncDetailsExpanded(false);
+      onSyncDetailsExpandedChange?.(false);
+    }
+  }, [activeSyncMessage, onSyncDetailsExpandedChange]);
+
+  function handleToggleSyncDetails() {
+    const next = !syncDetailsExpanded;
+    setSyncDetailsExpanded(next);
+    onSyncDetailsExpandedChange?.(next);
+  }
+
+  const formattedSyncBanner = activeSyncMessage ? formatSyncBannerMessage(activeSyncMessage) : null;
 
   useEffect(() => {
     if (activeInlineForm === "branch") {
@@ -579,30 +636,76 @@ export function GraphToolbar({
       )}
 
       {/* Feedback Banner */}
-      {(syncStatusMessage || syncErrorMessage) && (
+      {formattedSyncBanner && formattedSyncBanner.headline.length > 0 && (
         <div
-          className={`flex items-center justify-between gap-2 border-t px-3 py-1 text-[11px] ${
+          data-testid="graph-sync-banner"
+          role={syncErrorMessage ? "alert" : "status"}
+          aria-live={syncErrorMessage ? "assertive" : "polite"}
+          className={`min-w-0 border-t px-3 py-1 text-[11px] ${
             syncErrorMessage
               ? "border-[var(--gb-error)]/40 bg-[var(--gb-error)]/10 text-[var(--gb-error)]"
               : "border-[var(--gb-success)]/30 bg-[var(--gb-success)]/10 text-[var(--gb-success)]"
           }`}
         >
-          <span className="flex items-center gap-1.5">
-            {syncErrorMessage ? (
-              <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-            ) : (
-              <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-            )}
-            <span>{syncErrorMessage ?? syncStatusMessage}</span>
-          </span>
-          <button
-            type="button"
-            onClick={onDismissSyncMessage}
-            aria-label="通知を閉じる"
-            className="rounded p-0.5 opacity-80 hover:opacity-100"
-          >
-            <X className="h-3 w-3" />
-          </button>
+          <div className="flex min-w-0 items-center justify-between gap-2">
+            <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
+              {syncErrorMessage ? (
+                <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+              ) : (
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+              )}
+              <span
+                data-testid="graph-sync-banner-text"
+                title={formattedSyncBanner.headline}
+                className="min-w-0 flex-1 truncate whitespace-nowrap"
+              >
+                {formattedSyncBanner.headline}
+              </span>
+              {formattedSyncBanner.extraLineCount > 0 && (
+                <span
+                  data-testid="graph-sync-banner-extra-lines"
+                  className="shrink-0 whitespace-nowrap rounded border border-current/25 px-1 py-0.2 font-mono text-[10px] opacity-85"
+                >
+                  +{formattedSyncBanner.extraLineCount}行
+                </span>
+              )}
+            </div>
+            <div className="flex shrink-0 items-center gap-1">
+              {formattedSyncBanner.hasDetails && (
+                <button
+                  type="button"
+                  data-testid="graph-sync-banner-toggle"
+                  aria-expanded={syncDetailsExpanded}
+                  onClick={handleToggleSyncDetails}
+                  className="flex shrink-0 items-center gap-0.5 whitespace-nowrap rounded border border-current/30 px-1.5 py-0.5 text-[10px] font-medium opacity-90 transition-opacity hover:opacity-100"
+                >
+                  <span>{syncDetailsExpanded ? "詳細を閉じる" : "詳細"}</span>
+                  {syncDetailsExpanded ? (
+                    <ChevronUp className="h-3 w-3 shrink-0" />
+                  ) : (
+                    <ChevronDown className="h-3 w-3 shrink-0" />
+                  )}
+                </button>
+              )}
+              <button
+                type="button"
+                data-testid="graph-sync-banner-dismiss"
+                onClick={onDismissSyncMessage}
+                aria-label="通知を閉じる"
+                className="shrink-0 rounded p-0.5 opacity-80 hover:opacity-100"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </div>
+          </div>
+          {formattedSyncBanner.hasDetails && syncDetailsExpanded && (
+            <pre
+              data-testid="graph-sync-banner-details"
+              className="mt-1.5 max-h-36 overflow-x-auto overflow-y-auto whitespace-pre-wrap break-words rounded border border-current/20 bg-[var(--gb-bg)]/60 p-2 font-mono text-[10.5px] leading-relaxed text-[var(--gb-fg)]"
+            >
+              {formattedSyncBanner.fullText}
+            </pre>
+          )}
         </div>
       )}
     </div>

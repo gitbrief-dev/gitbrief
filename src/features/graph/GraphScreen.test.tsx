@@ -47,9 +47,16 @@ import {
   resolveInitialSelectedCommitOid,
   resolveRangeToHeadTransition,
   resolveSelectionAfterOrientationSwitch,
+  SYNC_STATUS_AUTO_DISMISS_MS,
+  shouldAutoDismissSyncStatus,
   upsertBoundedRecord,
 } from "./GraphScreen";
-import { GraphToolbar, GraphToolbarBotControls } from "./GraphToolbar";
+import {
+  formatSyncBannerMessage,
+  GraphToolbar,
+  GraphToolbarBotControls,
+  SYNC_BANNER_HEADLINE_MAX_CHARS,
+} from "./GraphToolbar";
 import {
   buildGraphRangeBriefingContext,
   normalizeCommitRange,
@@ -2036,5 +2043,142 @@ describe("GraphScreen & subcomponents", () => {
     );
     expect(horizontalWithoutPrHtml).not.toContain('data-testid="horizontal-open-pr-btn"');
     expect(horizontalWithoutPrHtml).not.toContain("Brief Me (#42)");
+  });
+
+  it("caps massive multi-line sync messages in GraphToolbar banner to a compact single line with bounded scrollable details", () => {
+    // 1. Pure formatter: concise single-line message has no details
+    const concise = formatSyncBannerMessage("Pull 完了: 42件のファイルを更新 (+1280 -340)");
+    expect(concise.headline).toBe("Pull 完了: 42件のファイルを更新 (+1280 -340)");
+    expect(concise.hasDetails).toBe(false);
+    expect(concise.extraLineCount).toBe(0);
+
+    // 2. Pure formatter: massive 200-line output condenses to first line + extra line count
+    const massiveLines = [
+      "Updating a1b2c3d..e4f5a6b",
+      "Fast-forward",
+      ...Array.from(
+        { length: 198 },
+        (_, i) => ` src/file_${String(i).padStart(3, "0")}.ts | 10 +++++-----`,
+      ),
+    ];
+    const massiveRaw = massiveLines.join("\n");
+    const formattedMassive = formatSyncBannerMessage(massiveRaw);
+    expect(formattedMassive.headline).toBe("Updating a1b2c3d..e4f5a6b");
+    expect(formattedMassive.headline).not.toContain("\n");
+    expect(formattedMassive.hasDetails).toBe(true);
+    expect(formattedMassive.extraLineCount).toBe(199);
+
+    // 3. Pure formatter: single ultra-long line truncates cleanly with ellipsis
+    const ultraLong = `Pull 完了: ${"segment/".repeat(40)}tail`;
+    const formattedLong = formatSyncBannerMessage(ultraLong);
+    expect(formattedLong.headline.length).toBeLessThanOrEqual(SYNC_BANNER_HEADLINE_MAX_CHARS);
+    expect(formattedLong.headline.endsWith("…")).toBe(true);
+    expect(formattedLong.hasDetails).toBe(true);
+    expect(formattedLong.extraLineCount).toBe(0);
+
+    // 4. Auto-dismiss guard only fires for green status banner when details are collapsed
+    expect(SYNC_STATUS_AUTO_DISMISS_MS).toBeGreaterThanOrEqual(5000);
+    expect(
+      shouldAutoDismissSyncStatus({
+        syncStatusMessage: "Pull 完了: すでに最新です",
+        syncErrorMessage: null,
+        syncDetailsExpanded: false,
+      }),
+    ).toBe(true);
+    expect(
+      shouldAutoDismissSyncStatus({
+        syncStatusMessage: "Pull 完了: すでに最新です",
+        syncErrorMessage: null,
+        syncDetailsExpanded: true,
+      }),
+    ).toBe(false);
+    expect(
+      shouldAutoDismissSyncStatus({
+        syncStatusMessage: "Pull 完了",
+        syncErrorMessage: "git_error: conflict",
+        syncDetailsExpanded: false,
+      }),
+    ).toBe(false);
+    expect(
+      shouldAutoDismissSyncStatus({
+        syncStatusMessage: null,
+        syncErrorMessage: null,
+        syncDetailsExpanded: false,
+      }),
+    ).toBe(false);
+
+    const baseToolbarProps = {
+      headBranch: "main",
+      searchQuery: "",
+      onChangeSearchQuery: vi.fn(),
+      totalCommitCount: 10,
+      filteredCommitCount: 10,
+      hasHeadCommit: true,
+      onJumpToHead: vi.fn(),
+      isDirty: false,
+      stagedCount: 0,
+      unstagedCount: 0,
+      ahead: 0,
+      behind: 0,
+      remoteName: "origin",
+      syncBusyAction: null,
+      onDismissSyncMessage: vi.fn(),
+      onGitFetch: vi.fn(),
+      onGitPull: vi.fn(),
+      onGitPush: vi.fn(),
+      onOpenWorkingTreeDiff: vi.fn(),
+      onCreateBranch: vi.fn().mockResolvedValue(true),
+      onCreateTag: vi.fn().mockResolvedValue(true),
+      defaultTargetOid: null,
+      defaultTargetLabel: null,
+      activeInlineForm: null,
+      onChangeActiveInlineForm: vi.fn(),
+      mutationBusy: false,
+    };
+
+    // 5. Concise green banner: single line, no detail toggle, dismiss button present
+    const conciseHtml = renderToStaticMarkup(
+      <GraphToolbar
+        {...baseToolbarProps}
+        syncStatusMessage="Pull 完了: 42件のファイルを更新 (+1280 -340)"
+        syncErrorMessage={null}
+      />,
+    );
+    expect(conciseHtml).toContain('data-testid="graph-sync-banner"');
+    expect(conciseHtml).toContain('role="status"');
+    expect(conciseHtml).toContain("Pull 完了: 42件のファイルを更新 (+1280 -340)");
+    expect(conciseHtml).toContain("truncate whitespace-nowrap");
+    expect(conciseHtml).toContain('data-testid="graph-sync-banner-dismiss"');
+    expect(conciseHtml).not.toContain('data-testid="graph-sync-banner-toggle"');
+    expect(conciseHtml).not.toContain('data-testid="graph-sync-banner-details"');
+
+    // 6. Massive multi-line notice (collapsed default): keeps single-line headline, omits lines 2..200
+    const collapsedMassiveHtml = renderToStaticMarkup(
+      <GraphToolbar {...baseToolbarProps} syncStatusMessage={massiveRaw} syncErrorMessage={null} />,
+    );
+    expect(collapsedMassiveHtml).toContain('data-testid="graph-sync-banner"');
+    expect(collapsedMassiveHtml).toContain("Updating a1b2c3d..e4f5a6b");
+    expect(collapsedMassiveHtml).toContain('data-testid="graph-sync-banner-extra-lines"');
+    expect(collapsedMassiveHtml).toContain("+199行");
+    expect(collapsedMassiveHtml).toContain('data-testid="graph-sync-banner-toggle"');
+    expect(collapsedMassiveHtml).toContain('aria-expanded="false"');
+    expect(collapsedMassiveHtml).not.toContain("src/file_197.ts");
+    expect(collapsedMassiveHtml).not.toContain('data-testid="graph-sync-banner-details"');
+
+    // 7. Massive multi-line notice (expanded): bounded scrollable <pre> with max-h-36 & overflow-y-auto
+    const expandedMassiveHtml = renderToStaticMarkup(
+      <GraphToolbar
+        {...baseToolbarProps}
+        syncStatusMessage={null}
+        syncErrorMessage={massiveRaw}
+        initialSyncDetailsExpanded={true}
+      />,
+    );
+    expect(expandedMassiveHtml).toContain('role="alert"');
+    expect(expandedMassiveHtml).toContain('aria-expanded="true"');
+    expect(expandedMassiveHtml).toContain('data-testid="graph-sync-banner-details"');
+    expect(expandedMassiveHtml).toContain("max-h-36");
+    expect(expandedMassiveHtml).toContain("overflow-y-auto");
+    expect(expandedMassiveHtml).toContain("src/file_197.ts");
   });
 });
