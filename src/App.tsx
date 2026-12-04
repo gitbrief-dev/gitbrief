@@ -153,6 +153,29 @@ export function resolveTopbarGhContext(params: {
   return { primaryPrItem, primaryGhNumber, activeSourceLabel };
 }
 
+/**
+ * Resolves a clicked sidebar Issue or PR row into the `GhContextItem` opened in the unified
+ * 2-pane Issue/PR reading modal, reusing full GitHub metadata from `ghItems` when loaded.
+ */
+export function resolveSidebarPrIssueModalItem(
+  item: PrIssueItem,
+  ghItems: readonly GhContextItem[],
+): GhContextItem {
+  return (
+    ghItems.find((gh) => gh.number === item.number && (!item.kind || gh.kind === item.kind)) ?? {
+      number: item.number,
+      kind: item.kind ?? "pull_request",
+      title: item.title,
+      head_ref: item.branch ?? null,
+      base_ref: item.baseRef ?? null,
+      url: item.url ?? null,
+      state: item.state ?? "OPEN",
+      author_login: null,
+      is_bot_author: false,
+    }
+  );
+}
+
 function extractSymbolsFromFile(file: FullFileDiff | undefined): string[] {
   if (!file || file.is_binary) return [];
   const symbols = new Set<string>();
@@ -693,38 +716,25 @@ export function App() {
   }, []);
 
   const handleSelectPrIssue = useCallback(
-    async (item: PrIssueItem) => {
-      const matched: GhContextItem = ghItems.find(
-        (gh) => gh.number === item.number && (!item.kind || gh.kind === item.kind),
-      ) ?? {
-        number: item.number,
-        kind: item.kind ?? "pull_request",
-        title: item.title,
-        head_ref: item.branch ?? null,
-        base_ref: item.baseRef ?? null,
-        url: item.url ?? null,
-        state: item.state ?? "OPEN",
-        author_login: null,
-        is_bot_author: false,
-      };
+    (item: PrIssueItem) => {
+      const matched = resolveSidebarPrIssueModalItem(item, ghItems);
       setSelectedGhItem(matched);
+      setPrCompletionTargetPr(matched);
+      setBriefingOpen(false);
+      setPrCompletionOpen(true);
 
-      if (item.kind === "issue") {
-        setBriefingOpen(true);
-        return;
-      }
-
-      if (!repo || !isTauriRuntime()) return;
-      setErrorMessage(null);
-      try {
-        const target = await commands.resolvePrDiffTarget(repo.path, item.number);
-        applyDiffTarget(target);
-        setScreen("diff");
-      } catch (err) {
-        setErrorMessage(formatBriefingError(err));
+      if (matched.kind === "pull_request" && repo && isTauriRuntime()) {
+        void commands
+          .listWorktrees(repo.path)
+          .then((entries) => {
+            if (repoPathRef.current === repo.path) {
+              setWorktrees(entries);
+            }
+          })
+          .catch(() => {});
       }
     },
-    [ghItems, repo, applyDiffTarget],
+    [ghItems, repo],
   );
 
   const runWorkingTreeUpdate = useCallback(
@@ -1424,15 +1434,15 @@ export function App() {
   }, [tourState, syncDiffToTourStep]);
 
   const handleOpenPrCompletion = useCallback(
-    (prItem?: GhContextItem | null) => {
-      const targetPr = prItem ?? (selectedGhItem?.kind === "pull_request" ? selectedGhItem : null);
-      if (prItem?.kind === "pull_request") {
-        setSelectedGhItem(prItem);
+    (item?: GhContextItem | null) => {
+      const targetItem = item ?? (selectedGhItem?.kind === "pull_request" ? selectedGhItem : null);
+      if (item) {
+        setSelectedGhItem(item);
       }
-      setPrCompletionTargetPr(targetPr);
+      setPrCompletionTargetPr(targetItem);
       setBriefingOpen(false);
       setPrCompletionOpen(true);
-      if (repo && isTauriRuntime()) {
+      if (targetItem?.kind === "pull_request" && repo && isTauriRuntime()) {
         void commands
           .listWorktrees(repo.path)
           .then((entries) => {
@@ -1445,6 +1455,45 @@ export function App() {
     },
     [selectedGhItem, repo],
   );
+
+  const handleOpenPrDiffFromModal = useCallback(
+    async (prNumber: number) => {
+      if (!repo || !isTauriRuntime()) return;
+      setErrorMessage(null);
+      const target = await commands.resolvePrDiffTarget(repo.path, prNumber);
+      const matchedPr = ghItems.find((gh) => gh.kind === "pull_request" && gh.number === prNumber);
+      if (matchedPr) {
+        setSelectedGhItem(matchedPr);
+      }
+      applyDiffTarget(target);
+      setPrCompletionOpen(false);
+      setPrCompletionTargetPr(null);
+      setScreen("diff");
+    },
+    [repo, ghItems, applyDiffTarget],
+  );
+
+  const handleOpenCommitDiffFromModal = useCallback(
+    async (commitOid: string, prNumber: number) => {
+      if (!repo || !isTauriRuntime()) return;
+      setErrorMessage(null);
+      const target = await commands.resolveCommitDiffTarget(repo.path, commitOid, prNumber);
+      applyDiffTarget(target);
+      setPrCompletionOpen(false);
+      setPrCompletionTargetPr(null);
+      setScreen("diff");
+    },
+    [repo, applyDiffTarget],
+  );
+
+  const handleOpenBriefMeFromModal = useCallback((item: GhContextItem) => {
+    setSelectedGhItem(item);
+    setBriefingScenario(DEFAULT_BRIEFING_SCENARIO);
+    setBriefingRangeLabel(null);
+    setPrCompletionOpen(false);
+    setPrCompletionTargetPr(null);
+    setBriefingOpen(true);
+  }, []);
 
   const handlePushAsBot = useCallback(async () => {
     if (!repo || !isTauriRuntime()) {
@@ -1523,8 +1572,9 @@ export function App() {
     [repo, applyDiffTarget],
   );
 
-  const activeCompletionPr =
+  const activeReadingItem =
     prCompletionTargetPr ?? (selectedGhItem?.kind === "pull_request" ? selectedGhItem : null);
+  const activeCompletionPr = activeReadingItem?.kind === "pull_request" ? activeReadingItem : null;
 
   const activeAvailableModelIds = useMemo(
     () => providers.find((entry) => entry.provider === provider)?.models.map((m) => m.id) ?? [],
@@ -2458,15 +2508,19 @@ export function App() {
 
       {prCompletionOpen && (
         <PrCompletionModal
-          key={`${repo?.path ?? ""}:${activeCompletionPr?.number ?? 0}`}
+          key={`${repo?.path ?? ""}:${activeReadingItem?.kind ?? "none"}:${activeReadingItem?.number ?? 0}`}
           effort={effort}
           isOpen={prCompletionOpen}
-          onClose={() => setPrCompletionOpen(false)}
+          onClose={() => {
+            setPrCompletionOpen(false);
+            setPrCompletionTargetPr(null);
+          }}
           repoPath={repo?.path ?? null}
-          prItem={activeCompletionPr}
+          prItem={activeReadingItem}
           agentBotStatus={agentBotStatus}
           onOpenAgentBotSetup={() => {
             setPrCompletionOpen(false);
+            setPrCompletionTargetPr(null);
             openSettings("setup");
           }}
           provider={provider}
@@ -2474,8 +2528,16 @@ export function App() {
           availableModelIds={activeAvailableModelIds}
           activeThreads={activeReviewThreadsForQuote}
           linkedWorktreePath={linkedWorktreePath}
+          onOpenPrDiff={handleOpenPrDiffFromModal}
+          onOpenCommitDiff={handleOpenCommitDiffFromModal}
+          onOpenBriefMe={handleOpenBriefMeFromModal}
+          onSwitchItem={(nextItem) => {
+            setSelectedGhItem(nextItem);
+            setPrCompletionTargetPr(nextItem);
+          }}
           onRequestWorktreeCleanup={(headRef) => {
             setPrCompletionOpen(false);
+            setPrCompletionTargetPr(null);
             setScreen("graph");
             setWorktreeCleanupRequest((prev) => ({
               headRef,

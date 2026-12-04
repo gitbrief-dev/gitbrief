@@ -2,8 +2,8 @@ pub(crate) mod gh;
 mod pr_reading;
 mod prompt;
 pub use pr_reading::{
-    load_linked_review_issue, load_pr_reading_documents, open_review_url,
-    summarize_review_documents,
+    load_issue_discussions, load_issue_reading_overview, load_linked_review_issue,
+    load_linked_review_pr, load_pr_reading_documents, open_review_url, summarize_review_documents,
 };
 
 #[cfg(test)]
@@ -56,6 +56,74 @@ pub async fn resolve_pr_diff_target(
     pr_number: u32,
 ) -> Result<DiffTarget, AppError> {
     crate::run_blocking(move || resolve_pr_diff_target_sync(repo_path, pr_number)).await
+}
+
+/// Resolve a commit OID to `DiffTarget::Commit`, fetching the PR ref or commit from remote if missing locally.
+#[tauri::command]
+#[specta::specta]
+#[tracing::instrument(
+    skip_all,
+    fields(
+        has_pr_number = pr_number.is_some(),
+        resolution_source = tracing::field::Empty
+    )
+)]
+pub async fn resolve_commit_diff_target(
+    repo_path: String,
+    commit_oid: String,
+    pr_number: Option<u32>,
+) -> Result<DiffTarget, AppError> {
+    crate::run_blocking(move || resolve_commit_diff_target_sync(repo_path, commit_oid, pr_number))
+        .await
+}
+
+pub(crate) fn resolve_commit_diff_target_sync(
+    repo_path: String,
+    commit_oid: String,
+    pr_number: Option<u32>,
+) -> Result<DiffTarget, AppError> {
+    let trimmed = commit_oid.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::InvalidRevision(
+            "コミット OID を指定してください。".to_string(),
+        ));
+    }
+    let repo = Repository::discover(Path::new(&repo_path))
+        .map_err(|err| AppError::RepoNotFound(format!("{repo_path}: {err}")))?;
+    let repo_root = repo_git_path(&repo);
+    let span = tracing::Span::current();
+
+    if let Some(oid) = resolve_commit_oid(&repo, trimmed) {
+        span.record("resolution_source", "local");
+        return Ok(DiffTarget::Commit {
+            oid: oid.to_string(),
+        });
+    }
+
+    if let Some(remote) = select_remote_name(&repo) {
+        if let Some(num) = pr_number.filter(|n| *n > 0) {
+            if fetch_pr_head_ref(&repo_root, &remote, num) {
+                if let Some(oid) = resolve_commit_oid(&repo, trimmed) {
+                    span.record("resolution_source", "pr_ref_fetch");
+                    return Ok(DiffTarget::Commit {
+                        oid: oid.to_string(),
+                    });
+                }
+            }
+        }
+        if is_safe_git_ref_name(trimmed) && run_git_fetch(&repo_root, &remote, trimmed) {
+            if let Some(oid) = resolve_commit_oid(&repo, trimmed) {
+                span.record("resolution_source", "direct_oid_fetch");
+                return Ok(DiffTarget::Commit {
+                    oid: oid.to_string(),
+                });
+            }
+        }
+    }
+
+    Err(AppError::InvalidRevision(format!(
+        "コミット `{trimmed}` をローカル Git オブジェクトへ解決できませんでした。リモートから fetch できる状態か確認してください。"
+    )))
 }
 
 pub(crate) fn resolve_pr_diff_target_sync(
@@ -1739,4 +1807,49 @@ fn load_target_diff(
         file_filter: file_filter.map(str::to_string),
         ignore_whitespace: false,
     })
+}
+
+#[cfg(test)]
+mod commit_diff_target_tests {
+    use super::*;
+
+    #[test]
+    fn resolves_local_commit_by_full_and_short_oid_and_rejects_invalid() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::init(dir.path()).unwrap();
+        let sig = git2::Signature::now("Test Author", "test@example.com").unwrap();
+        let tree_id = {
+            let mut idx = repo.index().unwrap();
+            idx.write_tree().unwrap()
+        };
+        let tree = repo.find_tree(tree_id).unwrap();
+        let commit_oid = repo
+            .commit(Some("HEAD"), &sig, &sig, "Initial commit", &tree, &[])
+            .unwrap();
+        let full_oid = commit_oid.to_string();
+        let short_oid = &full_oid[..7];
+        let repo_path = dir.path().to_string_lossy().into_owned();
+
+        let resolved_full =
+            resolve_commit_diff_target_sync(repo_path.clone(), full_oid.clone(), None).unwrap();
+        assert!(matches!(resolved_full, DiffTarget::Commit { oid } if oid == full_oid));
+
+        let resolved_short =
+            resolve_commit_diff_target_sync(repo_path.clone(), short_oid.to_string(), Some(50))
+                .unwrap();
+        assert!(matches!(resolved_short, DiffTarget::Commit { oid } if oid == full_oid));
+
+        assert!(matches!(
+            resolve_commit_diff_target_sync(repo_path.clone(), "   ".into(), None),
+            Err(AppError::InvalidRevision(_))
+        ));
+        assert!(matches!(
+            resolve_commit_diff_target_sync(
+                repo_path,
+                "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".into(),
+                None,
+            ),
+            Err(AppError::InvalidRevision(_))
+        ));
+    }
 }

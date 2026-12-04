@@ -1,20 +1,40 @@
 use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
 
 use serde::Deserialize;
 use serde_json::json;
 
-use super::gh::{format_gh_action_error, validate_pr_number, GhRunner, SystemGhRunner};
+use super::gh::{
+    format_gh_action_error, validate_pr_number, GhCliFailure, GhRunner, SystemGhRunner,
+};
 use super::resolve_repo_root;
 use crate::contracts::{
-    AppError, LinkedReviewIssue, PrReadingDocuments, PrReadingSummary, ReviewClaim, ReviewDocument,
-    ReviewSource, SummarizeReviewRequest,
+    AppError, DiscussionCommentItem, DiscussionReplyItem, IssueCommentItem,
+    IssueDiscussionsPayload, IssueReadingOverview, LinkedDiscussionItem, LinkedIssuePr,
+    LinkedReviewIssue, PrCommitItem, PrReadingDocuments, PrReadingSummary, ReviewClaim,
+    ReviewDocument, ReviewSource, SummarizeReviewRequest,
 };
 use crate::features::ai_providers::{create_provider, ProviderPromptRequest};
 
 const PR_QUERY: &str = "query($owner:String!, $repo:String!, $pr:Int!, $endCursor:String) {
   repository(owner:$owner,name:$repo) { pullRequest(number:$pr) {
     number title body bodyHTML url
-    commits(first:30) { nodes { commit { message } } }
+    commits(first:100) {
+      nodes {
+        commit {
+          oid
+          abbreviatedOid
+          messageHeadline
+          messageBody
+          message
+          committedDate
+          additions
+          deletions
+          changedFilesIfAvailable
+          author { name user { login } }
+        }
+      }
+    }
     closingIssuesReferences(first:100,after:$endCursor) {
       nodes {number title url} pageInfo {hasNextPage endCursor}
     }
@@ -27,7 +47,98 @@ const ISSUE_QUERY: &str = "query($owner:String!, $repo:String!, $number:Int!) {
   }
 }";
 
+const SINGLE_PR_QUERY: &str = "query($owner:String!, $repo:String!, $pr:Int!) {
+  repository(owner:$owner,name:$repo) {
+    pullRequest(number:$pr) { number title body bodyHTML url }
+  }
+}";
+
+const ISSUE_OVERVIEW_QUERY: &str =
+    "query($owner:String!, $repo:String!, $number:Int!, $endCursor:String) {
+  repository(owner:$owner,name:$repo) {
+    hasDiscussionsEnabled
+    issue(number:$number) {
+      number title body bodyHTML url state
+      timelineItems(
+        first:100,
+        after:$endCursor,
+        itemTypes:[CROSS_REFERENCED_EVENT, CONNECTED_EVENT, CLOSED_EVENT]
+      ) {
+        nodes {
+          __typename
+          ... on CrossReferencedEvent {
+            source {
+              __typename
+              ... on PullRequest {
+                number title state url headRefName baseRefName author { login }
+              }
+            }
+          }
+          ... on ConnectedEvent {
+            source {
+              __typename
+              ... on PullRequest {
+                number title state url headRefName baseRefName author { login }
+              }
+            }
+            subject {
+              __typename
+              ... on PullRequest {
+                number title state url headRefName baseRefName author { login }
+              }
+            }
+          }
+          ... on ClosedEvent {
+            closer {
+              __typename
+              ... on PullRequest {
+                number title state url headRefName baseRefName author { login }
+              }
+            }
+          }
+        }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+  }
+}";
+
+const ISSUE_COMMENTS_QUERY: &str =
+    "query($owner:String!, $repo:String!, $number:Int!, $endCursor:String) {
+  repository(owner:$owner,name:$repo) {
+    hasDiscussionsEnabled
+    issue(number:$number) {
+      url
+      body
+      comments(first:100,after:$endCursor) {
+        nodes {
+          id url body bodyHTML createdAt
+          author { login }
+        }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+  }
+}";
+
+const DISCUSSION_FIELDS: &str = "number title body bodyHTML url createdAt isAnswered
+  category { name }
+  author { login }
+  comments(first:30) {
+    nodes {
+      id url body bodyHTML createdAt isAnswer
+      author { login }
+      replies(first:20) {
+        nodes {
+          id url body bodyHTML createdAt
+          author { login }
+        }
+      }
+    }
+  }";
+
 const MAX_EXTRA_REFERENCED_ISSUES: usize = 20;
+const MAX_LINKED_DISCUSSIONS: usize = 10;
 
 #[derive(Deserialize)]
 struct Page {
@@ -64,10 +175,40 @@ struct CommitConnection {
 struct CommitNodeWrapper {
     commit: CommitMessageNode,
 }
+#[derive(Default, Deserialize)]
+struct CommitAuthorUser {
+    #[serde(default)]
+    login: Option<String>,
+}
+#[derive(Default, Deserialize)]
+struct CommitAuthorNode {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    user: Option<CommitAuthorUser>,
+}
 #[derive(Deserialize)]
 struct CommitMessageNode {
     #[serde(default)]
+    oid: String,
+    #[serde(default, rename = "abbreviatedOid")]
+    abbreviated_oid: String,
+    #[serde(default, rename = "messageHeadline")]
+    message_headline: String,
+    #[serde(default, rename = "messageBody")]
+    message_body: String,
+    #[serde(default)]
     message: String,
+    #[serde(default, rename = "committedDate")]
+    committed_date: String,
+    #[serde(default)]
+    additions: Option<i32>,
+    #[serde(default)]
+    deletions: Option<i32>,
+    #[serde(default, rename = "changedFilesIfAvailable")]
+    changed_files_if_available: Option<i32>,
+    #[serde(default)]
+    author: Option<CommitAuthorNode>,
 }
 #[derive(Deserialize)]
 struct IssueConnection {
@@ -84,16 +225,217 @@ struct SingleIssueRepositoryData {
 }
 #[derive(Deserialize)]
 struct SingleIssueData {
-    issue: Option<RawIssueDocument>,
+    issue: Option<RawDocumentNode>,
 }
 #[derive(Deserialize)]
-struct RawIssueDocument {
+struct SinglePrPage {
+    data: SinglePrRepositoryData,
+}
+#[derive(Deserialize)]
+struct SinglePrRepositoryData {
+    repository: Option<SinglePrData>,
+}
+#[derive(Deserialize)]
+struct SinglePrData {
+    #[serde(rename = "pullRequest")]
+    pull_request: Option<RawDocumentNode>,
+}
+#[derive(Deserialize)]
+struct RawDocumentNode {
     number: u32,
     title: String,
+    #[serde(default)]
     body: String,
     #[serde(default, rename = "bodyHTML")]
     body_html: String,
     url: String,
+}
+
+#[derive(Default, Deserialize)]
+struct RawActorLogin {
+    #[serde(default)]
+    login: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct IssueOverviewPage {
+    data: IssueOverviewRepositoryData,
+}
+#[derive(Deserialize)]
+struct IssueOverviewRepositoryData {
+    repository: Option<IssueOverviewRepo>,
+}
+#[derive(Deserialize)]
+struct IssueOverviewRepo {
+    #[serde(default, rename = "hasDiscussionsEnabled")]
+    has_discussions_enabled: bool,
+    issue: Option<RawIssueOverviewNode>,
+}
+#[derive(Deserialize)]
+struct RawIssueOverviewNode {
+    number: u32,
+    title: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default, rename = "bodyHTML")]
+    body_html: String,
+    url: String,
+    #[serde(default)]
+    state: String,
+    #[serde(default, rename = "timelineItems")]
+    timeline_items: RawTimelineConnection,
+}
+#[derive(Default, Deserialize)]
+struct RawTimelineConnection {
+    #[serde(default)]
+    nodes: Vec<Option<RawTimelineNode>>,
+}
+#[derive(Deserialize)]
+struct RawTimelineNode {
+    #[serde(default)]
+    source: Option<RawLinkedPrCandidate>,
+    #[serde(default)]
+    subject: Option<RawLinkedPrCandidate>,
+    #[serde(default)]
+    closer: Option<RawLinkedPrCandidate>,
+}
+#[derive(Deserialize)]
+struct RawLinkedPrCandidate {
+    #[serde(default, rename = "__typename")]
+    typename: String,
+    #[serde(default)]
+    number: u32,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default, rename = "headRefName")]
+    head_ref_name: Option<String>,
+    #[serde(default, rename = "baseRefName")]
+    base_ref_name: Option<String>,
+    #[serde(default)]
+    author: Option<RawActorLogin>,
+}
+
+#[derive(Deserialize)]
+struct IssueCommentsPage {
+    data: IssueCommentsRepositoryData,
+}
+#[derive(Deserialize)]
+struct IssueCommentsRepositoryData {
+    repository: Option<IssueCommentsRepo>,
+}
+#[derive(Deserialize)]
+struct IssueCommentsRepo {
+    #[serde(default, rename = "hasDiscussionsEnabled")]
+    has_discussions_enabled: bool,
+    issue: Option<RawIssueCommentsNode>,
+}
+#[derive(Deserialize)]
+struct RawIssueCommentsNode {
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    comments: RawIssueCommentConnection,
+}
+#[derive(Default, Deserialize)]
+struct RawIssueCommentConnection {
+    #[serde(default)]
+    nodes: Vec<Option<RawIssueCommentNode>>,
+}
+#[derive(Deserialize)]
+struct RawIssueCommentNode {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default, rename = "bodyHTML")]
+    body_html: String,
+    #[serde(default, rename = "createdAt")]
+    created_at: String,
+    #[serde(default)]
+    author: Option<RawActorLogin>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawDiscussionCategory {
+    #[serde(default)]
+    name: Option<String>,
+}
+#[derive(Deserialize)]
+struct RawDiscussionReplyNode {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default, rename = "bodyHTML")]
+    body_html: String,
+    #[serde(default, rename = "createdAt")]
+    created_at: String,
+    #[serde(default)]
+    author: Option<RawActorLogin>,
+}
+#[derive(Default, Deserialize)]
+struct RawDiscussionReplyConnection {
+    #[serde(default)]
+    nodes: Vec<Option<RawDiscussionReplyNode>>,
+}
+#[derive(Deserialize)]
+struct RawDiscussionCommentNode {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default, rename = "bodyHTML")]
+    body_html: String,
+    #[serde(default, rename = "createdAt")]
+    created_at: String,
+    #[serde(default, rename = "isAnswer")]
+    is_answer: bool,
+    #[serde(default)]
+    author: Option<RawActorLogin>,
+    #[serde(default)]
+    replies: RawDiscussionReplyConnection,
+}
+#[derive(Default, Deserialize)]
+struct RawDiscussionCommentConnection {
+    #[serde(default)]
+    nodes: Vec<Option<RawDiscussionCommentNode>>,
+}
+#[derive(Deserialize)]
+struct RawDiscussionNode {
+    #[serde(default, rename = "__typename")]
+    typename: Option<String>,
+    #[serde(default)]
+    number: u32,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default, rename = "bodyHTML")]
+    body_html: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default, rename = "createdAt")]
+    created_at: String,
+    #[serde(default, rename = "isAnswered")]
+    is_answered: bool,
+    #[serde(default)]
+    category: Option<RawDiscussionCategory>,
+    #[serde(default)]
+    author: Option<RawActorLogin>,
+    #[serde(default)]
+    comments: RawDiscussionCommentConnection,
 }
 
 struct ParsedPrBundle {
@@ -101,10 +443,98 @@ struct ParsedPrBundle {
     commit_messages: Vec<String>,
 }
 
+struct ParsedIssueCommentsBundle {
+    has_discussions_enabled: bool,
+    issue_url: String,
+    issue_body: String,
+    comments: Vec<IssueCommentItem>,
+}
+
+fn clamp_non_negative_u32(val: Option<i32>) -> u32 {
+    val.unwrap_or(0).max(0) as u32
+}
+
+fn normalize_non_empty(val: Option<String>) -> Option<String> {
+    val.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn actor_login_or_unknown(actor: Option<RawActorLogin>) -> String {
+    actor
+        .and_then(|a| normalize_non_empty(a.login))
+        .unwrap_or_else(|| "ghost".to_string())
+}
+
+fn split_commit_message(message: &str) -> (String, String) {
+    let trimmed = message.trim();
+    if let Some((head, tail)) = trimmed.split_once('\n') {
+        (head.trim().to_string(), tail.trim().to_string())
+    } else {
+        (trimmed.to_string(), String::new())
+    }
+}
+
+fn parse_commit_node(node: CommitMessageNode) -> (String, Option<PrCommitItem>) {
+    let raw_message = if !node.message.is_empty() {
+        node.message.clone()
+    } else if node.message_body.trim().is_empty() {
+        node.message_headline.clone()
+    } else {
+        format!("{}\n\n{}", node.message_headline, node.message_body)
+    };
+
+    let oid = node.oid.trim().to_string();
+    if oid.is_empty() {
+        return (raw_message, None);
+    }
+
+    let short_oid = {
+        let abbr = node.abbreviated_oid.trim();
+        if !abbr.is_empty() {
+            abbr.to_string()
+        } else {
+            oid.chars().take(7).collect()
+        }
+    };
+
+    let (subject, body) = if !node.message_headline.trim().is_empty() {
+        (
+            node.message_headline.trim().to_string(),
+            node.message_body.trim().to_string(),
+        )
+    } else {
+        split_commit_message(&raw_message)
+    };
+
+    let author = node
+        .author
+        .and_then(|a| {
+            a.user
+                .and_then(|u| normalize_non_empty(u.login))
+                .or_else(|| normalize_non_empty(a.name))
+        })
+        .unwrap_or_else(|| "unknown".to_string());
+
+    let item = PrCommitItem {
+        oid,
+        short_oid,
+        subject,
+        body,
+        author,
+        committed_at: node.committed_date.trim().to_string(),
+        additions: clamp_non_negative_u32(node.additions),
+        deletions: clamp_non_negative_u32(node.deletions),
+        changed_files: clamp_non_negative_u32(node.changed_files_if_available),
+    };
+    (raw_message, Some(item))
+}
+
 fn parse_pr_pages_with_commits(raw: &str) -> Result<ParsedPrBundle, AppError> {
     let pages: Vec<Page> = serde_json::from_str(raw).map_err(invalid_response)?;
     let mut result: Option<PrReadingDocuments> = None;
     let mut commit_messages: Vec<String> = Vec::new();
+    let mut parsed_commits: Vec<PrCommitItem> = Vec::new();
+    let mut collected_commits = false;
+
     for page in pages {
         let pr = page
             .data
@@ -115,13 +545,17 @@ fn parse_pr_pages_with_commits(raw: &str) -> Result<ParsedPrBundle, AppError> {
                     "PR 本文を取得できません。対象と閲覧権限を確認してください。".into(),
                 )
             })?;
-        if commit_messages.is_empty() {
-            commit_messages = pr
-                .commits
-                .nodes
-                .into_iter()
-                .map(|item| item.commit.message)
-                .collect();
+        if !collected_commits {
+            collected_commits = true;
+            for item in pr.commits.nodes {
+                let (msg, commit_item) = parse_commit_node(item.commit);
+                if !msg.is_empty() {
+                    commit_messages.push(msg);
+                }
+                if let Some(ci) = commit_item {
+                    parsed_commits.push(ci);
+                }
+            }
         }
         let resolved_images = build_resolved_image_map(&pr.body, &pr.body_html);
         let document = ReviewDocument {
@@ -134,6 +568,7 @@ fn parse_pr_pages_with_commits(raw: &str) -> Result<ParsedPrBundle, AppError> {
         let docs = result.get_or_insert_with(|| PrReadingDocuments {
             pr: document,
             issues: vec![],
+            commits: std::mem::take(&mut parsed_commits),
         });
         docs.issues.extend(pr.issues.nodes);
     }
@@ -168,6 +603,199 @@ fn parse_single_issue_page(raw: &str) -> Result<ReviewDocument, AppError> {
         body: issue.body,
         url: issue.url,
         resolved_images,
+    })
+}
+
+fn parse_single_pr_page(raw: &str) -> Result<ReviewDocument, AppError> {
+    let page: SinglePrPage = serde_json::from_str(raw).map_err(invalid_response)?;
+    let pr = page
+        .data
+        .repository
+        .and_then(|repo| repo.pull_request)
+        .ok_or_else(|| {
+            AppError::GitError(
+                "関連 PR を取得できません。閲覧権限・ネットワークを確認して再試行してください。"
+                    .into(),
+            )
+        })?;
+    let resolved_images = build_resolved_image_map(&pr.body, &pr.body_html);
+    Ok(ReviewDocument {
+        number: pr.number,
+        title: pr.title,
+        body: pr.body,
+        url: pr.url,
+        resolved_images,
+    })
+}
+
+fn push_linked_pr_candidate(
+    candidate: Option<RawLinkedPrCandidate>,
+    seen: &mut HashSet<u32>,
+    out: &mut Vec<LinkedIssuePr>,
+) {
+    let Some(pr) = candidate else {
+        return;
+    };
+    if pr.typename != "PullRequest" || pr.number == 0 || !seen.insert(pr.number) {
+        return;
+    }
+    out.push(LinkedIssuePr {
+        number: pr.number,
+        title: pr.title,
+        state: pr.state,
+        url: pr.url,
+        head_ref: normalize_non_empty(pr.head_ref_name),
+        base_ref: normalize_non_empty(pr.base_ref_name),
+        author_login: pr.author.and_then(|a| normalize_non_empty(a.login)),
+    });
+}
+
+fn parse_issue_overview_pages(raw: &str) -> Result<IssueReadingOverview, AppError> {
+    let pages: Vec<IssueOverviewPage> = serde_json::from_str(raw).map_err(invalid_response)?;
+    let mut overview: Option<IssueReadingOverview> = None;
+    let mut seen_pr_numbers: HashSet<u32> = HashSet::new();
+
+    for page in pages {
+        let repo = page.data.repository.ok_or_else(|| {
+            AppError::GitError(
+                "Issue 本文を取得できません。対象と閲覧権限を確認してください。".into(),
+            )
+        })?;
+        let has_discussions_enabled = repo.has_discussions_enabled;
+        let issue = repo.issue.ok_or_else(|| {
+            AppError::GitError(
+                "Issue 本文を取得できません。対象と閲覧権限を確認してください。".into(),
+            )
+        })?;
+
+        let entry = overview.get_or_insert_with(|| {
+            let resolved_images = build_resolved_image_map(&issue.body, &issue.body_html);
+            IssueReadingOverview {
+                issue: ReviewDocument {
+                    number: issue.number,
+                    title: issue.title,
+                    body: issue.body,
+                    url: issue.url,
+                    resolved_images,
+                },
+                state: issue.state,
+                has_discussions_enabled,
+                linked_prs: Vec::new(),
+            }
+        });
+
+        for node in issue.timeline_items.nodes.into_iter().flatten() {
+            push_linked_pr_candidate(node.source, &mut seen_pr_numbers, &mut entry.linked_prs);
+            push_linked_pr_candidate(node.subject, &mut seen_pr_numbers, &mut entry.linked_prs);
+            push_linked_pr_candidate(node.closer, &mut seen_pr_numbers, &mut entry.linked_prs);
+        }
+    }
+
+    overview.ok_or_else(|| AppError::GitError("Issue 本文の取得結果が空です。".into()))
+}
+
+fn parse_issue_comments_pages(raw: &str) -> Result<ParsedIssueCommentsBundle, AppError> {
+    let pages: Vec<IssueCommentsPage> = serde_json::from_str(raw).map_err(invalid_response)?;
+    let mut result: Option<ParsedIssueCommentsBundle> = None;
+    let mut seen_ids: HashSet<String> = HashSet::new();
+
+    for page in pages {
+        let repo = page.data.repository.ok_or_else(|| {
+            AppError::GitError(
+                "Issue コメントを取得できません。対象と閲覧権限を確認してください。".into(),
+            )
+        })?;
+        let has_discussions_enabled = repo.has_discussions_enabled;
+        let issue = repo.issue.ok_or_else(|| {
+            AppError::GitError(
+                "Issue コメントを取得できません。対象と閲覧権限を確認してください。".into(),
+            )
+        })?;
+
+        let bundle = result.get_or_insert_with(|| ParsedIssueCommentsBundle {
+            has_discussions_enabled,
+            issue_url: issue.url,
+            issue_body: issue.body,
+            comments: Vec::new(),
+        });
+
+        for comment in issue.comments.nodes.into_iter().flatten() {
+            if !comment.id.is_empty() && !seen_ids.insert(comment.id.clone()) {
+                continue;
+            }
+            let resolved_images = build_resolved_image_map(&comment.body, &comment.body_html);
+            bundle.comments.push(IssueCommentItem {
+                id: comment.id,
+                author: actor_login_or_unknown(comment.author),
+                body: comment.body,
+                created_at: comment.created_at,
+                url: comment.url,
+                resolved_images,
+            });
+        }
+    }
+
+    result.ok_or_else(|| AppError::GitError("Issue コメントの取得結果が空です。".into()))
+}
+
+fn convert_discussion_node(node: RawDiscussionNode) -> Option<LinkedDiscussionItem> {
+    if node.number == 0 {
+        return None;
+    }
+    if let Some(ref tn) = node.typename {
+        if !tn.is_empty() && tn != "Discussion" {
+            return None;
+        }
+    }
+    let resolved_images = build_resolved_image_map(&node.body, &node.body_html);
+    let comments = node
+        .comments
+        .nodes
+        .into_iter()
+        .flatten()
+        .map(|c| {
+            let c_images = build_resolved_image_map(&c.body, &c.body_html);
+            let replies = c
+                .replies
+                .nodes
+                .into_iter()
+                .flatten()
+                .map(|r| {
+                    let r_images = build_resolved_image_map(&r.body, &r.body_html);
+                    DiscussionReplyItem {
+                        id: r.id,
+                        author: actor_login_or_unknown(r.author),
+                        body: r.body,
+                        created_at: r.created_at,
+                        url: r.url,
+                        resolved_images: r_images,
+                    }
+                })
+                .collect();
+            DiscussionCommentItem {
+                id: c.id,
+                author: actor_login_or_unknown(c.author),
+                body: c.body,
+                created_at: c.created_at,
+                url: c.url,
+                is_answer: c.is_answer,
+                resolved_images: c_images,
+                replies,
+            }
+        })
+        .collect();
+
+    Some(LinkedDiscussionItem {
+        number: node.number,
+        title: node.title,
+        body: node.body,
+        url: node.url,
+        author: actor_login_or_unknown(node.author),
+        created_at: node.created_at,
+        category: node.category.and_then(|cat| normalize_non_empty(cat.name)),
+        is_answered: node.is_answered,
+        resolved_images,
+        comments,
     })
 }
 
@@ -648,72 +1276,433 @@ fn invalid_response(e: serde_json::Error) -> AppError {
     AppError::GitError(format!("GitHub の原文を読み取れません: {e}"))
 }
 
+fn validate_issue_number(issue_number: u32) -> Result<(), AppError> {
+    if issue_number == 0 {
+        return Err(AppError::InvalidRevision(
+            "Issue 番号には1以上の整数を指定してください。".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn format_gh_issue_error(
+    action_label: &str,
+    issue_number: u32,
+    failure: &GhCliFailure,
+) -> AppError {
+    let msg = match failure {
+        GhCliFailure::NotFound => format!(
+            "Issue #{issue_number} の{action_label}を実行できませんでした（`gh` CLI が見つかりません）。GitHub CLI をインストールしてください。"
+        ),
+        GhCliFailure::NotAuthenticated => format!(
+            "Issue #{issue_number} の{action_label}を実行できませんでした（GitHub CLI が未ログインです）。`gh auth login` を実行してください。"
+        ),
+        GhCliFailure::NoRemote => format!(
+            "Issue #{issue_number} の{action_label}を実行できませんでした（GitHub リモートが見つかりません）。`origin` リモートの設定を確認してください。"
+        ),
+        GhCliFailure::PrNotFound => format!(
+            "Issue #{issue_number} が GitHub 上に見つかりませんでした。Issue 番号を確認してください。"
+        ),
+        GhCliFailure::CommandFailed { reason, .. } => {
+            format!("Issue #{issue_number} の{action_label}に失敗しました: {reason}")
+        }
+        GhCliFailure::InvalidOutput(detail) => {
+            format!("Issue #{issue_number} の GitHub CLI 応答を解析できませんでした: {detail}")
+        }
+    };
+    AppError::GitError(msg)
+}
+
+fn extract_referenced_discussion_numbers(
+    issue_body: &str,
+    comment_bodies: &[String],
+    issue_url: &str,
+) -> Vec<u32> {
+    let Some((owner, repo)) = parse_repo_slug_from_github_url(issue_url) else {
+        return Vec::new();
+    };
+    let prefix = format!("https://github.com/{owner}/{repo}/discussions/").to_ascii_lowercase();
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+
+    let mut scan = |raw: &str| {
+        let clean = strip_markdown_code(raw);
+        let lower = clean.to_ascii_lowercase();
+        let mut offset = 0;
+        while let Some(pos) = lower[offset..].find(prefix.as_str()) {
+            let start = offset + pos + prefix.len();
+            let digits: String = clean[start..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(num) = digits.parse::<u32>() {
+                if num > 0 && seen.insert(num) {
+                    found.push(num);
+                }
+            }
+            offset = start;
+        }
+    };
+
+    scan(issue_body);
+    for body in comment_bodies {
+        scan(body);
+    }
+
+    found.truncate(MAX_LINKED_DISCUSSIONS);
+    found
+}
+
+fn text_references_issue_number(text: &str, owner: &str, repo: &str, issue_number: u32) -> bool {
+    let clean = strip_markdown_code(text);
+    let hash_needle = format!("#{issue_number}");
+    let bytes = clean.as_bytes();
+    let mut offset = 0;
+    while let Some(pos) = clean[offset..].find(&hash_needle) {
+        let abs = offset + pos;
+        let before_ok =
+            abs == 0 || !(bytes[abs - 1].is_ascii_alphanumeric() || bytes[abs - 1] == b'_');
+        let after = abs + hash_needle.len();
+        let after_ok = after == bytes.len() || !bytes[after].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        offset = abs + 1;
+    }
+
+    let url_needle =
+        format!("https://github.com/{owner}/{repo}/issues/{issue_number}").to_ascii_lowercase();
+    let lower = clean.to_ascii_lowercase();
+    let lower_bytes = lower.as_bytes();
+    let mut url_offset = 0;
+    while let Some(pos) = lower[url_offset..].find(&url_needle) {
+        let abs = url_offset + pos;
+        let after = abs + url_needle.len();
+        let after_ok = after == lower_bytes.len() || !lower_bytes[after].is_ascii_digit();
+        if after_ok {
+            return true;
+        }
+        url_offset = abs + 1;
+    }
+
+    false
+}
+
+fn discussion_references_issue(
+    discussion: &LinkedDiscussionItem,
+    owner: &str,
+    repo: &str,
+    issue_number: u32,
+) -> bool {
+    if text_references_issue_number(&discussion.title, owner, repo, issue_number)
+        || text_references_issue_number(&discussion.body, owner, repo, issue_number)
+    {
+        return true;
+    }
+    discussion.comments.iter().any(|comment| {
+        text_references_issue_number(&comment.body, owner, repo, issue_number)
+            || comment
+                .replies
+                .iter()
+                .any(|reply| text_references_issue_number(&reply.body, owner, repo, issue_number))
+    })
+}
+
+fn indicates_discussions_disabled(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("discussions are disabled")
+        || lower.contains("discussions is disabled")
+        || lower.contains("has not enabled discussions")
+}
+
+struct DiscussionFetchOutcome {
+    items: Vec<LinkedDiscussionItem>,
+    disabled_by_error: bool,
+}
+
+fn fetch_discussions_by_numbers(
+    runner: &dyn GhRunner,
+    root: &Path,
+    owner: &str,
+    repo: &str,
+    numbers: &[u32],
+) -> DiscussionFetchOutcome {
+    if numbers.is_empty() {
+        return DiscussionFetchOutcome {
+            items: Vec::new(),
+            disabled_by_error: false,
+        };
+    }
+    let mut fields = String::new();
+    for (idx, num) in numbers.iter().enumerate() {
+        fields.push_str(&format!(
+            " d{idx}: discussion(number:{num}) {{ {DISCUSSION_FIELDS} }}"
+        ));
+    }
+    let query = format!(
+        "query($owner:String!, $repo:String!) {{ repository(owner:$owner,name:$repo) {{{fields} }} }}"
+    );
+    let raw = match runner.run(
+        root,
+        &[
+            "api",
+            "graphql",
+            "-f",
+            &format!("query={query}"),
+            "-F",
+            &format!("owner={owner}"),
+            "-F",
+            &format!("repo={repo}"),
+        ],
+    ) {
+        Ok(raw) => raw,
+        Err(err) => {
+            let disabled = match &err {
+                GhCliFailure::CommandFailed { reason, .. } => {
+                    indicates_discussions_disabled(reason)
+                }
+                _ => false,
+            };
+            tracing::debug!(
+                disabled_by_error = disabled,
+                "skipping referenced discussions fetch after gh error"
+            );
+            return DiscussionFetchOutcome {
+                items: Vec::new(),
+                disabled_by_error: disabled,
+            };
+        }
+    };
+    parse_aliased_discussions_response(&raw, numbers.len())
+}
+
+fn parse_aliased_discussions_response(raw: &str, count: usize) -> DiscussionFetchOutcome {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return DiscussionFetchOutcome {
+            items: Vec::new(),
+            disabled_by_error: false,
+        };
+    };
+    let disabled_by_error = value
+        .get("errors")
+        .map(|errs| indicates_discussions_disabled(&errs.to_string()))
+        .unwrap_or(false);
+    let Some(repo) = value
+        .get("data")
+        .and_then(|d| d.get("repository"))
+        .and_then(|r| r.as_object())
+    else {
+        return DiscussionFetchOutcome {
+            items: Vec::new(),
+            disabled_by_error,
+        };
+    };
+    let mut items = Vec::new();
+    for idx in 0..count {
+        let key = format!("d{idx}");
+        let Some(node) = repo.get(&key) else {
+            continue;
+        };
+        if node.is_null() {
+            continue;
+        }
+        if let Ok(raw_disc) = serde_json::from_value::<RawDiscussionNode>(node.clone()) {
+            if let Some(disc) = convert_discussion_node(raw_disc) {
+                items.push(disc);
+            }
+        }
+    }
+    DiscussionFetchOutcome {
+        items,
+        disabled_by_error,
+    }
+}
+
+fn search_discussions_for_issue(
+    runner: &dyn GhRunner,
+    root: &Path,
+    owner: &str,
+    repo: &str,
+    issue_number: u32,
+) -> DiscussionFetchOutcome {
+    let query = format!(
+        "query($q:String!) {{ search(query:$q, type:DISCUSSION, first:{MAX_LINKED_DISCUSSIONS}) {{ nodes {{ __typename ... on Discussion {{ {DISCUSSION_FIELDS} }} }} }} }}"
+    );
+    let search_q = format!("repo:{owner}/{repo} #{issue_number}");
+    let raw = match runner.run(
+        root,
+        &[
+            "api",
+            "graphql",
+            "-f",
+            &format!("query={query}"),
+            "-F",
+            &format!("q={search_q}"),
+        ],
+    ) {
+        Ok(raw) => raw,
+        Err(err) => {
+            let disabled = match &err {
+                GhCliFailure::CommandFailed { reason, .. } => {
+                    indicates_discussions_disabled(reason)
+                }
+                _ => false,
+            };
+            tracing::debug!(
+                disabled_by_error = disabled,
+                "skipping discussion search after gh error"
+            );
+            return DiscussionFetchOutcome {
+                items: Vec::new(),
+                disabled_by_error: disabled,
+            };
+        }
+    };
+    parse_search_discussions_response(&raw, owner, repo, issue_number)
+}
+
+fn parse_search_discussions_response(
+    raw: &str,
+    owner: &str,
+    repo: &str,
+    issue_number: u32,
+) -> DiscussionFetchOutcome {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return DiscussionFetchOutcome {
+            items: Vec::new(),
+            disabled_by_error: false,
+        };
+    };
+    let disabled_by_error = value
+        .get("errors")
+        .map(|errs| indicates_discussions_disabled(&errs.to_string()))
+        .unwrap_or(false);
+    let Some(nodes) = value
+        .get("data")
+        .and_then(|d| d.get("search"))
+        .and_then(|s| s.get("nodes"))
+        .and_then(|n| n.as_array())
+    else {
+        return DiscussionFetchOutcome {
+            items: Vec::new(),
+            disabled_by_error,
+        };
+    };
+    let mut items = Vec::new();
+    for node in nodes {
+        if node.is_null() {
+            continue;
+        }
+        if let Ok(raw_disc) = serde_json::from_value::<RawDiscussionNode>(node.clone()) {
+            if let Some(disc) = convert_discussion_node(raw_disc) {
+                if discussion_references_issue(&disc, owner, repo, issue_number) {
+                    items.push(disc);
+                }
+            }
+        }
+    }
+    DiscussionFetchOutcome {
+        items,
+        disabled_by_error,
+    }
+}
+
+fn load_pr_reading_documents_with_runner(
+    root: &Path,
+    pr_number: u32,
+    runner: &dyn GhRunner,
+) -> Result<PrReadingDocuments, AppError> {
+    validate_pr_number(pr_number)?;
+    let raw = runner
+        .run(
+            root,
+            &[
+                "api",
+                "graphql",
+                "--paginate",
+                "--slurp",
+                "-f",
+                &format!("query={PR_QUERY}"),
+                "-F",
+                "owner={owner}",
+                "-F",
+                "repo={repo}",
+                "-F",
+                &format!("pr={pr_number}"),
+            ],
+        )
+        .map_err(|e| format_gh_action_error("原文の取得", pr_number, &e))?;
+    let mut bundle = parse_pr_pages_with_commits(&raw)?;
+    if let Some((owner, repo)) = parse_repo_slug_from_github_url(&bundle.docs.pr.url) {
+        let existing_urls: HashSet<String> = bundle
+            .docs
+            .issues
+            .iter()
+            .map(|issue| issue.url.to_ascii_lowercase())
+            .collect();
+        let extra_numbers: Vec<u32> = extract_referenced_issue_numbers(
+            &bundle.docs.pr.body,
+            &bundle.commit_messages,
+            &bundle.docs.pr.url,
+            bundle.docs.pr.number,
+        )
+        .into_iter()
+        .filter(|num| {
+            let candidate_url =
+                format!("https://github.com/{owner}/{repo}/issues/{num}").to_ascii_lowercase();
+            !existing_urls.contains(&candidate_url)
+        })
+        .collect();
+        if !extra_numbers.is_empty() {
+            let extra = fetch_referenced_issues(runner, root, &owner, &repo, &extra_numbers);
+            for issue in extra {
+                if !existing_urls.contains(&issue.url.to_ascii_lowercase()) {
+                    bundle.docs.issues.push(issue);
+                }
+            }
+        }
+    }
+    let span = tracing::Span::current();
+    span.record("issues_count", bundle.docs.issues.len());
+    span.record("commits_count", bundle.docs.commits.len());
+    span.record(
+        "resolved_images_count",
+        bundle.docs.pr.resolved_images.len(),
+    );
+    Ok(bundle.docs)
+}
+
 #[tauri::command]
 #[specta::specta]
+#[tracing::instrument(
+    skip_all,
+    fields(
+        pr_number = pr_number,
+        issues_count = tracing::field::Empty,
+        commits_count = tracing::field::Empty,
+        resolved_images_count = tracing::field::Empty
+    )
+)]
 pub async fn load_pr_reading_documents(
     repo_path: String,
     pr_number: u32,
 ) -> Result<PrReadingDocuments, AppError> {
     crate::run_blocking(move || {
-        validate_pr_number(pr_number)?;
         let root = resolve_repo_root(&repo_path)?;
-        let raw = SystemGhRunner
-            .run(
-                &root,
-                &[
-                    "api",
-                    "graphql",
-                    "--paginate",
-                    "--slurp",
-                    "-f",
-                    &format!("query={PR_QUERY}"),
-                    "-F",
-                    "owner={owner}",
-                    "-F",
-                    "repo={repo}",
-                    "-F",
-                    &format!("pr={pr_number}"),
-                ],
-            )
-            .map_err(|e| format_gh_action_error("原文の取得", pr_number, &e))?;
-        let mut bundle = parse_pr_pages_with_commits(&raw)?;
-        if let Some((owner, repo)) = parse_repo_slug_from_github_url(&bundle.docs.pr.url) {
-            let existing_urls: HashSet<String> = bundle
-                .docs
-                .issues
-                .iter()
-                .map(|issue| issue.url.to_ascii_lowercase())
-                .collect();
-            let extra_numbers: Vec<u32> = extract_referenced_issue_numbers(
-                &bundle.docs.pr.body,
-                &bundle.commit_messages,
-                &bundle.docs.pr.url,
-                bundle.docs.pr.number,
-            )
-            .into_iter()
-            .filter(|num| {
-                let candidate_url =
-                    format!("https://github.com/{owner}/{repo}/issues/{num}").to_ascii_lowercase();
-                !existing_urls.contains(&candidate_url)
-            })
-            .collect();
-            if !extra_numbers.is_empty() {
-                let extra =
-                    fetch_referenced_issues(&SystemGhRunner, &root, &owner, &repo, &extra_numbers);
-                for issue in extra {
-                    if !existing_urls.contains(&issue.url.to_ascii_lowercase()) {
-                        bundle.docs.issues.push(issue);
-                    }
-                }
-            }
-        }
-        Ok(bundle.docs)
+        load_pr_reading_documents_with_runner(&root, pr_number, &SystemGhRunner)
     })
     .await
 }
 
 #[tauri::command]
 #[specta::specta]
+#[tracing::instrument(
+    skip_all,
+    fields(
+        issue_number = tracing::field::Empty,
+        resolved_images_count = tracing::field::Empty
+    )
+)]
 pub async fn load_linked_review_issue(
     repo_path: String,
     url: String,
@@ -735,6 +1724,8 @@ pub async fn load_linked_review_issue(
         {
             return Err(AppError::GitError("関連 Issue の URL が無効です。".into()));
         }
+        let span = tracing::Span::current();
+        span.record("issue_number", issue_number);
         let owner = parts[0];
         let repo = parts[1];
         let root = resolve_repo_root(&repo_path)?;
@@ -760,7 +1751,215 @@ pub async fn load_linked_review_issue(
                         .into(),
                 )
             })?;
-        parse_single_issue_page(&raw)
+        let doc = parse_single_issue_page(&raw)?;
+        span.record("resolved_images_count", doc.resolved_images.len());
+        Ok(doc)
+    })
+    .await
+}
+
+fn load_issue_reading_overview_with_runner(
+    root: &Path,
+    issue_number: u32,
+    runner: &dyn GhRunner,
+) -> Result<IssueReadingOverview, AppError> {
+    validate_issue_number(issue_number)?;
+    let raw = runner
+        .run(
+            root,
+            &[
+                "api",
+                "graphql",
+                "--paginate",
+                "--slurp",
+                "-f",
+                &format!("query={ISSUE_OVERVIEW_QUERY}"),
+                "-F",
+                "owner={owner}",
+                "-F",
+                "repo={repo}",
+                "-F",
+                &format!("number={issue_number}"),
+            ],
+        )
+        .map_err(|e| format_gh_issue_error("概要の取得", issue_number, &e))?;
+    let overview = parse_issue_overview_pages(&raw)?;
+    let span = tracing::Span::current();
+    span.record("has_discussions_enabled", overview.has_discussions_enabled);
+    span.record("linked_prs_count", overview.linked_prs.len());
+    span.record(
+        "resolved_images_count",
+        overview.issue.resolved_images.len(),
+    );
+    Ok(overview)
+}
+
+#[tauri::command]
+#[specta::specta]
+#[tracing::instrument(
+    skip_all,
+    fields(
+        issue_number = issue_number,
+        has_discussions_enabled = tracing::field::Empty,
+        linked_prs_count = tracing::field::Empty,
+        resolved_images_count = tracing::field::Empty
+    )
+)]
+pub async fn load_issue_reading_overview(
+    repo_path: String,
+    issue_number: u32,
+) -> Result<IssueReadingOverview, AppError> {
+    crate::run_blocking(move || {
+        let root = resolve_repo_root(&repo_path)?;
+        load_issue_reading_overview_with_runner(&root, issue_number, &SystemGhRunner)
+    })
+    .await
+}
+
+fn load_linked_review_pr_with_runner(
+    root: &Path,
+    pr_number: u32,
+    runner: &dyn GhRunner,
+) -> Result<ReviewDocument, AppError> {
+    validate_pr_number(pr_number)?;
+    let raw = runner
+        .run(
+            root,
+            &[
+                "api",
+                "graphql",
+                "-f",
+                &format!("query={SINGLE_PR_QUERY}"),
+                "-F",
+                "owner={owner}",
+                "-F",
+                "repo={repo}",
+                "-F",
+                &format!("pr={pr_number}"),
+            ],
+        )
+        .map_err(|e| format_gh_action_error("関連 PR の取得", pr_number, &e))?;
+    let doc = parse_single_pr_page(&raw)?;
+    tracing::Span::current().record("resolved_images_count", doc.resolved_images.len());
+    Ok(doc)
+}
+
+#[tauri::command]
+#[specta::specta]
+#[tracing::instrument(
+    skip_all,
+    fields(pr_number = pr_number, resolved_images_count = tracing::field::Empty)
+)]
+pub async fn load_linked_review_pr(
+    repo_path: String,
+    pr_number: u32,
+) -> Result<ReviewDocument, AppError> {
+    crate::run_blocking(move || {
+        let root = resolve_repo_root(&repo_path)?;
+        load_linked_review_pr_with_runner(&root, pr_number, &SystemGhRunner)
+    })
+    .await
+}
+
+fn load_issue_discussions_with_runner(
+    root: &Path,
+    issue_number: u32,
+    runner: &dyn GhRunner,
+) -> Result<IssueDiscussionsPayload, AppError> {
+    validate_issue_number(issue_number)?;
+    let raw = runner
+        .run(
+            root,
+            &[
+                "api",
+                "graphql",
+                "--paginate",
+                "--slurp",
+                "-f",
+                &format!("query={ISSUE_COMMENTS_QUERY}"),
+                "-F",
+                "owner={owner}",
+                "-F",
+                "repo={repo}",
+                "-F",
+                &format!("number={issue_number}"),
+            ],
+        )
+        .map_err(|e| format_gh_issue_error("ディスカッション・コメントの取得", issue_number, &e))?;
+    let parsed = parse_issue_comments_pages(&raw)?;
+    let mut discussions_enabled = parsed.has_discussions_enabled;
+    let mut discussions: Vec<LinkedDiscussionItem> = Vec::new();
+
+    if discussions_enabled {
+        if let Some((owner, repo)) = parse_repo_slug_from_github_url(&parsed.issue_url) {
+            let comment_bodies: Vec<String> =
+                parsed.comments.iter().map(|c| c.body.clone()).collect();
+            let direct_nums = extract_referenced_discussion_numbers(
+                &parsed.issue_body,
+                &comment_bodies,
+                &parsed.issue_url,
+            );
+            let mut seen_numbers: HashSet<u32> = HashSet::new();
+
+            let direct_outcome =
+                fetch_discussions_by_numbers(runner, root, &owner, &repo, &direct_nums);
+            if direct_outcome.disabled_by_error {
+                discussions_enabled = false;
+            }
+            for disc in direct_outcome.items {
+                if seen_numbers.insert(disc.number) {
+                    discussions.push(disc);
+                }
+            }
+
+            if discussions_enabled && discussions.len() < MAX_LINKED_DISCUSSIONS {
+                let search_outcome =
+                    search_discussions_for_issue(runner, root, &owner, &repo, issue_number);
+                if search_outcome.disabled_by_error && discussions.is_empty() {
+                    discussions_enabled = false;
+                }
+                for disc in search_outcome.items {
+                    if discussions.len() >= MAX_LINKED_DISCUSSIONS {
+                        break;
+                    }
+                    if seen_numbers.insert(disc.number) {
+                        discussions.push(disc);
+                    }
+                }
+            }
+        }
+    }
+
+    let span = tracing::Span::current();
+    span.record("discussions_enabled", discussions_enabled);
+    span.record("comments_count", parsed.comments.len());
+    span.record("discussions_count", discussions.len());
+
+    Ok(IssueDiscussionsPayload {
+        discussions_enabled,
+        comments: parsed.comments,
+        discussions,
+    })
+}
+
+#[tauri::command]
+#[specta::specta]
+#[tracing::instrument(
+    skip_all,
+    fields(
+        issue_number = issue_number,
+        discussions_enabled = tracing::field::Empty,
+        comments_count = tracing::field::Empty,
+        discussions_count = tracing::field::Empty
+    )
+)]
+pub async fn load_issue_discussions(
+    repo_path: String,
+    issue_number: u32,
+) -> Result<IssueDiscussionsPayload, AppError> {
+    crate::run_blocking(move || {
+        let root = resolve_repo_root(&repo_path)?;
+        load_issue_discussions_with_runner(&root, issue_number, &SystemGhRunner)
     })
     .await
 }
@@ -855,10 +2054,23 @@ fn verify_claim(raw: RawClaim, req: &SummarizeReviewRequest) -> Result<ReviewCla
 
 #[tauri::command]
 #[specta::specta]
+#[tracing::instrument(
+    skip_all,
+    fields(
+        provider = ?request.provider,
+        has_issue = request.issue.is_some(),
+        shortened = tracing::field::Empty
+    )
+)]
 pub async fn summarize_review_documents(
     request: SummarizeReviewRequest,
 ) -> Result<PrReadingSummary, AppError> {
-    crate::run_blocking(move || summarize_documents(&request)).await
+    crate::run_blocking(move || {
+        let summary = summarize_documents(&request)?;
+        tracing::Span::current().record("shortened", summary.shortened);
+        Ok(summary)
+    })
+    .await
 }
 
 fn summarize_documents(request: &SummarizeReviewRequest) -> Result<PrReadingSummary, AppError> {
@@ -1051,6 +2263,541 @@ Part of #45\n";
         let doc = parse_single_issue_page(&issue_json).unwrap();
         assert_eq!(doc.number, 43);
         assert_eq!(doc.resolved_images.len(), 2);
+    }
+
+    struct MockGhRunner {
+        responses: std::sync::Mutex<Vec<Result<String, GhCliFailure>>>,
+        calls: std::sync::Mutex<Vec<Vec<String>>>,
+    }
+
+    impl MockGhRunner {
+        fn new(responses: Vec<Result<String, GhCliFailure>>) -> Self {
+            Self {
+                responses: std::sync::Mutex::new(responses),
+                calls: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn call_count(&self) -> usize {
+            self.calls.lock().unwrap().len()
+        }
+    }
+
+    impl GhRunner for MockGhRunner {
+        fn run(&self, _repo_path: &Path, args: &[&str]) -> Result<String, GhCliFailure> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(args.iter().map(|s| (*s).to_string()).collect());
+            let mut guard = self.responses.lock().unwrap();
+            if guard.is_empty() {
+                Err(GhCliFailure::CommandFailed {
+                    exit_code: Some(1),
+                    reason: "unexpected extra gh call".into(),
+                })
+            } else {
+                guard.remove(0)
+            }
+        }
+    }
+
+    #[test]
+    fn parses_pr_commits_with_stats_author_and_message_parts() {
+        let raw = json!([
+            {
+                "data": {
+                    "repository": {
+                        "pullRequest": {
+                            "number": 50,
+                            "title": "2ペイン詳細モーダル",
+                            "body": "Refs #50",
+                            "bodyHTML": "",
+                            "url": "https://github.com/gitbrief-dev/gitbrief/pull/50",
+                            "commits": {
+                                "nodes": [
+                                    {
+                                        "commit": {
+                                            "oid": "1111111222222233333334444444555555566666",
+                                            "abbreviatedOid": "1111111",
+                                            "messageHeadline": "契約型を追加",
+                                            "messageBody": "遅延読み込み用の型を定義。\n\nGithub-Issue: #50",
+                                            "message": "契約型を追加\n\n遅延読み込み用の型を定義。\n\nGithub-Issue: #50",
+                                            "committedDate": "2026-12-04T02:00:00Z",
+                                            "additions": 86,
+                                            "deletions": 2,
+                                            "changedFilesIfAvailable": 4,
+                                            "author": {
+                                                "name": "Shin Horikawa",
+                                                "user": { "login": "m-horikawa" }
+                                            }
+                                        }
+                                    },
+                                    {
+                                        "commit": {
+                                            "oid": "abcdef1234567890abcdef1234567890abcdef12",
+                                            "abbreviatedOid": "",
+                                            "messageHeadline": "",
+                                            "messageBody": "",
+                                            "message": "テスト補強\n詳細説明",
+                                            "committedDate": "2026-12-04T02:10:00Z",
+                                            "additions": -5,
+                                            "deletions": null,
+                                            "changedFilesIfAvailable": null,
+                                            "author": {
+                                                "name": "Local Committer",
+                                                "user": null
+                                            }
+                                        }
+                                    }
+                                ]
+                            },
+                            "closingIssuesReferences": {
+                                "nodes": [
+                                    {
+                                        "number": 50,
+                                        "title": "Issue/PR 2ペイン詳細ビュー",
+                                        "url": "https://github.com/gitbrief-dev/gitbrief/issues/50"
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+            },
+            {
+                "data": {
+                    "repository": {
+                        "pullRequest": {
+                            "number": 50,
+                            "title": "2ペイン詳細モーダル",
+                            "body": "Refs #50",
+                            "bodyHTML": "",
+                            "url": "https://github.com/gitbrief-dev/gitbrief/pull/50",
+                            "commits": { "nodes": [] },
+                            "closingIssuesReferences": { "nodes": [] }
+                        }
+                    }
+                }
+            }
+        ])
+        .to_string();
+
+        let docs = parse_pr_pages(&raw).unwrap();
+        assert_eq!(docs.commits.len(), 2);
+        assert_eq!(docs.commits[0].short_oid, "1111111");
+        assert_eq!(docs.commits[0].subject, "契約型を追加");
+        assert!(docs.commits[0].body.contains("遅延読み込み用の型を定義。"));
+        assert_eq!(docs.commits[0].author, "m-horikawa");
+        assert_eq!(docs.commits[0].committed_at, "2026-12-04T02:00:00Z");
+        assert_eq!(docs.commits[0].additions, 86);
+        assert_eq!(docs.commits[0].deletions, 2);
+        assert_eq!(docs.commits[0].changed_files, 4);
+
+        assert_eq!(docs.commits[1].short_oid, "abcdef1");
+        assert_eq!(docs.commits[1].subject, "テスト補強");
+        assert_eq!(docs.commits[1].body, "詳細説明");
+        assert_eq!(docs.commits[1].author, "Local Committer");
+        assert_eq!(docs.commits[1].additions, 0);
+        assert_eq!(docs.commits[1].deletions, 0);
+        assert_eq!(docs.commits[1].changed_files, 0);
+    }
+
+    #[test]
+    fn parses_issue_overview_and_deduplicates_linked_prs_across_timeline_events() {
+        let md = "課題本文\n![](https://github.com/user-attachments/assets/4788b55d-93a6-4e1e-9341-b86113d1dcb8)";
+        let html = "<p><img src=\"https://private-user-images.githubusercontent.com/1/4788b55d-93a6-4e1e-9341-b86113d1dcb8.png?jwt=tok\"></p>";
+        let raw = json!([
+            {
+                "data": {
+                    "repository": {
+                        "hasDiscussionsEnabled": false,
+                        "issue": {
+                            "number": 50,
+                            "title": "Issue詳細画面の遅延読み込み",
+                            "body": md,
+                            "bodyHTML": html,
+                            "url": "https://github.com/gitbrief-dev/gitbrief/issues/50",
+                            "state": "OPEN",
+                            "timelineItems": {
+                                "nodes": [
+                                    {
+                                        "__typename": "CrossReferencedEvent",
+                                        "source": {
+                                            "__typename": "Issue",
+                                            "number": 49
+                                        }
+                                    },
+                                    {
+                                        "__typename": "CrossReferencedEvent",
+                                        "source": {
+                                            "__typename": "PullRequest",
+                                            "number": 61,
+                                            "title": "UI 実装",
+                                            "state": "OPEN",
+                                            "url": "https://github.com/gitbrief-dev/gitbrief/pull/61",
+                                            "headRefName": "feat/issue-50",
+                                            "baseRefName": "main",
+                                            "author": { "login": "agent-bot" }
+                                        }
+                                    },
+                                    {
+                                        "__typename": "ConnectedEvent",
+                                        "source": {
+                                            "__typename": "PullRequest",
+                                            "number": 61,
+                                            "title": "UI 実装",
+                                            "state": "OPEN",
+                                            "url": "https://github.com/gitbrief-dev/gitbrief/pull/61",
+                                            "headRefName": "feat/issue-50",
+                                            "baseRefName": "main",
+                                            "author": { "login": "agent-bot" }
+                                        },
+                                        "subject": {
+                                            "__typename": "PullRequest",
+                                            "number": 62,
+                                            "title": "バックエンド実装",
+                                            "state": "MERGED",
+                                            "url": "https://github.com/gitbrief-dev/gitbrief/pull/62",
+                                            "headRefName": "feat/issue-50-be",
+                                            "baseRefName": "main",
+                                            "author": { "login": "m-horikawa" }
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+            },
+            {
+                "data": {
+                    "repository": {
+                        "hasDiscussionsEnabled": false,
+                        "issue": {
+                            "number": 50,
+                            "title": "Issue詳細画面の遅延読み込み",
+                            "body": md,
+                            "bodyHTML": html,
+                            "url": "https://github.com/gitbrief-dev/gitbrief/issues/50",
+                            "state": "OPEN",
+                            "timelineItems": {
+                                "nodes": [
+                                    {
+                                        "__typename": "ClosedEvent",
+                                        "closer": {
+                                            "__typename": "PullRequest",
+                                            "number": 63,
+                                            "title": "仕上げ PR",
+                                            "state": "MERGED",
+                                            "url": "https://github.com/gitbrief-dev/gitbrief/pull/63",
+                                            "headRefName": "fix/final",
+                                            "baseRefName": "main",
+                                            "author": null
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
+        ])
+        .to_string();
+
+        let runner = MockGhRunner::new(vec![Ok(raw)]);
+        let overview =
+            load_issue_reading_overview_with_runner(Path::new("."), 50, &runner).unwrap();
+        assert_eq!(runner.call_count(), 1);
+        assert_eq!(overview.issue.number, 50);
+        assert_eq!(overview.state, "OPEN");
+        assert!(!overview.has_discussions_enabled);
+        assert_eq!(overview.issue.resolved_images.len(), 1);
+        let pr_nums: Vec<u32> = overview.linked_prs.iter().map(|p| p.number).collect();
+        assert_eq!(pr_nums, vec![61, 62, 63]);
+        assert_eq!(
+            overview.linked_prs[0].head_ref.as_deref(),
+            Some("feat/issue-50")
+        );
+        assert_eq!(overview.linked_prs[2].author_login, None);
+
+        assert!(load_issue_reading_overview_with_runner(Path::new("."), 0, &runner).is_err());
+    }
+
+    #[test]
+    fn loads_single_linked_review_pr_with_private_image_resolution() {
+        let md = "PR詳細\n![](https://github.com/user-attachments/assets/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee)";
+        let html = "<p><img src=\"https://private-user-images.githubusercontent.com/2/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.png?jwt=ok\"></p>";
+        let pr_json = json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "number": 61,
+                        "title": "UI 実装",
+                        "body": md,
+                        "bodyHTML": html,
+                        "url": "https://github.com/gitbrief-dev/gitbrief/pull/61"
+                    }
+                }
+            }
+        })
+        .to_string();
+
+        let runner = MockGhRunner::new(vec![Ok(pr_json)]);
+        let doc = load_linked_review_pr_with_runner(Path::new("."), 61, &runner).unwrap();
+        assert_eq!(runner.call_count(), 1);
+        assert_eq!(doc.number, 61);
+        assert_eq!(doc.title, "UI 実装");
+        assert_eq!(doc.resolved_images.len(), 1);
+
+        assert!(load_linked_review_pr_with_runner(Path::new("."), 0, &runner).is_err());
+    }
+
+    #[test]
+    fn loads_issue_discussions_gracefully_when_discussions_disabled() {
+        let comments_json = json!([
+            {
+                "data": {
+                    "repository": {
+                        "hasDiscussionsEnabled": false,
+                        "issue": {
+                            "url": "https://github.com/gitbrief-dev/gitbrief/issues/50",
+                            "body": "See https://github.com/gitbrief-dev/gitbrief/discussions/1",
+                            "comments": {
+                                "nodes": [
+                                    {
+                                        "id": "IC_1",
+                                        "url": "https://github.com/gitbrief-dev/gitbrief/issues/50#issuecomment-1",
+                                        "body": "コメント本文 ![](https://github.com/user-attachments/assets/11111111-2222-3333-4444-555555555555)",
+                                        "bodyHTML": "<p><img src=\"https://private-user-images.githubusercontent.com/9/11111111-2222-3333-4444-555555555555.png?jwt=1\"></p>",
+                                        "createdAt": "2026-12-04T01:00:00Z",
+                                        "author": { "login": "m-horikawa" }
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
+        ])
+        .to_string();
+
+        let runner = MockGhRunner::new(vec![Ok(comments_json)]);
+        let payload = load_issue_discussions_with_runner(Path::new("."), 50, &runner).unwrap();
+        // Discussions 無効時は追加クエリを一切発行せず、Issue コメントを正常返却する
+        assert_eq!(runner.call_count(), 1);
+        assert!(!payload.discussions_enabled);
+        assert!(payload.discussions.is_empty());
+        assert_eq!(payload.comments.len(), 1);
+        assert_eq!(payload.comments[0].author, "m-horikawa");
+        assert_eq!(payload.comments[0].resolved_images.len(), 1);
+    }
+
+    #[test]
+    fn loads_issue_discussions_gracefully_when_discussion_queries_fail_permission() {
+        let comments_json = json!([
+            {
+                "data": {
+                    "repository": {
+                        "hasDiscussionsEnabled": true,
+                        "issue": {
+                            "url": "https://github.com/example/repo/issues/50",
+                            "body": "関連: https://github.com/example/repo/discussions/7",
+                            "comments": {
+                                "nodes": [
+                                    {
+                                        "id": "IC_2",
+                                        "url": "https://github.com/example/repo/issues/50#issuecomment-2",
+                                        "body": "通常のコメント",
+                                        "bodyHTML": "<p>通常のコメント</p>",
+                                        "createdAt": "2026-12-04T01:05:00Z",
+                                        "author": null
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
+        ])
+        .to_string();
+
+        // 権限不足エラーでもコマンド自体は成功し、Issue コメントを維持して discussions は空配列を返す
+        let runner = MockGhRunner::new(vec![
+            Ok(comments_json.clone()),
+            Err(GhCliFailure::CommandFailed {
+                exit_code: Some(1),
+                reason: "FORBIDDEN: Resource not accessible by integration".into(),
+            }),
+            Err(GhCliFailure::CommandFailed {
+                exit_code: Some(1),
+                reason: "INSUFFICIENT_SCOPES".into(),
+            }),
+        ]);
+        let payload = load_issue_discussions_with_runner(Path::new("."), 50, &runner).unwrap();
+        assert!(payload.discussions_enabled);
+        assert!(payload.discussions.is_empty());
+        assert_eq!(payload.comments.len(), 1);
+        assert_eq!(payload.comments[0].author, "ghost");
+
+        // GraphQL エラー文に Discussions 無効が返った場合は discussions_enabled = false へフォールバック
+        let runner_disabled = MockGhRunner::new(vec![
+            Ok(comments_json),
+            Ok(json!({
+                "errors": [{ "message": "Discussions are disabled for this repository." }],
+                "data": { "repository": null }
+            })
+            .to_string()),
+        ]);
+        let payload_disabled =
+            load_issue_discussions_with_runner(Path::new("."), 50, &runner_disabled).unwrap();
+        assert!(!payload_disabled.discussions_enabled);
+        assert!(payload_disabled.discussions.is_empty());
+        assert_eq!(payload_disabled.comments.len(), 1);
+    }
+
+    #[test]
+    fn loads_issue_discussions_merges_direct_links_and_search_without_duplicates_or_false_matches()
+    {
+        let comments_json = json!([
+            {
+                "data": {
+                    "repository": {
+                        "hasDiscussionsEnabled": true,
+                        "issue": {
+                            "url": "https://github.com/example/repo/issues/50",
+                            "body": "議論: https://github.com/example/repo/discussions/12\n```\nhttps://github.com/example/repo/discussions/999\n```",
+                            "comments": {
+                                "nodes": [
+                                    {
+                                        "id": "IC_10",
+                                        "url": "https://github.com/example/repo/issues/50#issuecomment-10",
+                                        "body": "補足コメント",
+                                        "bodyHTML": "<p>補足コメント</p>",
+                                        "createdAt": "2026-12-04T01:00:00Z",
+                                        "author": { "login": "reviewer" }
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
+        ])
+        .to_string();
+
+        let direct_json = json!({
+            "data": {
+                "repository": {
+                    "d0": {
+                        "number": 12,
+                        "title": "設計相談",
+                        "body": "案A ![](https://github.com/user-attachments/assets/22222222-3333-4444-5555-666666666666)",
+                        "bodyHTML": "<p><img src=\"https://private-user-images.githubusercontent.com/3/22222222-3333-4444-5555-666666666666.png?jwt=d\"></p>",
+                        "url": "https://github.com/example/repo/discussions/12",
+                        "createdAt": "2026-12-03T10:00:00Z",
+                        "isAnswered": true,
+                        "category": { "name": "Design" },
+                        "author": { "login": "architect" },
+                        "comments": {
+                            "nodes": [
+                                {
+                                    "id": "DC_1",
+                                    "url": "https://github.com/example/repo/discussions/12#discussioncomment-1",
+                                    "body": "決定案 ![](https://github.com/user-attachments/assets/33333333-4444-5555-6666-777777777777)",
+                                    "bodyHTML": "<p><img src=\"https://private-user-images.githubusercontent.com/3/33333333-4444-5555-6666-777777777777.png?jwt=c\"></p>",
+                                    "createdAt": "2026-12-03T11:00:00Z",
+                                    "isAnswer": true,
+                                    "author": { "login": "lead" },
+                                    "replies": {
+                                        "nodes": [
+                                            {
+                                                "id": "DR_1",
+                                                "url": "https://github.com/example/repo/discussions/12#discussioncomment-2",
+                                                "body": "賛成です ![](https://github.com/user-attachments/assets/44444444-5555-6666-7777-888888888888)",
+                                                "bodyHTML": "<p><img src=\"https://private-user-images.githubusercontent.com/3/44444444-5555-6666-7777-888888888888.png?jwt=r\"></p>",
+                                                "createdAt": "2026-12-03T12:00:00Z",
+                                                "author": { "login": "dev" }
+                                            }
+                                        ]
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        })
+        .to_string();
+
+        let search_json = json!({
+            "data": {
+                "search": {
+                    "nodes": [
+                        {
+                            "__typename": "Discussion",
+                            "number": 12,
+                            "title": "設計相談 (#50)",
+                            "body": "重複するディスカッション",
+                            "bodyHTML": "",
+                            "url": "https://github.com/example/repo/discussions/12",
+                            "createdAt": "2026-12-03T10:00:00Z",
+                            "isAnswered": true,
+                            "category": { "name": "Design" },
+                            "author": { "login": "architect" },
+                            "comments": { "nodes": [] }
+                        },
+                        {
+                            "__typename": "Discussion",
+                            "number": 15,
+                            "title": "課題#50の運用方針",
+                            "body": "追加の議論です",
+                            "bodyHTML": "",
+                            "url": "https://github.com/example/repo/discussions/15",
+                            "createdAt": "2026-12-03T15:00:00Z",
+                            "isAnswered": false,
+                            "category": { "name": "Q&A" },
+                            "author": { "login": "pm" },
+                            "comments": { "nodes": [] }
+                        },
+                        {
+                            "__typename": "Discussion",
+                            "number": 16,
+                            "title": "別の話題 #500 について",
+                            "body": "色コード #50ff00 や #501 だけ含む",
+                            "bodyHTML": "",
+                            "url": "https://github.com/example/repo/discussions/16",
+                            "createdAt": "2026-12-03T16:00:00Z",
+                            "isAnswered": false,
+                            "category": null,
+                            "author": { "login": "other" },
+                            "comments": { "nodes": [] }
+                        }
+                    ]
+                }
+            }
+        })
+        .to_string();
+
+        let runner = MockGhRunner::new(vec![Ok(comments_json), Ok(direct_json), Ok(search_json)]);
+        let payload = load_issue_discussions_with_runner(Path::new("."), 50, &runner).unwrap();
+        assert_eq!(runner.call_count(), 3);
+        assert!(payload.discussions_enabled);
+        assert_eq!(payload.comments.len(), 1);
+        let disc_nums: Vec<u32> = payload.discussions.iter().map(|d| d.number).collect();
+        assert_eq!(disc_nums, vec![12, 15]);
+        assert_eq!(payload.discussions[0].category.as_deref(), Some("Design"));
+        assert!(payload.discussions[0].is_answered);
+        assert_eq!(payload.discussions[0].resolved_images.len(), 1);
+        assert_eq!(payload.discussions[0].comments.len(), 1);
+        assert!(payload.discussions[0].comments[0].is_answer);
+        assert_eq!(payload.discussions[0].comments[0].resolved_images.len(), 1);
+        assert_eq!(payload.discussions[0].comments[0].replies.len(), 1);
+        assert_eq!(
+            payload.discussions[0].comments[0].replies[0]
+                .resolved_images
+                .len(),
+            1
+        );
     }
 
     #[test]
