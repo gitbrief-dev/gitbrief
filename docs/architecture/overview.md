@@ -22,6 +22,8 @@ gitbrief/
     Info.plist                   # macOS マイク利用説明 (NSMicrophoneUsageDescription)
     icons/                       # アプリアイコン一式 (SVG / PNG / .icns / .ico)
     src/
+      main.rs                    # プロセスの入口。引数の解釈結果に従い、画面を開くのは引数なしのときだけ
+      invocation.rs              # 起動引数の解釈（引数なし=画面 / agent-auth / GIT_ASKPASS 応答 / --help・--version / 不明な引数はエラー終了）
       memory.rs                  # 省メモリ制御（WebKitGTK・glibc mallopt/malloc_trim・libgit2上限・軽量Tokio・release_idle_memory）
       observability.rs           # ローカルJSONログ（既定・完全オフライン、256行バッファ）+ 任意 OTLP/Pyroscope
       bin/perf_bench.rs          # 1,000コミット・1万行超ファイル合成ベンチマーク
@@ -93,5 +95,5 @@ Phase 0 のマージ後、各ワーカーは以下の所有境界に従って並
 | **Worker E (`ai-providers-be`)** | `src-tauri/src/features/ai_providers/` | `agy`（既定）/ `claude` / `codex` CLI アダプター、認証状態・利用可能モデル動的取得、`effort` マッピング、ストリーミング実行 |
 | **Worker F (`briefing-voice-be`)** | `src-tauri/src/features/briefing/`, `src-tauri/src/features/voice/` | `gh` CLI 経由の Issue/PR コンテキスト取得、`Brief Me` 構造化プロンプト生成、ローカル `whisper.cpp` 音声文字起こし |
 | **Worker G (`briefing-voice-ui`)** | `src/features/briefing/`, `src/features/voice/` | プロバイダ／モデル／エフォート切替ポップオーバー、`Brief Me` オーバーレイ、Diff インライン音声スレッドカード、下端フローティング音声波形バー、`Send Fix to Agent` 導線 |
-| **Agent Bot 基盤 (`agent-auth-be`)** | `src-tauri/src/contracts/agent_auth.rs`, `src-tauri/src/features/agent_auth/`, `src-tauri/src/main.rs` | 個人 GitHub App Manifest / RS256 JWT / 短期 Installation Token 自動再発行、OS キーチェーン／`0600` 鍵管理、3 大 AI CLI（`agy`・`claude`・`codex`）`PreToolUse` フック導入＆シェル誤捕捉防止パーサ、Tauri/GTK 起動前ヘッドレス `agent-auth` / `GIT_ASKPASS` 分岐、Bot 名義 Push / PR 作成 |
+| **Agent Bot 基盤 (`agent-auth-be`)** | `src-tauri/src/contracts/agent_auth.rs`, `src-tauri/src/features/agent_auth/`, `src-tauri/src/main.rs`, `src-tauri/src/invocation.rs` | 個人 GitHub App Manifest / RS256 JWT / 短期 Installation Token 自動再発行、OS キーチェーン／`0600` 鍵管理、3 大 AI CLI（`agy`・`claude`・`codex`）`PreToolUse` フック導入＆シェル誤捕捉防止パーサ、Tauri/GTK 起動前ヘッドレス `agent-auth` / `GIT_ASKPASS` 分岐、Bot 名義 Push / PR 作成 |
 | **Bot UI & PR 自己ガード (`agent-bot-ui`, `briefing-pr-ui`, `graph-wt-bot-ui`)** | `src/features/agent_auth/`, `src/features/briefing/`, `src/features/graph/`, `src/features/diff/` | `AgentBotSetupModal`, `CreateBotPrModal`, `PrCompletionModal` 自己 PR 検知＆「確認済みコメントを投稿して Merge」・PR 切替リセット、Graph/WorkingTree Bot 導線、Shared Topbar レスポンシブ折返し対応 |
