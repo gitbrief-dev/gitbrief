@@ -684,7 +684,7 @@ export const RefsSidebar = memo(function RefsSidebar({
       if (ghAvailable === false || prIssuesError) {
         return (
           <div className="px-2 py-1 text-[11px] text-[var(--gb-muted)]">
-            gh CLI 未接続・GitHub リモートなし
+            {prIssuesError || "gh CLI 未接続・GitHub リモートなし"}
           </div>
         );
       }
@@ -806,7 +806,7 @@ export const RefsSidebar = memo(function RefsSidebar({
       if (ghAvailable === false || prIssuesError) {
         return (
           <div className="px-2 py-1 text-[11px] text-[var(--gb-muted)]">
-            gh CLI 未接続・GitHub リモートなし
+            {prIssuesError || "gh CLI 未接続・GitHub リモートなし"}
           </div>
         );
       }
@@ -1224,7 +1224,7 @@ export const RefsSidebar = memo(function RefsSidebar({
           <SectionBlock
             sectionKey="pull_requests"
             title="PULL REQUESTS"
-            count={prIssuesLoading ? undefined : sortedPullRequests.length}
+            count={prIssuesLoading || prIssuesError ? undefined : sortedPullRequests.length}
             filteredCount={isFiltering ? filteredPullRequests.length : undefined}
             icon={<GitPullRequest className="h-3.5 w-3.5 shrink-0" />}
             collapsed={isSectionCollapsed("pull_requests", filteredPullRequests.length)}
@@ -1252,7 +1252,7 @@ export const RefsSidebar = memo(function RefsSidebar({
           <SectionBlock
             sectionKey="issues"
             title="ISSUES"
-            count={prIssuesLoading ? undefined : sortedIssuesResult.items.length}
+            count={prIssuesLoading || prIssuesError ? undefined : sortedIssuesResult.items.length}
             filteredCount={isFiltering ? filteredIssues.length : undefined}
             icon={<CircleDot className="h-3.5 w-3.5 shrink-0" />}
             collapsed={isSectionCollapsed("issues", filteredIssues.length)}

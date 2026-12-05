@@ -192,8 +192,7 @@ enum GhExecOutcome {
     Unavailable,
 }
 
-/// Fetch open/recent PRs and Issues via `gh` CLI, degrading gracefully to an empty list
-/// when `gh` is missing, unauthenticated, or the repository has no GitHub remote.
+/// Fetch the open PR and Issue lists, reporting a failure if either cannot be read.
 #[tracing::instrument(
     skip_all,
     fields(
@@ -216,64 +215,37 @@ pub(crate) fn fetch_pr_and_issues_with_runner(
     repo_path: &Path,
     runner: &dyn GhRunner,
 ) -> Result<Vec<GhContextItem>, AppError> {
-    let mut items = Vec::new();
-    let mut pr_count = 0usize;
-    let mut issue_count = 0usize;
-
-    if let GhExecOutcome::Stdout(pr_json) = run_gh_command_with_runner(
-        runner,
-        repo_path,
-        &[
-            "pr",
-            "list",
-            "--limit",
-            "25",
-            "--state",
-            "open",
-            "--json",
-            "number,title,headRefName,baseRefName,url,state,author",
-        ],
-    ) {
-        match parse_gh_pr_list(&pr_json) {
-            Ok(prs) => {
-                pr_count = prs.len();
-                items.extend(prs);
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "failed to parse gh pr list JSON");
-            }
-        }
-    }
-
-    if let GhExecOutcome::Stdout(issue_json) = run_gh_command_with_runner(
-        runner,
-        repo_path,
-        &[
-            "issue",
-            "list",
-            "--limit",
-            "25",
-            "--state",
-            "open",
-            "--json",
-            "number,title,url,state",
-        ],
-    ) {
-        match parse_gh_issue_list(&issue_json) {
-            Ok(issues) => {
-                issue_count = issues.len();
-                items.extend(issues);
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "failed to parse gh issue list JSON");
-            }
-        }
-    }
-
+    let read = |kind, fields| {
+        runner
+            .run(
+                repo_path,
+                &[
+                    kind, "list", "--limit", "25", "--state", "open", "--json", fields,
+                ],
+            )
+            .map_err(|failure| {
+                let reason = match failure {
+                    GhCliFailure::NotFound => "GitHub CLI (gh) が見つかりません。".to_string(),
+                    GhCliFailure::NotAuthenticated => {
+                        "GitHub CLI でログインしてください。".to_string()
+                    }
+                    GhCliFailure::NoRemote => "GitHub リモートが見つかりません。".to_string(),
+                    GhCliFailure::PrNotFound => "対象が見つかりません。".to_string(),
+                    GhCliFailure::CommandFailed { reason, .. }
+                    | GhCliFailure::InvalidOutput(reason) => reason,
+                };
+                AppError::GitError(format!("PR / Issue 一覧を取得できませんでした。{reason}"))
+            })
+    };
+    let mut items = parse_gh_pr_list(&read(
+        "pr",
+        "number,title,headRefName,baseRefName,url,state,author",
+    )?)?;
+    let issues = parse_gh_issue_list(&read("issue", "number,title,url,state")?)?;
     let span = tracing::Span::current();
-    span.record("pr_count", pr_count);
-    span.record("issue_count", issue_count);
-
+    span.record("pr_count", items.len());
+    span.record("issue_count", issues.len());
+    items.extend(issues);
     Ok(items)
 }
 
@@ -959,7 +931,8 @@ fn run_gh_command_with_input(
     stdin_data: Option<&str>,
 ) -> Result<String, GhCliFailure> {
     let span = tracing::Span::current();
-    let mut cmd = Command::new("gh");
+    let binary = crate::cli_path::resolve_binary("gh").ok_or(GhCliFailure::NotFound)?;
+    let mut cmd = Command::new(binary);
     crate::git_env::strip_git_local_env(&mut cmd);
     cmd.args(args)
         .current_dir(repo_path)
