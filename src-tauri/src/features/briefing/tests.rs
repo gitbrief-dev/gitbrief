@@ -951,6 +951,22 @@ struct RecordedGhCall {
     stdin: Option<String>,
 }
 
+#[test]
+fn list_failure_is_distinct_from_an_empty_repository() {
+    let repo = Path::new("/tmp/repo");
+    let empty = MockGhRunner::new(vec![Ok("[]".into()), Ok("[]".into())]);
+    assert!(fetch_pr_and_issues_with_runner(repo, &empty)
+        .unwrap()
+        .is_empty());
+    for responses in [
+        vec![Err(GhCliFailure::NotFound)],
+        vec![Ok("[]".into()), Err(GhCliFailure::NotAuthenticated)],
+        vec![Ok("[]".into()), Ok("invalid".into())],
+    ] {
+        assert!(fetch_pr_and_issues_with_runner(repo, &MockGhRunner::new(responses)).is_err());
+    }
+}
+
 struct MockGhRunner {
     responses: Mutex<VecDeque<Result<String, GhCliFailure>>>,
     calls: Mutex<Vec<RecordedGhCall>>,
