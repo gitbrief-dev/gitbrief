@@ -32,6 +32,10 @@ git worktree add -b issue-<番号>-<YYYYMMDD>-<説明> ../worktrees/gitbrief/<�
 | `just test` | Rust (`cargo test`) + TypeScript (`vitest`) テスト |
 | `just check` | 型生成・Lint・型検査・テスト・フロントビルドを一括検証 |
 
+### 配布版と並べて起動する
+
+配布ビルド（リリースビルド）は多重起動を防いでおり、起動済みのときにもう一度起動すると、新しい画面を開かずに開いている画面を手前に出して終了します。`just dev` などの開発ビルドは対象外なので、配布版を使いながらそのまま起動できます。リリースビルドを配布版と並べて起動したいとき（計測や画面確認）は、環境変数 `GITBRIEF_ALLOW_MULTIPLE_INSTANCES=1` を付けて起動します。
+
 ## 契約先行と縦割りディレクトリ原則
 
 - Rust と TypeScript の境界は `src-tauri/src/contracts/` を唯一の正本とし、`just gen-types` で `src/generated/bindings.ts` を生成します。生成ファイルを手編集・手マージしないでください（衝突時は `main` 取り込み後に `just gen-types` で再生成します）。

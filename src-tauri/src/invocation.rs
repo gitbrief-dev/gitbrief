@@ -60,6 +60,7 @@ pub fn print_help(stdout: &mut dyn Write) -> i32 {
          \x20 gitbrief --help             この説明を表示して終了\n\
          \x20 gitbrief --version          バージョンを表示して終了\n\
          \n\
+         すでに起動しているときは画面を増やさず、開いている画面を使います。\n\
          Bot 連携の操作の一覧は gitbrief agent-auth --help で確認できます。",
         version = env!("CARGO_PKG_VERSION")
     );

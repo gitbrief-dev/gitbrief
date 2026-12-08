@@ -5,6 +5,7 @@ pub(crate) mod git_env;
 pub mod invocation;
 pub mod memory;
 pub mod observability;
+mod single_instance;
 
 use tauri::{Manager, WebviewWindowBuilder};
 use tauri_specta::{collect_commands, Builder};
@@ -173,7 +174,16 @@ pub fn run() {
     let _observability = observability::init(default_data_dir.as_deref(), "gitbrief");
     let builder = build_specta_builder();
 
-    tauri::Builder::default()
+    let mut app_builder = tauri::Builder::default();
+    if single_instance::is_enforced() {
+        // Registered before every other plugin so that a second launch hands over to the
+        // running app and exits before any window is created.
+        app_builder = app_builder.plugin(tauri_plugin_single_instance::init(
+            |app, _argv, _working_dir| single_instance::reveal_running_window(app),
+        ));
+    }
+
+    app_builder
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(builder.invoke_handler())
         .setup(move |app| {
