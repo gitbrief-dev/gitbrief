@@ -35,7 +35,7 @@
 - **ローカル自動化**: `just`, `lefthook`, `biome`, `vitest`, `mise.toml`
 - **優先対象 OS**: Linux (Ubuntu 24.04 LTS / 26.04 LTS) / macOS
 
-## インストール（v0.7.2 / Ubuntu 24.04 & 26.04 APT 対応）
+## インストール（v0.7.3 / Ubuntu 24.04 & 26.04 APT 対応）
 
 ```bash
 # APT リポジトリ登録 + gitbrief インストール（Ubuntu 24.04 / 26.04 amd64・arm64）

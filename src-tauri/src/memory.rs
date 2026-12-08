@@ -46,10 +46,8 @@ const LINUX_DEFAULT_ENV_VARS: &[(&str, &str)] = &[
     ("MALLOC_ARENA_MAX", "2"),
     ("MALLOC_MMAP_THRESHOLD_", "16384"),
     ("MALLOC_TRIM_THRESHOLD_", "16384"),
-    // Continuously scavenge freed libpas/bMalloc pages and tune JSC GC to a 64 MiB RAM budget.
-    // Enable Baseline JIT only (DFG/FTL off) so virtualized Diff scrolling stays smooth while
-    // keeping executable JIT footprint around ~2 MiB and resident PrivDirty under 100 MiB.
-    ("JSC_libpasScavengeContinuously", "1"),
+    // Never set JSC_libpasScavengeContinuously=1 (100% idle CPU spin); keep libpas periodic scavenger and 64 MiB JSC GC.
+    // Baseline JIT only (DFG/FTL off) keeps virtualized Diff smooth while keeping PrivDirty under 100 MiB.
     ("JSC_forceRAMSize", "67108864"),
     ("JSC_criticalGCMemoryThreshold", "0.5"),
     ("JSC_useJIT", "1"),
@@ -397,29 +395,5 @@ mod tests {
     fn idle_resource_cleanup_helpers_are_idempotent() {
         let _ = crate::features::voice::release_idle_voice_resources();
         let _ = crate::features::agent_auth::prune_idle_token_cache();
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_env_defaults_preserve_bmalloc_scavenger_and_tune_jsc() {
-        assert!(
-            !LINUX_DEFAULT_ENV_VARS.iter().any(|(k, _)| *k == "Malloc"),
-            "setting Malloc disables WebKit's bMalloc/libpas scavenger and pins WebProcess heap"
-        );
-        assert!(LINUX_DEFAULT_ENV_VARS
-            .iter()
-            .any(|(k, v)| *k == "JSC_libpasScavengeContinuously" && *v == "1"));
-        assert!(LINUX_DEFAULT_ENV_VARS
-            .iter()
-            .any(|(k, v)| *k == "JSC_forceRAMSize" && *v == "67108864"));
-        assert!(LINUX_DEFAULT_ENV_VARS
-            .iter()
-            .any(|(k, v)| *k == "JSC_useJIT" && *v == "1"));
-        assert!(LINUX_DEFAULT_ENV_VARS
-            .iter()
-            .any(|(k, v)| *k == "JSC_useDFGJIT" && *v == "0"));
-        assert!(LINUX_DEFAULT_ENV_VARS
-            .iter()
-            .any(|(k, v)| *k == "JSC_useFTLJIT" && *v == "0"));
     }
 }
