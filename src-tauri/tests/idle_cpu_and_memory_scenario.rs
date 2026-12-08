@@ -9,30 +9,36 @@ mod linux_startup_env_scenario {
 
     const WORKER_ENV: &str = "GITBRIEF_SCENARIO_ENV_WORKER";
 
-    const MANAGED_ENV_KEYS: &[&str] = &[
-        "Malloc",
-        "JSC_libpasScavengeContinuously",
-        "JSC_forceRAMSize",
-        "JSC_criticalGCMemoryThreshold",
-        "JSC_useJIT",
-        "JSC_useDFGJIT",
-        "JSC_useFTLJIT",
-        "JSC_useWasm",
-        "JSC_numberOfGCMarkers",
-        "WEBKIT_DISABLE_DMABUF_RENDERER",
-        "WEBKIT_DISABLE_COMPOSITING_MODE",
-        "WEBKIT_SKIA_ENABLE_CPU_RENDERING",
-        "WEBKIT_SKIA_CPU_PAINTING_THREADS",
-        "MALLOC_ARENA_MAX",
-        "MALLOC_MMAP_THRESHOLD_",
-        "MALLOC_TRIM_THRESHOLD_",
+    const FORBIDDEN_ENV_KEYS: &[&str] = &["Malloc", "JSC_libpasScavengeContinuously"];
+
+    const EXPECTED_DEFAULT_ENV_VARS: &[(&str, &str)] = &[
+        ("JSC_forceRAMSize", "67108864"),
+        ("JSC_criticalGCMemoryThreshold", "0.5"),
+        ("JSC_useJIT", "1"),
+        ("JSC_useDFGJIT", "0"),
+        ("JSC_useFTLJIT", "0"),
+        ("JSC_useWasm", "0"),
+        ("JSC_numberOfGCMarkers", "2"),
+        ("WEBKIT_DISABLE_DMABUF_RENDERER", "1"),
+        ("WEBKIT_DISABLE_COMPOSITING_MODE", "1"),
+        ("WEBKIT_SKIA_ENABLE_CPU_RENDERING", "1"),
+        ("WEBKIT_SKIA_CPU_PAINTING_THREADS", "1"),
+        ("MALLOC_ARENA_MAX", "2"),
+        ("MALLOC_MMAP_THRESHOLD_", "16384"),
+        ("MALLOC_TRIM_THRESHOLD_", "16384"),
     ];
 
     fn run_isolated_test(test_name: &str, overrides: &[(&str, &str)]) {
         let exe = std::env::current_exe().expect("resolve current test binary");
         let mut cmd = Command::new(exe);
-        cmd.arg("--exact").arg(test_name).arg("--nocapture");
-        for &key in MANAGED_ENV_KEYS {
+        cmd.arg("--exact")
+            .arg(test_name)
+            .arg("--test-threads=1")
+            .arg("--nocapture");
+        for &key in FORBIDDEN_ENV_KEYS {
+            cmd.env_remove(key);
+        }
+        for &(key, _) in EXPECTED_DEFAULT_ENV_VARS {
             cmd.env_remove(key);
         }
         cmd.env(WORKER_ENV, "1");
@@ -41,12 +47,19 @@ mod linux_startup_env_scenario {
         }
 
         let output = cmd.output().expect("spawn isolated scenario test process");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
             output.status.success(),
-            "isolated scenario test `{test_name}` failed (status={}):\nstdout:\n{}\nstderr:\n{}",
+            "isolated scenario test `{test_name}` failed (status={}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
             output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
+        );
+        // Guard against `--exact` matching 0 tests (libtest exits 0 when filtered down to 0).
+        assert!(
+            stdout.contains("running 1 test")
+                && stdout.contains("1 passed;")
+                && stdout.contains("0 failed;"),
+            "isolated scenario test `{test_name}` did not execute exactly 1 passing test:\nstdout:\n{stdout}\nstderr:\n{stderr}",
         );
     }
 
@@ -73,23 +86,7 @@ mod linux_startup_env_scenario {
             "Malloc must remain unset so WebKit's periodic bMalloc/libpas scavenger continues returning freed pages"
         );
 
-        let expected = [
-            ("JSC_forceRAMSize", "67108864"),
-            ("JSC_criticalGCMemoryThreshold", "0.5"),
-            ("JSC_useJIT", "1"),
-            ("JSC_useDFGJIT", "0"),
-            ("JSC_useFTLJIT", "0"),
-            ("JSC_useWasm", "0"),
-            ("JSC_numberOfGCMarkers", "2"),
-            ("WEBKIT_DISABLE_DMABUF_RENDERER", "1"),
-            ("WEBKIT_DISABLE_COMPOSITING_MODE", "1"),
-            ("WEBKIT_SKIA_ENABLE_CPU_RENDERING", "1"),
-            ("WEBKIT_SKIA_CPU_PAINTING_THREADS", "1"),
-            ("MALLOC_ARENA_MAX", "2"),
-            ("MALLOC_MMAP_THRESHOLD_", "16384"),
-            ("MALLOC_TRIM_THRESHOLD_", "16384"),
-        ];
-        for (key, value) in expected {
+        for &(key, value) in EXPECTED_DEFAULT_ENV_VARS {
             assert_eq!(
                 std::env::var(key).ok().as_deref(),
                 Some(value),
@@ -111,6 +108,8 @@ mod linux_startup_env_scenario {
             return;
         }
 
+        // Calling twice verifies idempotency without overwriting explicit user settings.
+        gitbrief_lib::memory::configure_process_memory_before_gui();
         gitbrief_lib::memory::configure_process_memory_before_gui();
 
         assert_eq!(

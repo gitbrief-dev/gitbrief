@@ -268,6 +268,7 @@ just perf-bench
 | 144/216 ファイル変更 All 直後→離脱 15s | — | Graph **95.3 MB** / Welcome **84.6 MB** | — | **`< 85 MB`** | PASS |
 
 - **離脱後プロセス別内訳（`10_back_to_welcome_15s`, R3 3c = 97.3 MB）**: `gitbrief` **26.8 MB**（v0.4.0 114.5 MB 比 **-76.6%**） / `WebKitNetworkProcess` **7.6 MB**（v0.4.0 7.8 MB） / `WebKitWebProcess` **62.8 MB**（v0.4.0 244.5 MB 比 **-74.3%**） / 合計スレッド数 **47**（v0.4.0 133 比 **-64.7%**）。
+- **Linux 待機 CPU 修正（Issue #61）後の補足実測**: `JSC_libpasScavengeContinuously=1` は 3 プロセスすべてで libpas スカベンジャーが各 1 コア 100%（計 300%）を消費し続けるため撤去し、WebKit 標準の周期スカベンジャ（`Malloc` 未設定）で運用する。大規模実リポジトリ（33,914 コミット / 365 Refs）での同一バイナリ A/B 計測では、Welcome 30 秒待機 CPU が **300% → 0.07% / 0.00% / 0.03%**、Diff 閲覧・自動 Fetch 跨ぎ 95 秒待機が **0.11% / 0.03% / 0.32%**（継続高負荷スレッド 0 本）へ改善しつつ、4 サイクル往復後の 3 プロセス合計 `Private_Dirty` 差は **`+1.90〜+3.10 MiB`**（`70.85 → 98.89 → 109.59 → 113.14 → 114.16 → 30秒後 113.71 MiB` vs `=1` `111.81 MiB`、Cycle 4 で収束）にとどまることを確認済み。
 - **LGTMP Tempo 確認（R3 5c `--otel`）**: `release_idle_memory` **0〜2 ms**（5 spans）、`get_module_diff` **6〜59 ms**（6 spans）、`get_commit_detail` **55〜132 ms**（11 spans）が正常到達。
 
 > **構造下限（Linux WebKitGTK 4.1 共有マップ）**: 単独起動時の 3 プロセス合計 `File-backed PSS + Shm` は **145〜170 MB**（`libwebkit2gtk` 81.9 MB / `libEGL`→Mesa・LLVM 40.8 MB / フォント 22.1 MB / GTK3 等 30.1 MB / `gitbrief` 実行バイナリ 10.2–12.9 MB）。`libwebkit2gtk-4.1.so.0` は初期化時に `libEGL.so.1` を直接リンクしているため GPU ドライバ系共有ライブラリは OS 構造下限となる。5 サイクル連続往復でも単調増加はゼロで、アプリ側リークは解消済み。

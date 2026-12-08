@@ -46,7 +46,7 @@ const LINUX_DEFAULT_ENV_VARS: &[(&str, &str)] = &[
     ("MALLOC_ARENA_MAX", "2"),
     ("MALLOC_MMAP_THRESHOLD_", "16384"),
     ("MALLOC_TRIM_THRESHOLD_", "16384"),
-    // Keep libpas's default periodic scavenger (never enable continuous busy-spin) and tune JSC GC to 64 MiB.
+    // Never set JSC_libpasScavengeContinuously=1 (100% idle CPU spin); keep libpas periodic scavenger and 64 MiB JSC GC.
     // Baseline JIT only (DFG/FTL off) keeps virtualized Diff smooth while keeping PrivDirty under 100 MiB.
     ("JSC_forceRAMSize", "67108864"),
     ("JSC_criticalGCMemoryThreshold", "0.5"),
