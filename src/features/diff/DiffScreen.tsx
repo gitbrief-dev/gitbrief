@@ -1206,7 +1206,7 @@ export function DiffScreen({
       {/* Main Full-Width Diff Pane */}
       <section className="flex min-w-0 flex-1 flex-col overflow-hidden">
         {/* Compact Diff Control Sub-bar (Change-Block Jump, Wrap/Scroll, Whitespace & Hunk Toggles) */}
-        <div className="flex h-8 shrink-0 items-center justify-between gap-2 border-b border-[var(--gb-border)] bg-[var(--gb-surface)]/80 px-3 text-[11px]">
+        <div className="flex min-h-8 shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 border-b border-[var(--gb-border)] bg-[var(--gb-surface)]/80 px-3 py-1 text-[11px]">
           <div className="flex min-w-0 items-center gap-2">
             <span className="rounded bg-[var(--gb-elevated)] px-2 py-0.5 font-mono text-[var(--gb-fg)]">
               {targetLabel}
@@ -1227,12 +1227,12 @@ export function DiffScreen({
             )}
           </div>
 
-          <div className="flex shrink-0 items-center gap-1.5">
+          <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center gap-1.5">
             {activeAnchor && (
               <button
                 type="button"
                 onClick={() => commitAnchor(null)}
-                className="rounded border border-amber-400/45 bg-amber-400/15 px-2 py-0.5 font-mono text-[10px] text-amber-100 hover:bg-amber-400/25"
+                className="max-w-[min(35vw,22rem)] truncate rounded border border-amber-400/45 bg-amber-400/15 px-2 py-0.5 font-mono text-[10px] text-amber-100 hover:bg-amber-400/25"
                 title="クリックでアンカー選択を解除"
               >
                 {activeAnchor.file_path.split("/").pop()}:{formatAnchorLineRangeLabel(activeAnchor)}{" "}

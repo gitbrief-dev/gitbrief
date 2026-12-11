@@ -95,6 +95,45 @@ function buildPreviewDocuments(file: FullFileDiff) {
   return { before, after };
 }
 
+/**
+ * Map source offsets to rendered text, rounding a boundary inside an entity or
+ * escape out to the whole visible character. Decode each candidate only once.
+ */
+function projectTextOffsets(raw: string, rendered: string) {
+  if (raw === rendered) return (offset: number) => offset;
+
+  const spans: { source: Range; output: Range }[] = [];
+  let removed = 0;
+  const decoded = raw.replace(/\\[!-~]|&[#a-z0-9]{1,32};/gi, (encoded: string, start: number) => {
+    const value = decodeString(encoded);
+    if (encoded === value) return encoded;
+
+    const outputStart = start - removed;
+    spans.push({
+      source: { start, end: start + encoded.length },
+      output: { start: outputStart, end: outputStart + value.length },
+    });
+    removed += encoded.length - value.length;
+    return value;
+  });
+  if (decoded !== rendered) return null;
+
+  return (offset: number, bias: "start" | "end") => {
+    let low = 0;
+    let high = spans.length;
+    while (low < high) {
+      const middle = (low + high) >>> 1;
+      if (spans[middle].source.start < offset) low = middle + 1;
+      else high = middle;
+    }
+
+    const preceding = spans[low - 1];
+    if (!preceding) return offset;
+    if (offset < preceding.source.end) return preceding.output[bias];
+    return preceding.output.end + (offset - preceding.source.end);
+  };
+}
+
 /** Highlight source ranges after parsing, so markers never change Markdown syntax. */
 function annotateMarkdown(document: PreviewDocument, change: Change) {
   return (tree: MarkdownNode) => {
@@ -108,17 +147,8 @@ function annotateMarkdown(document: PreviewDocument, change: Change) {
         if (start === undefined || end === undefined) return [node];
 
         const rendered = node.value;
-        const raw = document.source.slice(start, end);
-        const isLiteral = raw === rendered;
-        if (!isLiteral && decodeString(raw) !== rendered) return [node];
-
-        // A source boundary inside an escape or entity has no rendered equivalent.
-        function renderedOffset(offset: number): number | null {
-          if (isLiteral) return offset;
-          const prefix = decodeString(raw.slice(0, offset));
-          const suffix = decodeString(raw.slice(offset));
-          return prefix + suffix === rendered ? prefix.length : null;
-        }
+        const renderedOffset = projectTextOffsets(document.source.slice(start, end), rendered);
+        if (!renderedOffset) return [node];
 
         const parts: MarkdownNode[] = [];
         let cursor = 0;
@@ -127,10 +157,9 @@ function annotateMarkdown(document: PreviewDocument, change: Change) {
             const sourceStart = Math.max(start, range.start);
             const sourceEnd = Math.min(end, range.end);
             if (sourceEnd <= sourceStart) continue;
-            const from = renderedOffset(sourceStart - start);
-            const to = renderedOffset(sourceEnd - start);
-            if (from === null || to === null || to <= from || !rendered.slice(from, to).trim())
-              continue;
+            const from = Math.max(cursor, renderedOffset(sourceStart - start, "start"));
+            const to = renderedOffset(sourceEnd - start, "end");
+            if (to <= from || !rendered.slice(from, to).trim()) continue;
             if (from > cursor) parts.push({ type: "text", value: rendered.slice(cursor, from) });
             parts.push({
               type: "element",

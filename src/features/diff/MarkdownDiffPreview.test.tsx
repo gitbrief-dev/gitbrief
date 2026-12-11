@@ -118,6 +118,29 @@ describe("文書の変更を普段読む形で見比べる", () => {
     expect(deleted).toContain('<mark data-markdown-change="delete">削除した文書</mark>');
   });
 
+  it("文字参照そのものが変わったときに、表示した文字だけに色を付ける", () => {
+    const html = reviewDocument([
+      row("context", [1, "共通の案内。"], [1, ""]),
+      row(
+        "modify",
+        [2, "窓口 &copy;"],
+        [2, "窓口 &reg;"],
+        [
+          { text: "窓口 &", changed: false },
+          { text: "copy", changed: true },
+          { text: ";", changed: false },
+        ],
+        [
+          { text: "窓口 &", changed: false },
+          { text: "reg", changed: true },
+          { text: ";", changed: false },
+        ],
+      ),
+    ]);
+    expect(html).toContain('共通の案内。\n窓口 <mark data-markdown-change="delete">©</mark>');
+    expect(html).toContain('共通の案内。\n窓口 <mark data-markdown-change="insert">®</mark>');
+  });
+
   it("文書中のリンクや外部画像をプレビューだけで開かない", () => {
     const html = reviewDocument(
       [
