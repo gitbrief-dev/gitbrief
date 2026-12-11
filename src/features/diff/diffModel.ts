@@ -158,6 +158,10 @@ export interface MinimapBar {
 /**
  * Returns visual badge and header tag metadata for a Git file status.
  */
+export function canPreviewMarkdown(file: FullFileDiff): boolean {
+  return !file.is_binary && /\.(md|markdown)$/i.test(file.path);
+}
+
 export function getFileStatusMeta(status: FileChangeStatus): FileStatusMeta {
   switch (status) {
     case "added":

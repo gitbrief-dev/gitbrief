@@ -1,0 +1,97 @@
+.gb-markdown-diff-columns {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.gb-markdown-diff-columns > :nth-child(2) {
+  border-inline-start: 1px solid var(--gb-border);
+}
+.gb-markdown-revision {
+  min-width: 0;
+  padding: 0.75rem 1.15rem 4rem;
+  color: var(--gb-fg);
+  font-size: 0.875rem;
+  line-height: 1.75;
+  overflow-wrap: anywhere;
+}
+.gb-markdown-revision :is(h1, h2, h3, h4, h5, h6) {
+  margin: 1.1em 0 0.45em;
+  font-weight: 660;
+  line-height: 1.45;
+}
+.gb-markdown-revision h1 {
+  font-size: 1.5em;
+}
+.gb-markdown-revision h2 {
+  font-size: 1.25em;
+}
+.gb-markdown-revision :is(p, ul, ol, pre, blockquote, table) {
+  margin: 0.65em 0;
+}
+.gb-markdown-revision :is(ul, ol) {
+  padding-inline-start: 1.55em;
+}
+.gb-markdown-revision ul {
+  list-style: disc;
+}
+.gb-markdown-revision ol {
+  list-style: decimal;
+}
+.gb-markdown-revision li + li {
+  margin-block-start: 0.15em;
+}
+.gb-markdown-revision blockquote {
+  border-inline-start: 3px solid var(--gb-border);
+  padding-inline-start: 0.75em;
+  color: var(--gb-muted);
+}
+.gb-markdown-revision code {
+  border-radius: 0.25em;
+  background-color: var(--gb-elevated);
+  padding: 0.1em 0.3em;
+}
+.gb-markdown-revision pre {
+  overflow-x: auto;
+  background-color: var(--gb-elevated);
+  padding: 0.6em;
+}
+.gb-markdown-revision pre code {
+  padding: 0;
+}
+.gb-markdown-revision table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  border-collapse: collapse;
+}
+.gb-markdown-revision :is(th, td) {
+  border: 1px solid var(--gb-border);
+  padding: 0.2em 0.55em;
+}
+.gb-markdown-revision hr {
+  margin: 1em 0;
+  border-color: var(--gb-border);
+}
+.gb-markdown-diff-link {
+  color: #8abaff;
+  text-decoration: underline;
+}
+.gb-markdown-revision [data-markdown-change="delete"] {
+  --markdown-change-ink: #f87171;
+  --markdown-change-fill: #53252d;
+}
+.gb-markdown-revision [data-markdown-change="insert"] {
+  --markdown-change-ink: #34d399;
+  --markdown-change-fill: #16483c;
+}
+.gb-markdown-revision [data-markdown-change] {
+  background-color: var(--markdown-change-fill);
+  color: inherit;
+}
+.gb-markdown-revision mark[data-markdown-change] {
+  border-radius: 0.15em;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+.gb-markdown-revision [data-markdown-change]:not(mark) {
+  box-shadow: inset 2px 0 var(--markdown-change-ink);
+}
