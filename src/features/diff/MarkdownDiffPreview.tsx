@@ -1,8 +1,14 @@
-import { memo, useLayoutEffect, useMemo, useRef } from "react";
+import { decodeString } from "micromark-util-decode-string";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import type { FullFileDiff, TokenSpan } from "../../generated/bindings";
-import { getSplitRowCells } from "./diffModel";
+import {
+  commands,
+  type DiffTarget,
+  type FullFileDiff,
+  type TokenSpan,
+} from "../../generated/bindings";
+import { canPreviewMarkdown, getSplitRowCells } from "./diffModel";
 import "./markdownDiffPreview.css";
 
 type Change = "delete" | "insert";
@@ -99,36 +105,45 @@ function annotateMarkdown(document: PreviewDocument, change: Change) {
       if (node.type === "text" && position && node.value !== undefined) {
         const start = position.start.offset;
         const end = position.end.offset;
-        // Decoded entities, escapes and synthetic text need the block-level fallback.
-        if (
-          start === undefined ||
-          end === undefined ||
-          document.source.slice(start, end) !== node.value
-        ) {
-          return [node];
+        if (start === undefined || end === undefined) return [node];
+
+        const rendered = node.value;
+        const raw = document.source.slice(start, end);
+        const isLiteral = raw === rendered;
+        if (!isLiteral && decodeString(raw) !== rendered) return [node];
+
+        // A source boundary inside an escape or entity has no rendered equivalent.
+        function renderedOffset(offset: number): number | null {
+          if (isLiteral) return offset;
+          const prefix = decodeString(raw.slice(0, offset));
+          const suffix = decodeString(raw.slice(offset));
+          return prefix + suffix === rendered ? prefix.length : null;
         }
 
         const parts: MarkdownNode[] = [];
-        let cursor = start;
+        let cursor = 0;
         for (let line = position.start.line; line <= position.end.line; line++) {
           for (const range of document.changes.get(line) ?? []) {
-            const from = Math.max(cursor, range.start);
-            const to = Math.min(end, range.end);
-            if (to <= from || !document.source.slice(from, to).trim()) continue;
-            if (from > cursor)
-              parts.push({ type: "text", value: document.source.slice(cursor, from) });
+            const sourceStart = Math.max(start, range.start);
+            const sourceEnd = Math.min(end, range.end);
+            if (sourceEnd <= sourceStart) continue;
+            const from = renderedOffset(sourceStart - start);
+            const to = renderedOffset(sourceEnd - start);
+            if (from === null || to === null || to <= from || !rendered.slice(from, to).trim())
+              continue;
+            if (from > cursor) parts.push({ type: "text", value: rendered.slice(cursor, from) });
             parts.push({
               type: "element",
               tagName: "mark",
               properties: { "data-markdown-change": change },
-              children: [{ type: "text", value: document.source.slice(from, to) }],
+              children: [{ type: "text", value: rendered.slice(from, to) }],
             });
             representedLines.add(line);
             cursor = to;
           }
         }
         if (parts.length === 0) return [node];
-        if (cursor < end) parts.push({ type: "text", value: document.source.slice(cursor, end) });
+        if (cursor < rendered.length) parts.push({ type: "text", value: rendered.slice(cursor) });
         return parts;
       }
 
@@ -186,7 +201,11 @@ function MarkdownRevision({
   );
 }
 
-export default memo(function MarkdownDiffPreview({ file }: { file: FullFileDiff }) {
+export const MarkdownDiffPreview = memo(function MarkdownDiffPreview({
+  file,
+}: {
+  file: FullFileDiff;
+}) {
   const { before, after } = useMemo(() => buildPreviewDocuments(file), [file]);
   const viewportRef = useRef<HTMLDivElement>(null);
 
@@ -245,3 +264,74 @@ export default memo(function MarkdownDiffPreview({ file }: { file: FullFileDiff 
     </div>
   );
 });
+
+function ExactMarkdownDiff({
+  sourceFile,
+  repoPath,
+  target,
+}: {
+  sourceFile: FullFileDiff;
+  repoPath: string;
+  target: DiffTarget;
+}) {
+  const [result, setResult] = useState<{ source: FullFileDiff; file: FullFileDiff | null } | null>(
+    null,
+  );
+  useEffect(() => {
+    let current = true;
+    void commands
+      .getModuleDiff({
+        repo_path: repoPath,
+        target,
+        module_filter: null,
+        file_filter: sourceFile.path,
+        ignore_whitespace: false,
+      })
+      .then((stream) => {
+        if (!current) return;
+        const file = stream.files.find((candidate) => candidate.path === sourceFile.path);
+        setResult({ source: sourceFile, file: file && canPreviewMarkdown(file) ? file : null });
+      })
+      .catch(() => {
+        if (current) setResult({ source: sourceFile, file: null });
+      });
+    return () => {
+      current = false;
+    };
+  }, [repoPath, target, sourceFile]);
+
+  if (result?.source !== sourceFile) {
+    return (
+      <p className="p-4 text-xs text-[var(--gb-muted)]" role="status">
+        プレビューを読み込み中...
+      </p>
+    );
+  }
+  if (!result.file) {
+    return (
+      <p className="p-4 text-xs text-[var(--gb-fg)]" role="alert">
+        プレビューを読み込めませんでした。再読み込みするか、Text で差分を確認してください。
+      </p>
+    );
+  }
+  return <MarkdownDiffPreview file={result.file} />;
+}
+
+export default function MarkdownDiffPreviewPane({
+  file,
+  exactComparison,
+}: {
+  file: FullFileDiff;
+  exactComparison: { repoPath: string; target: DiffTarget } | null;
+}) {
+  // Keep the text stream, scroll position and anchors intact when rebuilding whitespace-sensitive Markdown.
+  return exactComparison ? (
+    <ExactMarkdownDiff
+      sourceFile={file}
+      repoPath={exactComparison.repoPath}
+      target={exactComparison.target}
+    />
+  ) : (
+    <MarkdownDiffPreview file={file} />
+  );
+}

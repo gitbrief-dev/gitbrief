@@ -43,7 +43,7 @@ GitBrief は **「Graph 画面」と「Diff 画面」を別画面に分離** し
 ![フルスクリーン Diff 画面案](gitbrief-diff-fullscreen.png)
 
 - **左（開閉式 `MODULES` サイドバー）**: 初期表示は軽量カタログ先行取得による **最初の単一ファイル** を既定とし、明示操作で `All Modules Stream` やディレクトリ単位へ切替。ガイドツアー実行中は丸囲み番号 `(1),(2),(3)` と `スキップ` ピルを連動表示
-- **Markdown 差分プレビュー**: Markdown ファイルを単独で開くと、差分上部の `Text / Preview` で表示を切り替えられる。`Preview` は文書を整形して左に変更前、右に変更後を並べ、左の削除・変更を赤、右の追加・変更を緑で示す。空白は Markdown の構造に反映する。記号・空白そのものの確認や行へのコメントは `Text` で行う。表示の確認は [Issue #63](https://github.com/gitbrief-dev/gitbrief/issues/63#issuecomment-7612162600) と [PR #64](https://github.com/gitbrief-dev/gitbrief/pull/64) に記録する。
+- **Markdown 差分プレビュー**: Markdown ファイルを単独で開くと、差分上部の `Text / Preview` で表示を切り替えられる。`Preview` は文書を整形して左に変更前、右に変更後を並べ、左の削除・変更を赤、右の追加・変更を緑で示す。空白は Markdown の構造に反映し、リンク名と画像の代替テキストを表示する。記号・空白そのものの確認や行へのコメントは `Text` で行う。表示の確認は [Issue #63](https://github.com/gitbrief-dev/gitbrief/issues/63#issuecomment-7612162600) と [PR #64](https://github.com/gitbrief-dev/gitbrief/pull/64) に記録する。
 - **右（折りたたみ式 `WORKING TREE` サイドバー・既定閉じ）**: サブヘッダーの **`Changes (N)`** トグルで開閉し、ステージング・アンステージ・変更破棄・Stash・コミット（音声整形入力付き）を行う
 - **範囲選択・配色階層・高速スクロール描画安定性 & 音声付きインライン窓 (`AI ⇄ GitHub`)**:
   - コード行番号・`+` ガターのドラッグ／Shift+クリックで複数行範囲選択に対応し、追加（薄緑）・削除（薄赤）の視認性を保ったまま単一行フォーカスを淡い黄、範囲選択をやや濃い黄でハイライトする。Diff 領域のネイティブ選択色はテーマ色へ統一し、仮想リスト高速スクロール時の不要な選択昇格を自動クリアする。

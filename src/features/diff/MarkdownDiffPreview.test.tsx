@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { FullFileDiff, SplitDiffRow, TokenSpan } from "../../generated/bindings";
-import MarkdownDiffPreview from "./MarkdownDiffPreview";
+import { MarkdownDiffPreview } from "./MarkdownDiffPreview";
 
 function reviewDocument(rows: SplitDiffRow[], status: FullFileDiff["status"] = "modified") {
   return renderToStaticMarkup(
@@ -69,7 +69,21 @@ describe("文書の変更を普段読む形で見比べる", () => {
       row("insert", null, [7, "- 追加の項目"]),
       row("context", [7, "- 共通の次の項目"], [8, ""]),
       row("context", [8, ""], [9, ""]),
-      row("modify", [9, "受付は月曜。"], [10, "受付は金曜。"]),
+      row(
+        "modify",
+        [9, "受付は &amp; 月曜。"],
+        [10, "受付は &amp; 金曜。"],
+        [
+          { text: "受付は &amp; ", changed: false },
+          { text: "月曜", changed: true },
+          { text: "。", changed: false },
+        ],
+        [
+          { text: "受付は &amp; ", changed: false },
+          { text: "金曜", changed: true },
+          { text: "。", changed: false },
+        ],
+      ),
       row("context", [10, ""], [11, ""]),
       row("context", [11, "| 区分 | 内容 |"], [12, ""]),
       row("context", [12, "| --- | --- |"], [13, ""]),
@@ -87,8 +101,8 @@ describe("文書の変更を普段読む形で見比べる", () => {
     expect(html).toContain("<li>共通の項目</li>");
     expect(html).toContain('<li><mark data-markdown-change="insert">追加の項目</mark></li>');
     expect(html).toContain("<li>共通の次の項目</li>");
-    expect(html).toContain('<mark data-markdown-change="delete">受付は月曜。</mark>');
-    expect(html).toContain('<mark data-markdown-change="insert">受付は金曜。</mark>');
+    expect(html).toContain('受付は &amp; <mark data-markdown-change="delete">月曜</mark>。');
+    expect(html).toContain('受付は &amp; <mark data-markdown-change="insert">金曜</mark>。');
     expect(html.match(/<th>区分<\/th>/g)).toHaveLength(2);
     expect(html).toContain('<td><mark data-markdown-change="delete">廃止</mark></td>');
     expect(html).toContain("<td>継続</td>");
@@ -102,5 +116,19 @@ describe("文書の変更を普段読む形で見比べる", () => {
     const deleted = reviewDocument([row("delete", [1, "削除した文書"], null)], "deleted");
     expect(deleted).toContain("変更後の文書はありません");
     expect(deleted).toContain('<mark data-markdown-change="delete">削除した文書</mark>');
+  });
+
+  it("文書中のリンクや外部画像をプレビューだけで開かない", () => {
+    const html = reviewDocument(
+      [
+        row("insert", null, [1, "[資料](https://example.test/report)"]),
+        row("insert", null, [2, "![説明図](https://example.test/image.png)"]),
+      ],
+      "added",
+    );
+    expect(html).toContain("資料");
+    expect(html).toContain("説明図");
+    expect(html).not.toContain("<a ");
+    expect(html).not.toContain("<img");
   });
 });

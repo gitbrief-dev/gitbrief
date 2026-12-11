@@ -237,10 +237,7 @@ export function DiffScreen({
   const selectedFilePath = effectiveSelection.kind === "file" ? effectiveSelection.filePath : null;
   const previewKey = selectedFilePath ? JSON.stringify([repoTargetKey, selectedFilePath]) : null;
   const [openPreviewKey, setOpenPreviewKey] = useState<string | null>(null);
-  const markdownPreviewOpen = openPreviewKey !== null && openPreviewKey === previewKey;
   const [ignoreWhitespace, setIgnoreWhitespace] = useState(false);
-  // Spaces can determine Markdown structure, so the preview uses the exact revisions.
-  const diffIgnoreWhitespace = ignoreWhitespace && !markdownPreviewOpen;
   const [hunkOnly, setHunkOnly] = useState(false);
   const [wrapLines, setWrapLines] = useState(initialWrapLines);
   const [workingTreeOpen, setWorkingTreeOpen] = useState(initialWorkingTreeOpen);
@@ -260,7 +257,11 @@ export function DiffScreen({
   const [localReloadCounter, setLocalReloadCounter] = useState(0);
   const loadedFile = stream?.files.length === 1 ? stream.files[0] : undefined;
   const markdownFile =
-    loadedFile?.path === selectedFilePath && canPreviewMarkdown(loadedFile) ? loadedFile : null;
+    repo && loadedFile?.path === selectedFilePath && canPreviewMarkdown(loadedFile)
+      ? loadedFile
+      : null;
+  const markdownPreviewOpen =
+    markdownFile !== null && openPreviewKey !== null && openPreviewKey === previewKey;
   const refreshCycleKey = repo ? `${repoTargetKey}::${refreshKey}::${localReloadCounter}` : "";
 
   const [activeFilePath, setActiveFilePath] = useState<string | null>(null);
@@ -491,8 +492,10 @@ export function DiffScreen({
   }, [repo, targetKey, refreshKey, localReloadCounter]);
 
   useEffect(() => {
-    if (openPreviewKey !== null && openPreviewKey !== previewKey) setOpenPreviewKey(null);
-  }, [openPreviewKey, previewKey]);
+    if (openPreviewKey !== null && (openPreviewKey !== previewKey || (!loading && !markdownFile))) {
+      setOpenPreviewKey(null);
+    }
+  }, [loading, markdownFile, openPreviewKey, previewKey]);
 
   // Fetch diff from Tauri backend after catalog + initial single-file selection are ready.
   // biome-ignore lint/correctness/useExhaustiveDependencies: targetKey & selectionKey capture fields without unstable object identity
@@ -524,7 +527,7 @@ export function DiffScreen({
         target: effectiveTarget,
         module_filter: moduleFilter,
         file_filter: fileFilter,
-        ignore_whitespace: diffIgnoreWhitespace,
+        ignore_whitespace: ignoreWhitespace,
       })
       .then((result) => {
         if (requestSeqRef.current !== reqId) return;
@@ -559,7 +562,7 @@ export function DiffScreen({
     repo,
     targetKey,
     effectiveSelection,
-    diffIgnoreWhitespace,
+    ignoreWhitespace,
     refreshKey,
     localReloadCounter,
     readyCatalogKey,
@@ -1271,14 +1274,7 @@ export function DiffScreen({
                 <button
                   type="button"
                   aria-pressed={markdownPreviewOpen}
-                  onClick={() => {
-                    if (markdownPreviewOpen) return;
-                    if (ignoreWhitespace) {
-                      setStream(null);
-                      setLoading(true);
-                    }
-                    setOpenPreviewKey(previewKey);
-                  }}
+                  onClick={() => setOpenPreviewKey(previewKey)}
                   className={`rounded-e border-s border-[var(--gb-border)] px-2 py-0.5 ${markdownPreviewOpen ? "bg-[var(--gb-primary)]/20 text-[var(--gb-fg)]" : "text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"}`}
                 >
                   Preview
@@ -1286,7 +1282,10 @@ export function DiffScreen({
               </fieldset>
             )}
 
-            <div className={markdownPreviewOpen ? "hidden" : "contents"}>
+            <div
+              className={markdownPreviewOpen ? "contents invisible" : "contents"}
+              inert={markdownPreviewOpen}
+            >
               <button
                 type="button"
                 onClick={() => setWrapLines((prev) => !prev)}
@@ -1450,7 +1449,7 @@ export function DiffScreen({
           </div>
         ) : (
           <div className="relative flex min-h-0 flex-1 overflow-hidden">
-            {markdownPreviewOpen && markdownFile && (
+            {markdownPreviewOpen && markdownFile && repo && stream && (
               <div className="absolute inset-0 z-30 flex flex-col bg-[var(--gb-bg)]">
                 <FileStreamHeader file={markdownFile} targetLabel={targetLabel} />
                 <Suspense
@@ -1460,15 +1459,17 @@ export function DiffScreen({
                     </div>
                   }
                 >
-                  <MarkdownDiffPreview file={markdownFile} />
+                  <MarkdownDiffPreview
+                    file={markdownFile}
+                    exactComparison={
+                      ignoreWhitespace ? { repoPath: repo.path, target: stream.target } : null
+                    }
+                  />
                 </Suspense>
               </div>
             )}
             {/* Virtualized Scroll Viewport */}
-            <div
-              className="relative min-w-0 flex-1 overflow-hidden"
-              inert={Boolean(markdownPreviewOpen && markdownFile)}
-            >
+            <div className="relative min-w-0 flex-1 overflow-hidden" inert={markdownPreviewOpen}>
               {stickyFile && (
                 <div className="pointer-events-auto absolute inset-x-0 top-0 z-20">
                   <FileStreamHeader file={stickyFile} targetLabel={targetLabel} sticky />
@@ -1541,14 +1542,14 @@ export function DiffScreen({
             </div>
 
             {/* Interactive Right-Edge Change Minimap */}
-            {!(markdownPreviewOpen && markdownFile) && (
+            <div className="contents" inert={markdownPreviewOpen}>
               <DiffMinimap
                 ref={minimapRef}
                 bars={minimapBars}
                 totalRows={minimapMaxRow}
                 onJumpRatio={handleMinimapJumpRatio}
               />
-            )}
+            </div>
           </div>
         )}
       </section>
