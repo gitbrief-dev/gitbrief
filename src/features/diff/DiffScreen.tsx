@@ -14,9 +14,11 @@ import {
   WrapText,
 } from "lucide-react";
 import {
+  lazy,
   type MouseEvent,
   memo,
   type ReactNode,
+  Suspense,
   useCallback,
   useEffect,
   useMemo,
@@ -37,6 +39,7 @@ import {
 } from "../../generated/bindings";
 import { DiffMinimap, type DiffMinimapHandle } from "./DiffMinimap";
 import {
+  canPreviewMarkdown,
   changedModulesToCatalog,
   clearStaleDiffSelection,
   computeCenteredMinimapScrollOffset,
@@ -122,6 +125,8 @@ export interface DiffScreenProps {
   highlightedAnchor?: CodeAnchor | null;
   renderHunkAfterAnchorSlot?: (filePath: string, row: SplitDiffRow) => ReactNode;
 }
+
+const MarkdownDiffPreview = lazy(() => import("./MarkdownDiffPreview"));
 
 const DEFAULT_TARGET: DiffTarget = { kind: "working_tree" };
 
@@ -229,6 +234,9 @@ export function DiffScreen({
 
   const [internalSelection, setInternalSelection] = useState<ModuleSelection>({ kind: "all" });
   const effectiveSelection = controlledSelection ?? internalSelection;
+  const selectedFilePath = effectiveSelection.kind === "file" ? effectiveSelection.filePath : null;
+  const previewKey = selectedFilePath ? JSON.stringify([repoTargetKey, selectedFilePath]) : null;
+  const [openPreviewKey, setOpenPreviewKey] = useState<string | null>(null);
   const [ignoreWhitespace, setIgnoreWhitespace] = useState(false);
   const [hunkOnly, setHunkOnly] = useState(false);
   const [wrapLines, setWrapLines] = useState(initialWrapLines);
@@ -247,6 +255,13 @@ export function DiffScreen({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [localReloadCounter, setLocalReloadCounter] = useState(0);
+  const loadedFile = stream?.files.length === 1 ? stream.files[0] : undefined;
+  const markdownFile =
+    repo && loadedFile?.path === selectedFilePath && canPreviewMarkdown(loadedFile)
+      ? loadedFile
+      : null;
+  const markdownPreviewOpen =
+    markdownFile !== null && openPreviewKey !== null && openPreviewKey === previewKey;
   const refreshCycleKey = repo ? `${repoTargetKey}::${refreshKey}::${localReloadCounter}` : "";
 
   const [activeFilePath, setActiveFilePath] = useState<string | null>(null);
@@ -475,6 +490,12 @@ export function DiffScreen({
       catalogSeqRef.current += 1;
     };
   }, [repo, targetKey, refreshKey, localReloadCounter]);
+
+  useEffect(() => {
+    if (openPreviewKey !== null && (openPreviewKey !== previewKey || (!loading && !markdownFile))) {
+      setOpenPreviewKey(null);
+    }
+  }, [loading, markdownFile, openPreviewKey, previewKey]);
 
   // Fetch diff from Tauri backend after catalog + initial single-file selection are ready.
   // biome-ignore lint/correctness/useExhaustiveDependencies: targetKey & selectionKey capture fields without unstable object identity
@@ -734,6 +755,7 @@ export function DiffScreen({
       const block = flattened.changeBlocks[nextBlockNum - 1];
       if (!block) return;
 
+      setOpenPreviewKey(null);
       programmaticJumpBlockRef.current = nextBlockNum;
       setCurrentChangeBlock(nextBlockNum);
       reportBlockStatus(nextBlockNum, total);
@@ -756,6 +778,7 @@ export function DiffScreen({
     if (controlledSelection === undefined && readyCatalogKey !== refreshCycleKey) return;
     const { anchor, nonce } = scrollToAnchorSignal;
     if (lastAnchorJumpNonceRef.current === nonce) return;
+    setOpenPreviewKey(null);
 
     const inCurrent = flattened.items.findIndex((item) => {
       if (item.kind === "split-row") {
@@ -1183,7 +1206,7 @@ export function DiffScreen({
       {/* Main Full-Width Diff Pane */}
       <section className="flex min-w-0 flex-1 flex-col overflow-hidden">
         {/* Compact Diff Control Sub-bar (Change-Block Jump, Wrap/Scroll, Whitespace & Hunk Toggles) */}
-        <div className="flex h-8 shrink-0 items-center justify-between gap-2 border-b border-[var(--gb-border)] bg-[var(--gb-surface)]/80 px-3 text-[11px]">
+        <div className="flex min-h-8 shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 border-b border-[var(--gb-border)] bg-[var(--gb-surface)]/80 px-3 py-1 text-[11px]">
           <div className="flex min-w-0 items-center gap-2">
             <span className="rounded bg-[var(--gb-elevated)] px-2 py-0.5 font-mono text-[var(--gb-fg)]">
               {targetLabel}
@@ -1193,7 +1216,7 @@ export function DiffScreen({
                 {stream.files.length} files ·{" "}
                 <span className="text-emerald-400">+{stream.total_additions}</span>{" "}
                 <span className="text-red-400">-{stream.total_deletions}</span>
-                {hunkOnly && flattened.hiddenLineCount > 0 ? (
+                {!markdownPreviewOpen && hunkOnly && flattened.hiddenLineCount > 0 ? (
                   <span className="ml-2 text-amber-400">
                     ({flattened.hiddenLineCount} lines collapsed)
                   </span>
@@ -1204,12 +1227,12 @@ export function DiffScreen({
             )}
           </div>
 
-          <div className="flex shrink-0 items-center gap-1.5">
+          <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center gap-1.5">
             {activeAnchor && (
               <button
                 type="button"
                 onClick={() => commitAnchor(null)}
-                className="rounded border border-amber-400/45 bg-amber-400/15 px-2 py-0.5 font-mono text-[10px] text-amber-100 hover:bg-amber-400/25"
+                className="max-w-[min(35vw,22rem)] truncate rounded border border-amber-400/45 bg-amber-400/15 px-2 py-0.5 font-mono text-[10px] text-amber-100 hover:bg-amber-400/25"
                 title="クリックでアンカー選択を解除"
               >
                 {activeAnchor.file_path.split("/").pop()}:{formatAnchorLineRangeLabel(activeAnchor)}{" "}
@@ -1235,49 +1258,78 @@ export function DiffScreen({
               </button>
             )}
 
-            <button
-              type="button"
-              onClick={() => setWrapLines((prev) => !prev)}
-              aria-pressed={wrapLines}
-              data-testid="diff-wrap-toggle"
-              className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] transition-colors ${
-                wrapLines
-                  ? "border-[var(--gb-primary)]/60 bg-[var(--gb-primary)]/20 text-[var(--gb-fg)]"
-                  : "border-[var(--gb-border)] bg-[var(--gb-elevated)] text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
-              }`}
-              title="行折り返し (Wrap) と横スクロール (Scroll) を切り替え"
-            >
-              <WrapText className="h-3 w-3" />
-              <span>{wrapLines ? "Wrap" : "Scroll"}</span>
-            </button>
+            {(markdownPreviewOpen || (markdownFile && !loading && !error)) && (
+              <fieldset
+                aria-label="Markdown 差分の表示形式"
+                className="inline-flex rounded border border-[var(--gb-border)]"
+              >
+                <button
+                  type="button"
+                  aria-pressed={!markdownPreviewOpen}
+                  onClick={() => setOpenPreviewKey(null)}
+                  className={`rounded-s px-2 py-0.5 ${!markdownPreviewOpen ? "bg-[var(--gb-primary)]/20 text-[var(--gb-fg)]" : "text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"}`}
+                >
+                  Text
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={markdownPreviewOpen}
+                  onClick={() => setOpenPreviewKey(previewKey)}
+                  className={`rounded-e border-s border-[var(--gb-border)] px-2 py-0.5 ${markdownPreviewOpen ? "bg-[var(--gb-primary)]/20 text-[var(--gb-fg)]" : "text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"}`}
+                >
+                  Preview
+                </button>
+              </fieldset>
+            )}
 
-            <button
-              type="button"
-              onClick={() => setIgnoreWhitespace((prev) => !prev)}
-              aria-pressed={ignoreWhitespace}
-              className={`rounded border px-2 py-0.5 text-[11px] transition-colors ${
-                ignoreWhitespace
-                  ? "border-[var(--gb-primary)]/60 bg-[var(--gb-primary)]/20 text-[var(--gb-fg)]"
-                  : "border-[var(--gb-border)] bg-[var(--gb-elevated)] text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
-              }`}
-              title="空白文字のみの差分を無視"
+            <div
+              className={markdownPreviewOpen ? "contents invisible" : "contents"}
+              inert={markdownPreviewOpen}
             >
-              Ignore WS
-            </button>
+              <button
+                type="button"
+                onClick={() => setWrapLines((prev) => !prev)}
+                aria-pressed={wrapLines}
+                data-testid="diff-wrap-toggle"
+                className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] transition-colors ${
+                  wrapLines
+                    ? "border-[var(--gb-primary)]/60 bg-[var(--gb-primary)]/20 text-[var(--gb-fg)]"
+                    : "border-[var(--gb-border)] bg-[var(--gb-elevated)] text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
+                }`}
+                title="行折り返し (Wrap) と横スクロール (Scroll) を切り替え"
+              >
+                <WrapText className="h-3 w-3" />
+                <span>{wrapLines ? "Wrap" : "Scroll"}</span>
+              </button>
 
-            <button
-              type="button"
-              onClick={() => setHunkOnly((prev) => !prev)}
-              aria-pressed={hunkOnly}
-              className={`rounded border px-2 py-0.5 text-[11px] transition-colors ${
-                hunkOnly
-                  ? "border-amber-500/50 bg-amber-500/15 text-amber-300"
-                  : "border-[var(--gb-border)] bg-[var(--gb-elevated)] text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
-              }`}
-              title="既定はカットなし全行表示（OFF）。ON にすると変更前後 3 行以外を折りたたみます。"
-            >
-              {hunkOnly ? "Hunks Only" : "Full Module"}
-            </button>
+              <button
+                type="button"
+                onClick={() => setIgnoreWhitespace((prev) => !prev)}
+                aria-pressed={ignoreWhitespace}
+                className={`rounded border px-2 py-0.5 text-[11px] transition-colors ${
+                  ignoreWhitespace
+                    ? "border-[var(--gb-primary)]/60 bg-[var(--gb-primary)]/20 text-[var(--gb-fg)]"
+                    : "border-[var(--gb-border)] bg-[var(--gb-elevated)] text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
+                }`}
+                title="空白文字のみの差分を無視"
+              >
+                Ignore WS
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setHunkOnly((prev) => !prev)}
+                aria-pressed={hunkOnly}
+                className={`rounded border px-2 py-0.5 text-[11px] transition-colors ${
+                  hunkOnly
+                    ? "border-amber-500/50 bg-amber-500/15 text-amber-300"
+                    : "border-[var(--gb-border)] bg-[var(--gb-elevated)] text-[var(--gb-muted)] hover:text-[var(--gb-fg)]"
+                }`}
+                title="既定はカットなし全行表示（OFF）。ON にすると変更前後 3 行以外を折りたたみます。"
+              >
+                {hunkOnly ? "Hunks Only" : "Full Module"}
+              </button>
+            </div>
 
             {/* Reload button */}
             {repo && (
@@ -1397,8 +1449,27 @@ export function DiffScreen({
           </div>
         ) : (
           <div className="relative flex min-h-0 flex-1 overflow-hidden">
+            {markdownPreviewOpen && markdownFile && repo && stream && (
+              <div className="absolute inset-0 z-30 flex flex-col bg-[var(--gb-bg)]">
+                <FileStreamHeader file={markdownFile} targetLabel={targetLabel} />
+                <Suspense
+                  fallback={
+                    <div className="p-4 text-xs text-[var(--gb-muted)]">
+                      プレビューを読み込み中...
+                    </div>
+                  }
+                >
+                  <MarkdownDiffPreview
+                    file={markdownFile}
+                    exactComparison={
+                      ignoreWhitespace ? { repoPath: repo.path, target: stream.target } : null
+                    }
+                  />
+                </Suspense>
+              </div>
+            )}
             {/* Virtualized Scroll Viewport */}
-            <div className="relative min-w-0 flex-1 overflow-hidden">
+            <div className="relative min-w-0 flex-1 overflow-hidden" inert={markdownPreviewOpen}>
               {stickyFile && (
                 <div className="pointer-events-auto absolute inset-x-0 top-0 z-20">
                   <FileStreamHeader file={stickyFile} targetLabel={targetLabel} sticky />
@@ -1471,12 +1542,14 @@ export function DiffScreen({
             </div>
 
             {/* Interactive Right-Edge Change Minimap */}
-            <DiffMinimap
-              ref={minimapRef}
-              bars={minimapBars}
-              totalRows={minimapMaxRow}
-              onJumpRatio={handleMinimapJumpRatio}
-            />
+            <div className="contents" inert={markdownPreviewOpen}>
+              <DiffMinimap
+                ref={minimapRef}
+                bars={minimapBars}
+                totalRows={minimapMaxRow}
+                onJumpRatio={handleMinimapJumpRatio}
+              />
+            </div>
           </div>
         )}
       </section>

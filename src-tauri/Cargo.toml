@@ -1,6 +1,6 @@
 [package]
 name = "gitbrief"
-version = "0.7.3"
+version = "0.8.0"
 edition = "2021"
 license = "MIT"
 description = "OSS Tauri Git client with vertical/horizontal graphs, full-module no-cut diffs, and AI review briefings"

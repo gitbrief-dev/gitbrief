@@ -155,6 +155,10 @@ export interface MinimapBar {
   rowOffset: number;
 }
 
+export function canPreviewMarkdown(file: FullFileDiff): boolean {
+  return !file.is_binary && /\.(md|markdown)$/i.test(file.path);
+}
+
 /**
  * Returns visual badge and header tag metadata for a Git file status.
  */
