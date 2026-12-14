@@ -100,6 +100,15 @@
   padding: 0.7em;
   overflow: auto;
 }
+.gb-mermaid button {
+  display: block;
+  width: 100%;
+  cursor: zoom-in;
+}
+.gb-mermaid button[aria-pressed="true"] {
+  width: 200%;
+  cursor: zoom-out;
+}
 .gb-mermaid img {
   display: block;
   width: 100%;

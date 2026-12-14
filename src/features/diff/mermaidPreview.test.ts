@@ -57,8 +57,10 @@ it("左右で手順の違いを読め、壊れた図は原文を残し、Text �
           const svg = decodeURIComponent(img.src.split(",")[1]);
           const doc = new DOMParser().parseFromString(svg, "image/svg+xml");
           return {
-            labels: doc.querySelector("svg")?.textContent,
-            edges: doc.querySelectorAll("path.flowchart-link").length,
+            labels: Array.from(doc.querySelectorAll("text"), (node) => node.textContent).join(" "),
+            edges: Array.from(doc.querySelectorAll("path.flowchart-link"), (path) =>
+              path.id.replace(/^diagram\d+-/, ""),
+            ),
             loaded: img.complete && img.naturalWidth > 0,
             change: img.closest("[data-markdown-change]")?.getAttribute("data-markdown-change"),
           };
@@ -73,13 +75,13 @@ it("左右で手順の違いを読め、壊れた図は原文を残し、Text �
   const [old, now] = await Promise.all([diagrams("変更前"), diagrams("変更後")]);
   expect(old[0]).toMatchObject({
     labels: expect.stringMatching(/申請.*公開/s),
-    edges: 1,
+    edges: ["L_A_C_0"],
     change: "delete",
   });
   expect(old[0].labels).not.toContain("承認");
   expect(now[0]).toMatchObject({
     labels: expect.stringContaining("承認"),
-    edges: 2,
+    edges: ["L_A_B_0", "L_B_C_0"],
     change: "insert",
   });
   expect(old[2]).toMatchObject({ labels: expect.stringContaining("Hello"), change: undefined });
@@ -91,6 +93,12 @@ it("左右で手順の違いを読め、壊れた図は原文を残し、Text �
   expect(await before.textContent()).not.toContain("描画できません");
   expect(await after.textContent()).toContain("最後の段落");
   expect(await after.textContent()).toContain("const sample = 1;");
+  const first = before.locator("img").first();
+  const width = await first.evaluate((img) => img.clientWidth);
+  await first.click();
+  expect(await first.evaluate((img) => img.clientWidth)).toBeGreaterThan(width);
+  await first.click();
+  expect(await first.evaluate((img) => img.clientWidth)).toBe(width);
   expect(external).toEqual([]);
   await page.getByRole("button", { name: "Text", exact: true }).click();
   await page

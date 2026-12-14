@@ -3,7 +3,7 @@ import script from "mermaid/dist/mermaid.min.js?url";
 import { useEffect, useState } from "react";
 
 /** Keep repository content out of the app DOM, including during Mermaid's
- * temporary layout. The sandbox has no origin, networking or navigation rights.
+ * temporary layout. The sandbox isolates the origin and blocks top-level navigation.
  * Pass the source as a message and display the result only as a static image. */
 function createRenderer() {
   const frame = document.createElement("iframe");
@@ -20,10 +20,12 @@ function createRenderer() {
     <script nonce="${nonce}" src="${script}"></script>
     <script nonce="${nonce}">
       let id=0;
+      const diagrams=new Map();
       window.onmessage=async ({source,data,ports})=>{
         if(source!==parent || !ports[0]) return;
         try {
-          const {svg}=await mermaid.render("diagram"+(++id),data);
+          if (!diagrams.has(data)) diagrams.set(data,mermaid.render("diagram"+(++id),data));
+          const {svg}=await diagrams.get(data);
           ports[0].postMessage(svg);
         } catch {
           ports[0].postMessage(null);
@@ -76,6 +78,8 @@ function renderDiagram(source: string, receive: (url: string | null) => void) {
 }
 
 export function MermaidDiagram({ source, change }: { source: string; change?: string }) {
+  const [expanded, setExpanded] = useState(false);
+  // Undefined while drawing, null when the original text must be shown.
   const [url, setUrl] = useState<string | null>();
   useEffect(() => {
     if (!source.trim() || source.length > 50000) {
@@ -87,10 +91,21 @@ export function MermaidDiagram({ source, change }: { source: string; change?: st
   return (
     <figure className="gb-mermaid" data-markdown-change={change}>
       {url ? (
-        <img src={url} alt="Mermaid 図" onError={() => setUrl(null)} />
+        <button
+          type="button"
+          aria-label="図を拡大"
+          aria-pressed={expanded}
+          title={expanded ? "元の大きさに戻す" : "図を拡大"}
+          onClick={() => setExpanded((value) => !value)}
+        >
+          <img src={url} alt="Mermaid 図" onError={() => setUrl(null)} />
+        </button>
       ) : url === null ? (
         <>
-          <figcaption>図を描画できません。原文を表示します。</figcaption>
+          <figcaption>
+            図を描画できません。
+            {source.length > 50000 ? "文字数が上限を超えています。" : "原文を表示します。"}
+          </figcaption>
           <pre>
             <code>{source}</code>
           </pre>
