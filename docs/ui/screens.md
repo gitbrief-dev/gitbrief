@@ -14,6 +14,8 @@ GitBrief は **「Graph 画面」と「Diff 画面」を別画面に分離** し
     - Diff 画面時: **`[ Split | Unified ]`** + 緑バッジ **`FULL MODULE · 0 LINES HIDDEN`** + 変更ジャンプ **`N / M ↑ ↓`**
   - **右**: AI プロバイダ／モデル／エフォート選択ピル **`[ Gemini | Pro | High ]`**（`lucide-react` モノクロアイコン統一、カラー絵文字禁止）+ 設定歯車 + 選択中 PR の **`[ PR #N ]`** 完了ボタン + **`Brief Me`** ボタン（+ Linux のみウィンドウ操作ボタン）
 
+差分から戻る矢印や Graph タブで履歴に戻ると、縦横とも選択中のコミットや範囲、検索語、読み込み済みの件数と表示位置を復元する。別のリポジトリには引き継がない。[確認手順](../system/scenarios/graph-return.md)
+
 ## 1. Graph 画面（縦ツリー / GitKraken 風）
 
 ![Graph 縦ツリー画面案](gitbrief-graph-vertical.png)
