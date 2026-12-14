@@ -85,7 +85,7 @@ export function VerticalGraphView({
     selectedCommitOid ? layout.nodeByOid[selectedCommitOid] : undefined,
   );
   const virtualizer = useVirtualizer({
-    initialOffset: initial?.top ?? 0,
+    initialOffset: () => scrollRef.current?.scrollTop ?? initial?.top ?? 0,
     count: commits.length,
     getScrollElement: () => scrollRef.current,
     estimateSize: (index) => getVerticalRowHeight(commits[index]),

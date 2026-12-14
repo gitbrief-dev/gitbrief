@@ -92,8 +92,11 @@ export function HorizontalGraphView({
     "horizontal",
     viewport,
     selectedNode ?? undefined,
+    STICKY_LANE_COL_WIDTH,
+    RULER_HEIGHT,
   );
   const lastFirstOidRef = useRef<string | null>(layout.nodes[0]?.commit.oid ?? null);
+  // Do not re-center a selection whose previous position has already been restored.
   const lastScrolledKeyRef = useRef<string | null>(
     initial ? (selectedNode ? `sel:${selectedNode.commit.oid}` : "restored") : null,
   );
@@ -101,8 +104,7 @@ export function HorizontalGraphView({
   useLayoutEffect(() => {
     const container = scrollContainerRef.current;
     if (!initial || !container) return;
-    container.scrollLeft = initial.left;
-    container.scrollTop = initial.top;
+    setScrollLeft(container.scrollLeft);
   }, [initial]);
   const resolvedHeadOid = useMemo(
     () => headCommitOid ?? layout.nodes.find((n) => n.isHead)?.commit.oid ?? null,

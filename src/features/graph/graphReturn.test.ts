@@ -14,9 +14,12 @@ it("差分から選んだ履歴と周辺に戻り、検索した古い範囲も�
     message_subject: i < 500 ? "変更" : "訂正",
     parent_oids: i === 599 ? [] : [id(i + 1)],
   }));
-  const { page } = await openGitBrief({ ...PREVIEW_GRAPH_SNAPSHOT, commits, refs: head.refs }, [
-    documentDiff("guide.md", [["変更前", "変更後"]]),
-  ]);
+  const changes = (text: string) => [documentDiff("guide.md", [["変更前", text]])];
+  const { page } = await openGitBrief(
+    { ...PREVIEW_GRAPH_SNAPSHOT, commits, refs: head.refs },
+    changes("変更後"),
+    (target) => changes(target.kind === "commit" ? `本文${target.oid}` : "範囲の本文"),
+  );
   const button = (name: RegExp) => page.getByRole("button", { name });
   const node = (n: number) => button(new RegExp(`^${id(n)} `));
   const back = button(/Graph 画面へ戻る/);
@@ -30,7 +33,10 @@ it("差分から選んだ履歴と周辺に戻り、検索した古い範囲も�
     await node(n).click();
     const before = await position(n);
     await (tab ? button(/^Diff$/) : full).click();
-    await page.getByText("変更後", { exact: true }).first().waitFor();
+    await page
+      .getByText(`本文${id(n)}`, { exact: true })
+      .first()
+      .waitFor();
     await (tab ? button(/^Graph$/) : back).click();
     await full.waitFor();
     expect(await node(n).getAttribute("aria-pressed")).toBe("true");
@@ -63,6 +69,12 @@ it("差分から選んだ履歴と周辺に戻り、検索した古い範囲も�
   await page.mouse.wheel(-150, 0);
   await node(4).hover();
   await checkReturn(4, false);
+  await full.click();
+  await page.setViewportSize({ width: 1024, height: 680 });
+  await back.click();
+  await full.waitFor();
+  expect((await position(4))[0]).toBeLessThan(1000);
+  await page.setViewportSize({ width: 1440, height: 900 });
   await button(/^Vertical$/).click();
   await button(/さらに過去/).click();
   const search = page.getByPlaceholder(/メッセージ/);
@@ -71,8 +83,11 @@ it("差分から選んだ履歴と周辺に戻り、検索した古い範囲も�
   await page.mouse.wheel(0, -40000);
   await node(503).click();
   await node(507).click({ modifiers: ["Shift"] });
+  const anchor = await position(503);
   await button(/Diff を見る/).click();
+  await page.getByText("範囲の本文", { exact: true }).first().waitFor();
   await back.click();
+  expect(await position(503)).toEqual(anchor);
   expect(await search.inputValue()).toBe("訂正");
   await page.getByTestId("graph-range-badge-from").waitFor();
   await page.getByTestId("graph-range-badge-to").waitFor();
@@ -83,6 +98,24 @@ it("差分から選んだ履歴と周辺に戻り、検索した古い範囲も�
     .first()
     .waitFor();
   await back.click();
+  await button(/^Horizontal$/).click();
+  await node(503).hover();
+  const horizontal = await position(503);
+  await button(/Diff を見る/).click();
+  await back.click();
+  expect(await position(503)).toEqual(horizontal);
+  await button(/Diff を見る/).click();
+  commits.splice(503, 1);
+  await back.click();
+  await page.getByText(/選択していた変更が見つからない/).waitFor();
+  expect(await button(/Diff を見る/).count()).toBe(0);
+  expect(
+    await page
+      .locator("main button[aria-pressed=true]")
+      .filter({ hasText: /変更|訂正/ })
+      .count(),
+  ).toBe(0);
+  await button(/^Vertical$/).click();
   await button(/リポジトリ切替/)
     .first()
     .click();

@@ -446,7 +446,6 @@ export function GraphScreen({
     return saved && saved.repoPath === activeRepo?.path ? saved : null;
   });
   const viewport = useRef(resume?.viewport.current ?? null);
-  const pendingReturn = useRef(resume);
   const initialSelectedCommitOid = resume ? resume.selectedCommitOid : initialOid;
   const initialRangeSelection = resume ? resume.rangeSelection : initialRange;
   const [snapshot, setSnapshot] = useState<GraphSnapshot | null>(() => snapshotOverride ?? null);
@@ -543,6 +542,16 @@ export function GraphScreen({
   const [syncStatusMessage, setSyncStatusMessage] = useState<string | null>(null);
   const [syncErrorMessage, setSyncErrorMessage] = useState<string | null>(null);
   const [syncDetailsExpanded, setSyncDetailsExpanded] = useState<boolean>(false);
+
+  const clearSelectionAndRange = useCallback(() => {
+    setRangeSelection(null);
+    setRangePickerActive(false);
+    setRangeAnchorOid(null);
+    setSelectedCommitOid(null);
+    setActiveRefName(null);
+    setCompareMode(false);
+    setUserHasSelected(false);
+  }, []);
 
   // Reset limit, search, and caches when repo changes
   const activeRepoPath = activeRepo?.path ?? null;
@@ -694,24 +703,22 @@ export function GraphScreen({
       .then((nextSnapshot) => {
         if (cancelled) return;
         setSnapshot(nextSnapshot);
-        const saved = pendingReturn.current;
-        pendingReturn.current = null;
-        if (saved) {
-          const present = (oid: string) => nextSnapshot.commits.some((c) => c.oid === oid);
-          if (
-            saved.rangeSelection &&
-            (!present(saved.rangeSelection.baseOid) || !present(saved.rangeSelection.headOid))
-          ) {
-            setRangeSelection(null);
-          }
-          if (saved.selectedCommitOid && !present(saved.selectedCommitOid)) {
+        const saved = returnState?.current;
+        if (saved && saved.repoPath === activeRepo.path) {
+          const range = saved.rangeSelection;
+          const required = range ? [range.baseOid, range.headOid] : [saved.selectedCommitOid];
+          if (required.some((oid) => oid && !nextSnapshot.commits.some((c) => c.oid === oid))) {
             viewport.current = null;
-            setCompareMode(false);
+            setScrollRequest(null);
+            clearSelectionAndRange();
+            setSyncStatusMessage(
+              "読み込んだ履歴に選択していた変更が見つからないため、選択を解除しました。",
+            );
           }
+          return;
         }
         setSelectedCommitOid((prev) => {
           if (background && (prev || userHasSelectedRef.current)) return prev;
-          if (saved && !prev) return null;
           if (prev && nextSnapshot.commits.some((c) => c.oid === prev)) {
             return prev;
           }
@@ -739,7 +746,16 @@ export function GraphScreen({
     return () => {
       cancelled = true;
     };
-  }, [activeRepo, tauriActive, snapshotOverride, limit, reloadNonce, remoteRevision]);
+  }, [
+    activeRepo,
+    tauriActive,
+    snapshotOverride,
+    limit,
+    reloadNonce,
+    remoteRevision,
+    returnState,
+    clearSelectionAndRange,
+  ]);
 
   // Fetch WorkingTreeStatus when live and not overridden by parent
   useEffect(() => {
@@ -983,16 +999,6 @@ export function GraphScreen({
       cancelled = true;
     };
   }, [rangeDetailOverride, activeRangeTarget, rangeKey, rangeCache, isLiveRepo, activeRepo]);
-
-  const clearSelectionAndRange = useCallback(() => {
-    setRangeSelection(null);
-    setRangePickerActive(false);
-    setRangeAnchorOid(null);
-    setSelectedCommitOid(null);
-    setActiveRefName(null);
-    setCompareMode(false);
-    setUserHasSelected(false);
-  }, []);
 
   const clearRangeOnly = useCallback(() => {
     setRangeSelection(null);
