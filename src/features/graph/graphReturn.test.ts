@@ -109,12 +109,9 @@ it("差分から選んだ履歴と周辺に戻り、検索した古い範囲も�
   await back.click();
   await page.getByText(/選択していた変更が見つからない/).waitFor();
   expect(await button(/Diff を見る/).count()).toBe(0);
-  expect(
-    await page
-      .locator("main button[aria-pressed=true]")
-      .filter({ hasText: /変更|訂正/ })
-      .count(),
-  ).toBe(0);
+  expect(await page.getByRole("button", { name: /^\S+ (変更|訂正)$/, pressed: true }).count()).toBe(
+    0,
+  );
   await button(/^Vertical$/).click();
   await button(/リポジトリ切替/)
     .first()
