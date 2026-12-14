@@ -1,10 +1,14 @@
 import { chromium } from "playwright-core";
 import { createServer } from "vite";
 import { onTestFinished } from "vitest";
-import type { FullFileDiff, GraphSnapshot } from "../generated/bindings";
+import type { DiffTarget, FullFileDiff, GraphSnapshot } from "../generated/bindings";
 
 /** Run the real application in Chrome, serving only local repository data at the IPC boundary. */
-export async function openGitBrief(snapshot: GraphSnapshot, files: FullFileDiff[]) {
+export async function openGitBrief(
+  snapshot: GraphSnapshot,
+  files: FullFileDiff[],
+  getDiff: (target: DiffTarget) => FullFileDiff[] = () => files,
+) {
   const server = await createServer({
     cacheDir: `node_modules/.vite-gitbrief-${process.env.VITEST_POOL_ID}`,
     server: { host: "127.0.0.1", port: 0, strictPort: false, hmr: false, watch: null },
@@ -26,8 +30,18 @@ export async function openGitBrief(snapshot: GraphSnapshot, files: FullFileDiff[
     external.push(request);
     return route.abort();
   });
+  await page.exposeFunction("readHistory", (limit: number) => ({
+    ...snapshot,
+    commits: snapshot.commits.slice(0, limit),
+    has_more: snapshot.commits.length > limit,
+  }));
+  await page.exposeFunction("readChanges", getDiff);
   await page.addInitScript(
     ({ snapshot, files }) => {
+      const repo = window as unknown as Window & {
+        readHistory: (limit: number) => Promise<GraphSnapshot>;
+        readChanges: (target: DiffTarget) => Promise<FullFileDiff[]>;
+      };
       const modules = [{ module_path: "docs", additions: 1, deletions: 1, files }];
       Object.assign(window, {
         __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener: () => {} },
@@ -43,7 +57,7 @@ export async function openGitBrief(snapshot: GraphSnapshot, files: FullFileDiff[
               oid: string;
               baseOid: string;
               headOid: string;
-              request: { file_filter: string; target: unknown };
+              request: { file_filter: string; target: DiffTarget };
             },
           ) {
             switch (command) {
@@ -54,11 +68,7 @@ export async function openGitBrief(snapshot: GraphSnapshot, files: FullFileDiff[
               case "open_repository":
                 return { ...snapshot.repo, path: args.repoPath };
               case "get_graph_snapshot":
-                return {
-                  ...snapshot,
-                  commits: snapshot.commits.slice(0, args.limit),
-                  has_more: snapshot.commits.length > args.limit,
-                };
+                return repo.readHistory(args.limit);
               case "get_commit_detail":
                 return { commit: snapshot.commits.find((c) => c.oid === args.oid), modules };
               case "get_range_detail":
@@ -73,7 +83,7 @@ export async function openGitBrief(snapshot: GraphSnapshot, files: FullFileDiff[
               case "get_module_diff":
                 return {
                   target: args.request.target,
-                  files: files.filter(
+                  files: (await repo.readChanges(args.request.target)).filter(
                     (f) => !args.request.file_filter || f.path === args.request.file_filter,
                   ),
                   total_rows: 1,

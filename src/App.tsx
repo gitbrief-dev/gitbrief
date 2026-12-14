@@ -90,6 +90,7 @@ import {
 } from "./features/diff/diffModel";
 import type { ModuleSelection } from "./features/diff/ModuleSidebar";
 import { GraphScreen, type TreeOrientation } from "./features/graph/GraphScreen";
+import type { GraphReturnState } from "./features/graph/graphReturn";
 import { hasGithubRemote, loadRecentRepos, recordRecentRepo } from "./features/graph/recentRepos";
 import type {
   GraphBriefingContext,
@@ -195,6 +196,7 @@ function extractSymbolsFromFile(file: FullFileDiff | undefined): string[] {
 
 export function App() {
   const [screen, setScreen] = useState<ActiveScreen>("graph");
+  const graphReturn = useRef<GraphReturnState | null>(null);
   const [orientation, setOrientation] = useState<TreeOrientation>("vertical");
   const [diffLayout, setDiffLayout] = useState<DiffLayoutMode>("split");
   const [graphSidebarOpen, setGraphSidebarOpen] = useState(true);
@@ -538,6 +540,7 @@ export function App() {
     (summary: RepoSummary) => {
       tourRunIdRef.current += 1;
       prReqSeqRef.current += 1;
+      graphReturn.current = null;
       repoPathRef.current = summary.path;
       setRepo(summary);
       setRepoPathInput(summary.path);
@@ -589,6 +592,7 @@ export function App() {
     setAgentBotStatus(null);
     setAgentBotModalOpen(false);
     setCreateBotPrModalOpen(false);
+    graphReturn.current = null;
     setRepo(null);
     setRepoPathInput("");
     setWorkingTreeStatus(null);
@@ -2381,6 +2385,8 @@ export function App() {
       <main className="relative flex min-h-0 flex-1 overflow-hidden">
         {screen === "graph" ? (
           <GraphScreen
+            key={repo?.path}
+            returnState={graphReturn}
             remoteRevision={remoteRevision}
             repo={repo}
             orientation={orientation}

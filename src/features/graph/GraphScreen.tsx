@@ -1,5 +1,13 @@
 import { AlertCircle, GitCompareArrows, Loader2, RefreshCw, Sparkles, Tag, X } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type RefObject,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   type CloneRequest_Deserialize,
   type CommitDetail,
@@ -50,6 +58,7 @@ import {
   resolveLinkedPrForCommit,
   resolvePreviousTagRange,
 } from "./graphLayout";
+import type { GraphReturnState } from "./graphReturn";
 import { HorizontalGraphView } from "./HorizontalGraphView";
 import { RefsSidebar } from "./RefsSidebar";
 import {
@@ -83,7 +92,10 @@ export interface GraphScreenBotProps {
 }
 
 export type GraphScreenProps = BaseGraphScreenProps &
-  GraphScreenBotProps & { remoteRevision?: number };
+  GraphScreenBotProps & {
+    remoteRevision?: number;
+    returnState?: RefObject<GraphReturnState | null>;
+  };
 export type { TreeOrientation } from "./types";
 
 const DEFAULT_SNAPSHOT_LIMIT = 500;
@@ -382,6 +394,7 @@ export const INITIAL_COLLAPSED_SECTIONS: Record<SidebarSectionKey, boolean> = {
 
 export function GraphScreen({
   remoteRevision = 0,
+  returnState,
   repo,
   orientation,
   sidebarOpen,
@@ -411,8 +424,8 @@ export function GraphScreen({
   onWorktreesMutated,
   recentReposOverride,
   snapshotOverride,
-  initialSelectedCommitOid,
-  initialRangeSelection,
+  initialSelectedCommitOid: initialOid,
+  initialRangeSelection: initialRange,
   detailOverride,
   rangeDetailOverride,
   agentBotConfigured,
@@ -428,8 +441,15 @@ export function GraphScreen({
   const activeRepo = repo ?? internalRepo;
   const isLiveRepo = activeRepo !== null && tauriActive && !snapshotOverride;
 
+  const [resume] = useState(() => {
+    const saved = returnState?.current;
+    return saved && saved.repoPath === activeRepo?.path ? saved : null;
+  });
+  const viewport = useRef(resume?.viewport.current ?? null);
+  const initialSelectedCommitOid = resume ? resume.selectedCommitOid : initialOid;
+  const initialRangeSelection = resume ? resume.rangeSelection : initialRange;
   const [snapshot, setSnapshot] = useState<GraphSnapshot | null>(() => snapshotOverride ?? null);
-  const [limit, setLimit] = useState<number>(DEFAULT_SNAPSHOT_LIMIT);
+  const [limit, setLimit] = useState<number>(resume?.limit ?? DEFAULT_SNAPSHOT_LIMIT);
   const [snapshotLoading, setSnapshotLoading] = useState<boolean>(false);
   const [snapshotError, setSnapshotError] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState<number>(0);
@@ -459,7 +479,7 @@ export function GraphScreen({
     }
   }, [activeRepo]);
 
-  const [searchQuery, setSearchQuery] = useState<string>("");
+  const [searchQuery, setSearchQuery] = useState<string>(resume?.searchQuery ?? "");
   const [activeInlineForm, setActiveInlineForm] = useState<InlineGraphFormKind>(null);
 
   const [inspectorOpen, setInspectorOpen] = useState<boolean>(true);
@@ -496,7 +516,7 @@ export function GraphScreen({
   const [detailLoading, setDetailLoading] = useState<boolean>(false);
   const [detailError, setDetailError] = useState<string | null>(null);
 
-  const [compareMode, setCompareMode] = useState<boolean>(false);
+  const [compareMode, setCompareMode] = useState<boolean>(resume?.compareMode ?? false);
   const [rangeCache, setRangeCache] = useState<Record<string, RangeDetail>>({});
   const [rangeLoading, setRangeLoading] = useState<boolean>(false);
   const [rangeError, setRangeError] = useState<string | null>(null);
@@ -523,16 +543,26 @@ export function GraphScreen({
   const [syncErrorMessage, setSyncErrorMessage] = useState<string | null>(null);
   const [syncDetailsExpanded, setSyncDetailsExpanded] = useState<boolean>(false);
 
+  const clearSelectionAndRange = useCallback(() => {
+    setRangeSelection(null);
+    setRangePickerActive(false);
+    setRangeAnchorOid(null);
+    setSelectedCommitOid(null);
+    setActiveRefName(null);
+    setCompareMode(false);
+    setUserHasSelected(false);
+  }, []);
+
   // Reset limit, search, and caches when repo changes
   const activeRepoPath = activeRepo?.path ?? null;
   useEffect(() => {
     void activeRepoPath;
-    setLimit(DEFAULT_SNAPSHOT_LIMIT);
-    setSearchQuery("");
+    setLimit(resume?.limit ?? DEFAULT_SNAPSHOT_LIMIT);
+    setSearchQuery(resume?.searchQuery ?? "");
     setActiveInlineForm(null);
     setDetailCache({});
     setRangeCache({});
-    setCompareMode(false);
+    setCompareMode(resume?.compareMode ?? false);
     setRangeSelection(initialRangeSelection ?? null);
     setRangePickerActive(false);
     setRangeAnchorOid(null);
@@ -557,7 +587,29 @@ export function GraphScreen({
     setCleanupBranchFilter(null);
     setCleanupInitialTab("branches");
     lastSelectionNotifyKeyRef.current = null;
-  }, [activeRepoPath, initialSelectedCommitOid, initialRangeSelection]);
+  }, [activeRepoPath, initialSelectedCommitOid, initialRangeSelection, resume]);
+
+  useLayoutEffect(() => {
+    if (!returnState || !activeRepoPath || !snapshot) return;
+    returnState.current = {
+      repoPath: activeRepoPath,
+      selectedCommitOid,
+      rangeSelection,
+      searchQuery,
+      limit,
+      compareMode,
+      viewport,
+    };
+  }, [
+    returnState,
+    activeRepoPath,
+    snapshot,
+    selectedCommitOid,
+    rangeSelection,
+    searchQuery,
+    limit,
+    compareMode,
+  ]);
 
   // Auto-dismiss green sync status notices unless an error is active or details are expanded.
   useEffect(() => {
@@ -651,6 +703,20 @@ export function GraphScreen({
       .then((nextSnapshot) => {
         if (cancelled) return;
         setSnapshot(nextSnapshot);
+        const saved = returnState?.current;
+        if (saved && saved.repoPath === activeRepo.path) {
+          const range = saved.rangeSelection;
+          const required = range ? [range.baseOid, range.headOid] : [saved.selectedCommitOid];
+          if (required.some((oid) => oid && !nextSnapshot.commits.some((c) => c.oid === oid))) {
+            viewport.current = null;
+            setScrollRequest(null);
+            clearSelectionAndRange();
+            setSyncStatusMessage(
+              "読み込んだ履歴に選択していた変更が見つからないため、選択を解除しました。",
+            );
+          }
+          return;
+        }
         setSelectedCommitOid((prev) => {
           if (background && (prev || userHasSelectedRef.current)) return prev;
           if (prev && nextSnapshot.commits.some((c) => c.oid === prev)) {
@@ -680,7 +746,16 @@ export function GraphScreen({
     return () => {
       cancelled = true;
     };
-  }, [activeRepo, tauriActive, snapshotOverride, limit, reloadNonce, remoteRevision]);
+  }, [
+    activeRepo,
+    tauriActive,
+    snapshotOverride,
+    limit,
+    reloadNonce,
+    remoteRevision,
+    returnState,
+    clearSelectionAndRange,
+  ]);
 
   // Fetch WorkingTreeStatus when live and not overridden by parent
   useEffect(() => {
@@ -924,16 +999,6 @@ export function GraphScreen({
       cancelled = true;
     };
   }, [rangeDetailOverride, activeRangeTarget, rangeKey, rangeCache, isLiveRepo, activeRepo]);
-
-  const clearSelectionAndRange = useCallback(() => {
-    setRangeSelection(null);
-    setRangePickerActive(false);
-    setRangeAnchorOid(null);
-    setSelectedCommitOid(null);
-    setActiveRefName(null);
-    setCompareMode(false);
-    setUserHasSelected(false);
-  }, []);
 
   const clearRangeOnly = useCallback(() => {
     setRangeSelection(null);
@@ -1896,6 +1961,7 @@ export function GraphScreen({
         ) : effectiveOrientation === "vertical" ? (
           <div className="flex min-h-0 flex-1 overflow-hidden">
             <VerticalGraphView
+              viewport={viewport}
               commits={filteredCommits}
               selectedCommitOid={selectedCommitOid}
               scrollRequest={scrollRequest}
@@ -1944,6 +2010,7 @@ export function GraphScreen({
           </div>
         ) : (
           <HorizontalGraphView
+            viewport={viewport}
             commits={filteredCommits}
             refs={snapshot.refs}
             selectedCommitOid={selectedCommitOid}
