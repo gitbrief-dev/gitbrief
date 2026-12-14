@@ -34,7 +34,10 @@ it("左右で手順の違いを読め、壊れた図は原文を残し、Text �
     end,
     "最後の段落",
   ]);
-  const { page, external } = await openGitBrief(PREVIEW_GRAPH_SNAPSHOT, [file]);
+  const { page, external } = await openGitBrief(PREVIEW_GRAPH_SNAPSHOT, [
+    file,
+    documentDiff("next.md", [["次の文書", "別の手順"]]),
+  ]);
   await page
     .getByRole("button", { name: /Open Full Diff/ })
     .first()
@@ -94,4 +97,27 @@ it("左右で手順の違いを読め、壊れた図は原文を残し、Text �
     .getByText(/B\[承認\]/)
     .first()
     .waitFor();
+  // Switch from the pending preview in the same DOM update, before the renderer can reply.
+  await page.evaluate(() => {
+    const observer = new MutationObserver(() => {
+      if (!document.querySelector(".gb-mermaid")?.textContent?.includes("描画しています")) return;
+      observer.disconnect();
+      const other = Array.from(document.querySelectorAll("button")).find((el) =>
+        el.textContent?.includes("next.md"),
+      );
+      other?.click();
+    });
+    observer.observe(document.body, { subtree: true, childList: true });
+  });
+  await page.getByRole("button", { name: "Preview" }).click();
+  await page.getByText("別の手順", { exact: true }).first().waitFor();
+  await page.getByRole("button", { name: "Preview" }).click();
+  await after.getByText("別の手順").waitFor();
+  expect(await page.locator("figure, iframe").count()).toBe(0);
+  await page.getByText("guide.md", { exact: true }).first().click();
+  await page.getByRole("button", { name: "Preview" }).click();
+  await expect
+    .poll(async () => (await diagrams("変更後")).filter((d) => d.loaded).length, { timeout: 10000 })
+    .toBe(3);
+  expect(external).toEqual([]);
 }, 45000);

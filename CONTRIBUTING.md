@@ -32,6 +32,10 @@ git worktree add -b issue-<番号>-<YYYYMMDD>-<説明> ../worktrees/gitbrief/<�
 | `just test` | Rust (`cargo test`) + TypeScript (`vitest`) テスト |
 | `just check` | 型生成・Lint・型検査・テスト・フロントビルドを一括検証 |
 
+### 画面操作のテスト
+
+`just test` は端末にインストールされた Google Chrome で画面遷移も検査します。別の Chromium を使う場合は環境変数 `CHROME_BIN` に実行ファイルの絶対パスを指定します。リポジトリのデータはテスト内で用意し、画面から外部への通信を遮断します。
+
 ### 配布版と並べて起動する
 
 配布ビルド（リリースビルド）は多重起動を防いでおり、起動済みのときにもう一度起動すると、新しい画面を開かずに開いている画面を手前に出して終了します。`just dev` などの開発ビルドは対象外なので、配布版を使いながらそのまま起動できます。リリースビルドを配布版と並べて起動したいとき（計測や画面確認）は、環境変数 `GITBRIEF_ALLOW_MULTIPLE_INSTANCES=1` を付けて起動します。
