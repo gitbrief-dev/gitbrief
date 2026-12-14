@@ -48,16 +48,27 @@ it("差分から選んだ履歴と周辺に戻り、検索した古い範囲も�
   await node(50).waitFor();
   await checkReturn(50, false);
   await checkReturn(51, true);
+  await button(/Working Tree へ戻る/).click();
+  await back.click();
+  expect(await node(51).getAttribute("aria-pressed")).toBe("true");
+  await page.getByText("guide.md", { exact: true }).first().click();
+  await back.click();
+  expect(await node(51).getAttribute("aria-pressed")).toBe("true");
   await button(/^Horizontal$/).click();
+  await button(/HEAD へジャンプ/).click();
   await node(4).waitFor();
   await node(4).click();
   await full.waitFor();
-  await page.waitForTimeout(450);
+  await page.mouse.move(900, 450);
+  await page.mouse.wheel(-150, 0);
+  await node(4).hover();
   await checkReturn(4, false);
   await button(/^Vertical$/).click();
   await button(/さらに過去/).click();
   const search = page.getByPlaceholder(/メッセージ/);
   await search.fill("訂正");
+  await page.mouse.move(600, 400);
+  await page.mouse.wheel(0, -40000);
   await node(503).click();
   await node(507).click({ modifiers: ["Shift"] });
   await button(/Diff を見る/).click();
@@ -65,4 +76,19 @@ it("差分から選んだ履歴と周辺に戻り、検索した古い範囲も�
   expect(await search.inputValue()).toBe("訂正");
   await page.getByTestId("graph-range-badge-from").waitFor();
   await page.getByTestId("graph-range-badge-to").waitFor();
+  expect(await node(503).getAttribute("aria-pressed")).toBe("true");
+  await button(/Diff を見る/).click();
+  await page
+    .getByText(/0000507.*0000503/)
+    .first()
+    .waitFor();
+  await back.click();
+  await button(/リポジトリ切替/)
+    .first()
+    .click();
+  await button(/Welcome .*クローン画面へ戻る/).click();
+  await page.getByPlaceholder("/Users/you/repos/owner/project").fill("/projects/other");
+  await button(/^ローカルリポジトリを開く$/).click();
+  expect(await search.inputValue()).toBe("");
+  expect(await button(/^d4f8a12 /).getAttribute("aria-pressed")).toBe("true");
 }, 45000);

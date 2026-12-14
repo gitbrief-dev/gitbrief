@@ -41,10 +41,14 @@ export async function openGitBrief(snapshot: GraphSnapshot, files: FullFileDiff[
               repoPath: string;
               limit: number;
               oid: string;
+              baseOid: string;
+              headOid: string;
               request: { file_filter: string; target: unknown };
             },
           ) {
             switch (command) {
+              case "get_working_tree_status":
+                return { repo_path: args.repoPath, files: [], ahead: 0, behind: 0 };
               case "get_voice_model_status":
                 return { state: "ready", progress_pct: 100 };
               case "open_repository":
@@ -59,7 +63,8 @@ export async function openGitBrief(snapshot: GraphSnapshot, files: FullFileDiff[
                 return { commit: snapshot.commits.find((c) => c.oid === args.oid), modules };
               case "get_range_detail":
                 return {
-                  ...args,
+                  base_oid: args.baseOid,
+                  head_oid: args.headOid,
                   modules,
                   additions: 1,
                   deletions: 1,

@@ -1,5 +1,5 @@
 import { GitCompareArrows, GitPullRequest, Loader2, Sparkles, Tag, X } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type {
   CommitDetail,
   CommitNode,
@@ -15,6 +15,7 @@ import {
   selectVisibleHorizontalInlineBadgeOids,
   selectVisibleHorizontalTopRefBadgeOids,
 } from "./graphLayout";
+import { type GraphReturnState, useGraphViewport } from "./graphReturn";
 import type {
   CompareRangeTarget,
   GraphBriefingContext,
@@ -23,6 +24,7 @@ import type {
 } from "./types";
 
 interface HorizontalGraphViewProps {
+  viewport?: GraphReturnState["viewport"];
   commits: CommitNode[];
   refs: RefItem[];
   selectedCommitOid: string | null;
@@ -52,6 +54,7 @@ const HORIZONTAL_OVERSCAN_X = 280;
 const DEFAULT_VIEWPORT_WIDTH = 960;
 
 export function HorizontalGraphView({
+  viewport,
   commits,
   refs,
   selectedCommitOid,
@@ -74,18 +77,33 @@ export function HorizontalGraphView({
   onOpenDiff,
   onBriefMe,
 }: HorizontalGraphViewProps) {
-  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const rafRef = useRef<number | null>(null);
-  const lastScrolledKeyRef = useRef<string | null>(null);
-  const lastFirstOidRef = useRef<string | null>(null);
   const [cardDismissedForOid, setCardDismissedForOid] = useState<string | null>(null);
   const [hoveredOid, setHoveredOid] = useState<string | null>(null);
-  const [scrollLeft, setScrollLeft] = useState<number>(0);
+
   const [viewportWidth, setViewportWidth] = useState<number>(DEFAULT_VIEWPORT_WIDTH);
 
   const layout = useMemo(() => buildHorizontalGraphLayout(commits, refs), [commits, refs]);
 
   const selectedNode = selectedCommitOid ? (layout.nodeByOid[selectedCommitOid] ?? null) : null;
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const initial = useGraphViewport(
+    scrollContainerRef,
+    "horizontal",
+    viewport,
+    selectedNode ?? undefined,
+  );
+  const lastFirstOidRef = useRef<string | null>(layout.nodes[0]?.commit.oid ?? null);
+  const lastScrolledKeyRef = useRef<string | null>(
+    initial ? (selectedNode ? `sel:${selectedNode.commit.oid}` : "restored") : null,
+  );
+  const [scrollLeft, setScrollLeft] = useState(initial?.left ?? 0);
+  useLayoutEffect(() => {
+    const container = scrollContainerRef.current;
+    if (!initial || !container) return;
+    container.scrollLeft = initial.left;
+    container.scrollTop = initial.top;
+  }, [initial]);
   const resolvedHeadOid = useMemo(
     () => headCommitOid ?? layout.nodes.find((n) => n.isHead)?.commit.oid ?? null,
     [headCommitOid, layout.nodes],

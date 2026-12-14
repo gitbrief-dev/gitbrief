@@ -11,9 +11,11 @@ import {
   hasStackedRefPills,
   sliceVerticalRowRefs,
 } from "./graphLayout";
+import { type GraphReturnState, useGraphViewport } from "./graphReturn";
 import type { GraphRangeSelection } from "./types";
 
 interface VerticalGraphViewProps {
+  viewport?: GraphReturnState["viewport"];
   commits: CommitNode[];
   selectedCommitOid: string | null;
   scrollRequest: { oid: string; nonce: number } | null;
@@ -58,6 +60,7 @@ function renderRefPill(refItem: RefItem, fallbackLane: number) {
 }
 
 export function VerticalGraphView({
+  viewport,
   commits,
   selectedCommitOid,
   scrollRequest,
@@ -68,14 +71,21 @@ export function VerticalGraphView({
   onSelectCommit,
   onLoadMore,
 }: VerticalGraphViewProps) {
-  const scrollRef = useRef<HTMLDivElement | null>(null);
   const layout = useMemo(() => buildVerticalGraphLayout(commits), [commits]);
   const rangeOidSet = useMemo(
     () => new Set(rangeSelection?.commitOidsInRange ?? []),
     [rangeSelection],
   );
 
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const initial = useGraphViewport(
+    scrollRef,
+    "vertical",
+    viewport,
+    selectedCommitOid ? layout.nodeByOid[selectedCommitOid] : undefined,
+  );
   const virtualizer = useVirtualizer({
+    initialOffset: initial?.top ?? 0,
     count: commits.length,
     getScrollElement: () => scrollRef.current,
     estimateSize: (index) => getVerticalRowHeight(commits[index]),
