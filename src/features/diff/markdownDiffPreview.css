@@ -95,3 +95,27 @@
 .gb-markdown-revision [data-markdown-change]:not(mark) {
   box-shadow: inset 2px 0 var(--markdown-change-ink);
 }
+.gb-markdown-revision .gb-mermaid {
+  margin: 0.65em 0;
+  padding: 0.7em;
+  overflow: auto;
+}
+.gb-mermaid button {
+  display: block;
+  width: 100%;
+  cursor: zoom-in;
+}
+.gb-mermaid button[aria-pressed="true"] {
+  width: 200%;
+  cursor: zoom-out;
+}
+.gb-mermaid img {
+  display: block;
+  width: 100%;
+  height: auto;
+  margin: auto;
+  background: #171b22;
+}
+.gb-mermaid figcaption {
+  color: var(--gb-muted);
+}

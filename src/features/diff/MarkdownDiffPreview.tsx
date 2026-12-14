@@ -9,6 +9,7 @@ import {
   type TokenSpan,
 } from "../../generated/bindings";
 import { canPreviewMarkdown, getSplitRowCells } from "./diffModel";
+import { MermaidDiagram } from "./MermaidDiagram";
 import "./markdownDiffPreview.css";
 
 type Change = "delete" | "insert";
@@ -176,7 +177,17 @@ function annotateMarkdown(document: PreviewDocument, change: Change) {
         return parts;
       }
 
-      if (node.children) node.children = node.children.flatMap(annotate);
+      // Diagram syntax must reach the renderer intact. Highlight the entire fenced block.
+      const code = node.tagName === "pre" ? node.children?.[0] : undefined;
+      const classes = code?.properties?.className;
+      if (
+        code?.tagName === "code" &&
+        Array.isArray(classes) &&
+        classes.some((name) => String(name).toLowerCase() === "language-mermaid")
+      ) {
+        node.properties ??= {};
+        node.properties.dataMermaid = code.children?.[0]?.value ?? "";
+      } else if (node.children) node.children = node.children.flatMap(annotate);
       if (position && node.properties && node.tagName && BLOCKS.has(node.tagName)) {
         for (let line = position.start.line; line <= position.end.line; line++) {
           if (document.changes.has(line) && !representedLines.has(line)) {
@@ -213,6 +224,18 @@ function MarkdownRevision({
           remarkPlugins={[remarkGfm]}
           rehypePlugins={[[annotateMarkdown, document, change]]}
           components={{
+            pre: ({ node, children, ...props }) => {
+              const source = node?.properties.dataMermaid;
+              if (typeof source !== "string") return <pre {...props}>{children}</pre>;
+              const tone = node?.properties["data-markdown-change"];
+              return (
+                <MermaidDiagram
+                  key={source}
+                  source={source}
+                  change={typeof tone === "string" ? tone : undefined}
+                />
+              );
+            },
             a: ({ children, href }) => (
               <span className="gb-markdown-diff-link" title={href}>
                 {children}
